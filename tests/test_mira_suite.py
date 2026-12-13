@@ -321,3 +321,38 @@ def test_vercel_entrypoint_webhook_and_cron():
         r_cron = client.get("/api/cron/tick")
         assert r_cron.status_code == 200
         assert r_cron.json()["processed"] == 2
+
+
+def test_pg_store_operators_and_datetime_roundtrip():
+    from models.pg_store import PgDatabase, _apply_update, _decode_value, _encode_value, _match_doc
+
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    encoded = _encode_value({"ts": now, "nested": {"ok": True}})
+    decoded = _decode_value(encoded)
+    assert isinstance(decoded["ts"], datetime)
+    assert decoded["ts"].strftime("%Y-%m-%d") == "2026-12-13"
+
+    doc = {"uid": 10, "counts": {"pm": 1}, "chat_history": [{"role": "user", "content": "hi"}]}
+    _apply_update(doc, {
+        "$set": {"plan": "pro"},
+        "$inc": {"counts.pm": 2},
+        "$push": {"chat_history": {"$each": [{"role": "assistant", "content": "yo"}], "$slice": -2}},
+    })
+    assert doc["plan"] == "pro"
+    assert doc["counts"]["pm"] == 3
+    assert len(doc["chat_history"]) == 2
+    assert _match_doc({"run_at": "2026-12-13T10:00:00", "done": False}, {"done": False, "run_at": {"$lte": "2026-12-13T11:00:00"}})
+
+    # Mock PgDatabase SQL layer to verify PgCollection CRUD end-to-end
+    pg = PgDatabase("postgres://fake")
+    store = {}
+    pg._fetch_one_by_id = lambda col, did: store.get((col, did))
+    pg._fetch_rows = lambda col, contains=None: [v for (c, _), v in store.items() if c == col]
+    pg._upsert_row = lambda col, did, d: store.__setitem__((col, did), d)
+    pg._delete_ids = lambda col, ids: sum(1 for i in ids if store.pop((col, i), None) is not None)
+
+    pg.users.update_one({"uid": 99}, {"$set": {"plan": "ultra"}, "$inc": {"counts.pm": 1}}, upsert=True)
+    u = pg.users.find_one({"uid": 99})
+    assert u["plan"] == "ultra" and u["counts"]["pm"] == 1
+    assert pg.users.count_documents({"uid": 99}) == 1
+    assert pg.users.delete_one({"uid": 99}).deleted_count == 1

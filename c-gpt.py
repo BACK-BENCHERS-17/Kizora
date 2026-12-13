@@ -293,7 +293,8 @@ async def home():
 
 @app.get("/ping")
 async def ping():
-    return {"status": "alive", "vercel": config.IS_VERCEL, "time": int(time.time())}
+    db_kind = "vercel-neon-postgres" if getattr(config, "DATABASE_URL", "") else "mongodb"
+    return {"status": "alive", "vercel": config.IS_VERCEL, "db": db_kind, "time": int(time.time())}
 
 
 @app.get("/app", response_class=HTMLResponse)

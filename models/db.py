@@ -21,6 +21,7 @@ import config
 
 MONGO_URI = config.MONGO_URI
 DB_NAME   = config.MONGO_DB
+DATABASE_URL = getattr(config, "DATABASE_URL", "")
 
 _sync_client = None
 _sync_db     = None
@@ -28,18 +29,27 @@ _cfg_cache: dict[str, tuple[float, object]] = {}
 _CFG_TTL = 10.0
 
 
+def _use_postgres() -> bool:
+    return bool(getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL"))
+
+
 def get_sync_db():
     global _sync_client, _sync_db
     if _sync_db is None:
-        from pymongo import MongoClient
-        _sync_client = MongoClient(
-            MONGO_URI,
-            serverSelectionTimeoutMS=4000,
-            connectTimeoutMS=4000,
-            socketTimeoutMS=6000,
-            maxPoolSize=15,
-        )
-        _sync_db = _sync_client[DB_NAME]
+        dsn = getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or ""
+        if dsn:
+            from models.pg_store import PgDatabase
+            _sync_db = PgDatabase(dsn)
+        else:
+            from pymongo import MongoClient
+            _sync_client = MongoClient(
+                MONGO_URI,
+                serverSelectionTimeoutMS=4000,
+                connectTimeoutMS=4000,
+                socketTimeoutMS=6000,
+                maxPoolSize=15,
+            )
+            _sync_db = _sync_client[DB_NAME]
     return _sync_db
 
 _async_client = None
@@ -48,15 +58,20 @@ _async_db     = None
 def get_async_db():
     global _async_client, _async_db
     if _async_db is None:
-        from motor.motor_asyncio import AsyncIOMotorClient
-        _async_client = AsyncIOMotorClient(
-            MONGO_URI,
-            serverSelectionTimeoutMS=4000,
-            connectTimeoutMS=4000,
-            socketTimeoutMS=6000,
-            maxPoolSize=15,
-        )
-        _async_db = _async_client[DB_NAME]
+        dsn = getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or ""
+        if dsn:
+            from models.pg_store import AsyncPgDatabase
+            _async_db = AsyncPgDatabase(get_sync_db())
+        else:
+            from motor.motor_asyncio import AsyncIOMotorClient
+            _async_client = AsyncIOMotorClient(
+                MONGO_URI,
+                serverSelectionTimeoutMS=4000,
+                connectTimeoutMS=4000,
+                socketTimeoutMS=6000,
+                maxPoolSize=15,
+            )
+            _async_db = _async_client[DB_NAME]
     return _async_db
 
 ULTRA_PRO_LIMIT = 999999

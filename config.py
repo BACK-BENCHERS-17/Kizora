@@ -70,6 +70,13 @@ ADMIN_IDS      = _env_int_list("ADMIN_IDS", [8063392786])
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb+srv://bb:bb@cluster0.wzkrfkh.mongodb.net/appName=Cluster0")
 MONGO_DB  = os.getenv("MONGO_DB", "kizora_db")
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("POSTGRES_URL_NON_POOLING")
+    or os.getenv("NEON_DATABASE_URL")
+    or ""
+).strip()
 
 # Internal & Public URLs
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")

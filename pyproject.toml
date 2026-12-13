@@ -12,6 +12,7 @@ dependencies = [
     "httpx",
     "motor",
     "pymongo",
+    "psycopg2-binary",
     "pyyaml",
     "telethon",
     "cryptography",
