@@ -188,7 +188,8 @@ def keep_alive():
 
 import threading
 import time
-threading.Thread(target=keep_alive, daemon=True).start()
+if not config.IS_VERCEL:
+    threading.Thread(target=keep_alive, daemon=True).start()
 
 def check_fsub(uid: int, chat_id: int) -> list:
     if not sync_fsub_enabled():
@@ -200,8 +201,11 @@ def check_fsub(uid: int, chat_id: int) -> list:
             member = bot.get_chat_member(ch, uid)
             if member.status in ("left", "kicked"):
                 not_joined.append(ch)
-        except Exception:
-            not_joined.append(ch)
+        except Exception as e:
+            # Skip inaccessible/misconfigured legacy channels instead of locking out all users
+            err = str(e).lower()
+            if "chat not found" in err or "not enough rights" in err or "kicked" in err or "forbidden" in err:
+                continue
     return not_joined
 
 def fsub_markup(not_joined: list) -> InlineKeyboardMarkup:
@@ -804,16 +808,14 @@ def handle_callback(call):
             pass
 
     def edit(text, markup=None, parse_mode="HTML"):
+        if parse_mode == "HTML":
+            edit_rich(bot, call.message.chat.id, call.message.message_id, text, reply_markup=markup)
+            return
         try:
             bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
                                   reply_markup=markup, parse_mode=parse_mode)
-        except Exception as e:
-            if "stale" in str(e).lower() or "message" in str(e).lower():
-                try:
-                    bot.send_message(call.message.chat.id, text,
-                                     reply_markup=markup, parse_mode=parse_mode)
-                except Exception:
-                    pass
+        except Exception:
+            pass
 
     if d == "menu_newchat":
         sync_clear_chat_history(uid)
@@ -1668,7 +1670,7 @@ def cmd_start(msg):
             print(f"[!] Welcome video send failed: {e}")
 
     text = _build_welcome(uid, name, lang)
-    bot.reply_to(msg, text, reply_markup=main_menu_markup(uid), parse_mode="HTML")
+    send_rich(bot, msg.chat.id, text, reply_to=msg.message_id, reply_markup=main_menu_markup(uid))
 
 def _build_welcome(uid: int, name: str, lang: str) -> str:
     plan = sync_get_user(uid).get("plan", "free")

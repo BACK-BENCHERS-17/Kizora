@@ -356,3 +356,28 @@ def test_pg_store_operators_and_datetime_roundtrip():
     assert u["plan"] == "ultra" and u["counts"]["pm"] == 1
     assert pg.users.count_documents({"uid": 99}) == 1
     assert pg.users.delete_one({"uid": 99}).deleted_count == 1
+
+
+def test_telegram_start_webhook_end_to_end():
+    vercel_app = importlib.import_module("app")
+    import bot as bot_mod
+    client = TestClient(vercel_app.app)
+
+    sent_calls = []
+    fake_update = {
+        "update_id": 777001,
+        "message": {
+            "message_id": 12,
+            "date": 1700000000,
+            "chat": {"id": 8063392786, "type": "private", "first_name": "Test"},
+            "from": {"id": 8063392786, "is_bot": False, "first_name": "Test", "username": "tester"},
+            "text": "/start",
+            "entities": [{"offset": 0, "length": 6, "type": "bot_command"}],
+        },
+    }
+
+    with patch.object(bot_mod.bot, "send_message", side_effect=lambda *a, **kw: sent_calls.append((a, kw))):
+        r = client.post("/api/telegram/webhook", json=fake_update)
+    assert r.status_code == 200
+    assert len(sent_calls) == 1
+    assert "KIZORA MIRA AI" in sent_calls[0][0][1]

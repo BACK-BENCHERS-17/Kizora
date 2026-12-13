@@ -321,7 +321,13 @@ async def telegram_webhook(
     bot_mod = _get_bot_module()
     update = telebot.types.Update.de_json(raw_bytes.decode("utf-8"))
     if update:
-        await asyncio.to_thread(bot_mod.bot.process_new_updates, [update])
+        print(f"[webhook] update_id={update.update_id}", flush=True)
+        try:
+            await asyncio.to_thread(bot_mod.bot.process_new_updates, [update])
+        except Exception as e:
+            import traceback
+            print(f"[webhook] Error processing update {update.update_id}: {e}", flush=True)
+            traceback.print_exc()
     return {"ok": True}
 
 
