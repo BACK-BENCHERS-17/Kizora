@@ -142,10 +142,21 @@ def _notion_action(creds: dict, action: str, params: dict) -> dict:
 
 
 def _gmail_action(creds: dict, action: str, params: dict) -> dict:
+    # Support Google OAuth access_token if connected via OAuth
+    oauth_tok = creds.get("access_token", "").strip()
+    if oauth_tok:
+        headers = {"Authorization": f"Bearer {oauth_tok}"}
+        if action == "unread":
+            r = httpx.get("https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=5", headers=headers, timeout=10)
+            if r.status_code == 200:
+                msgs = r.json().get("messages", [])
+                return {"unread_count": len(msgs), "message_ids": [m["id"] for m in msgs]}
+            return {"error": f"Gmail OAuth {r.status_code} — re-authorize via /apps"}
+
     addr = creds.get("email", "").strip()
     app_pw = creds.get("app_password", "").strip()
     if not addr or not app_pw:
-        return {"error": "Gmail email and app_password are required."}
+        return {"error": "Gmail not authorized. Tap Connect in /apps to authorize via Auth Link."}
 
     if action == "unread":
         mail = imaplib.IMAP4_SSL("imap.gmail.com")
@@ -191,9 +202,26 @@ def _gmail_action(creds: dict, action: str, params: dict) -> dict:
 
 
 def _calendar_action(creds: dict, action: str, params: dict) -> dict:
+    oauth_tok = creds.get("access_token", "").strip()
+    if oauth_tok:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        r = httpx.get(
+            "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+            params={"timeMin": now_iso, "maxResults": 8, "singleEvents": "true", "orderBy": "startTime"},
+            headers={"Authorization": f"Bearer {oauth_tok}"},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            items = [
+                {"summary": e.get("summary", "(No title)"), "start": (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date", "")}
+                for e in r.json().get("items", [])
+            ]
+            return {"upcoming_events": items}
+        return {"error": f"Google Calendar OAuth {r.status_code} — re-authorize via /apps"}
+
     ics_url = creds.get("ics_url", "").strip()
     if not ics_url:
-        return {"error": "Google Calendar private iCal (.ics) URL is required."}
+        return {"error": "Calendar not connected. Tap Connect in /apps to authorize via Auth Link."}
     r = httpx.get(ics_url, timeout=15)
     if r.status_code != 200:
         return {"error": f"Could not fetch calendar feed ({r.status_code})"}

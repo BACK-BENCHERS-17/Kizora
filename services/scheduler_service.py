@@ -156,11 +156,8 @@ class MiraScheduler:
                     send_rich(self._bot, chat_id, msg_html)
 
                 elif kind == "scheduled_post" and target_chat:
-                    from services.userbot_bridge import send_as_user
-                    sent = send_as_user(uid, target_chat, text)
-                    if sent.get("status") != "success":
-                        dest = int(target_chat) if str(target_chat).lstrip("-").isdigit() else target_chat
-                        send_rich(self._bot, dest, text)
+                    dest = int(target_chat) if str(target_chat).lstrip("-").isdigit() else target_chat
+                    send_rich(self._bot, dest, text)
                     send_rich(self._bot, chat_id, f"{pe('check')} <b>Scheduled post published</b> to <code>{target_chat}</code>")
 
                 else:

@@ -28,7 +28,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY config.py .
 COPY batbin_loader.py .
-COPY connect_account.py .
+COPY app.py .
 COPY c-gpt.py .
 COPY bot.py .
 COPY lang.py .
@@ -36,7 +36,6 @@ COPY groq_api.py .
 COPY start.sh .
 COPY models/ ./models/
 COPY services/ ./services/
-COPY webapp/ ./webapp/
 COPY assets/ ./assets/
 
 RUN chmod +x start.sh

@@ -1,7 +1,6 @@
 fastapi
 uvicorn[standard]
 beautifulsoup4
-colorama
 pyTelegramBotAPI
 requests
 httpx
@@ -9,7 +8,6 @@ motor
 pymongo
 psycopg2-binary
 pyyaml
-telethon
 cryptography
 apscheduler
 python-dotenv

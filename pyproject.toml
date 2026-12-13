@@ -1,12 +1,11 @@
 [project]
 name = "kizora-ai"
-version = "2.1.0"
+version = "2.2.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.117.0",
     "uvicorn[standard]",
     "beautifulsoup4",
-    "colorama",
     "pyTelegramBotAPI",
     "requests",
     "httpx",
@@ -14,7 +13,6 @@ dependencies = [
     "pymongo",
     "psycopg2-binary",
     "pyyaml",
-    "telethon",
     "cryptography",
     "apscheduler",
     "python-dotenv",

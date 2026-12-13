@@ -850,3 +850,21 @@ def sync_pop_pending(uid: int) -> dict | None:
     out = {"action": doc.get("action", "")}
     out.update(doc.get("data") or {})
     return out
+
+
+def sync_get_user_bundle(uid: int) -> dict:
+    """Single-query fast user bundle for serverless low-latency turns."""
+    u = sync_get_user(uid)
+    return {
+        "user": u,
+        "plan": u.get("plan", "free"),
+        "lang": u.get("lang", "en"),
+        "persona": u.get("persona", "default"),
+        "ai_model": u.get("ai_model", "auto:smart"),
+        "private_mode": bool(u.get("private_mode", False)),
+        "credits": int(u.get("credits", 0)),
+        "chat_history": u.get("chat_history", []),
+        "banned": bool(u.get("banned", False)),
+        "restricted": bool(u.get("restricted", False)),
+        "counts": u.get("counts", {}),
+    }

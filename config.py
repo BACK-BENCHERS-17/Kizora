@@ -81,10 +81,19 @@ DATABASE_URL = (
 # Internal & Public URLs
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")
 _vercel_url = os.getenv("VERCEL_PROJECT_PRODUCTION_URL") or os.getenv("VERCEL_URL") or ""
-WEBAPP_URL = os.getenv(
-    "WEBAPP_URL",
-    f"https://{_vercel_url}/app" if _vercel_url else "",
-)
+PUBLIC_BASE_URL = os.getenv(
+    "PUBLIC_BASE_URL",
+    f"https://{_vercel_url}" if _vercel_url else API_BASE,
+).rstrip("/")
+WEBAPP_URL = ""
+
+# Optional OAuth App Credentials (for 1-click OAuth redirect; fallback HTTPS connect page always works)
+GITHUB_CLIENT_ID     = os.getenv("GITHUB_CLIENT_ID", "")
+GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
+GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+NOTION_CLIENT_ID     = os.getenv("NOTION_CLIENT_ID", "")
+NOTION_CLIENT_SECRET = os.getenv("NOTION_CLIENT_SECRET", "")
 
 # Downloader API
 DL_API_BASE = os.getenv("DL_API_BASE", "https://aio.isdev.eu.cc")

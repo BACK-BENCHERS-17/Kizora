@@ -45,8 +45,8 @@ from models.db import (
     sync_is_banned, sync_is_restricted,
     sync_log_user_action, sync_get_user_history,
     sync_get_chat_history, sync_add_chat_history, sync_clear_chat_history,
-    sync_log_group_message, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
-    sync_set_pending, sync_peek_pending, sync_pop_pending,
+    sync_log_group_message, sync_get_group_messages, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
+    sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
     sync_get_fsub_channels, sync_add_fsub_channel, sync_remove_fsub_channel,
     sync_fsub_enabled, sync_set_fsub_enabled,
     sync_get_welcome_video, sync_set_welcome_video,
@@ -56,6 +56,7 @@ from models.db import (
 )
 from lang import t, tf, LANGUAGES, SUPPORTED
 from services.ai_router import MODEL_CATALOG, generate_image_free, run_agent_turn, web_search_free
+from services.auth_links import build_auth_url
 from services.integrations import connect_app, disconnect_app, execute_app_action, list_connected_apps
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
@@ -63,10 +64,6 @@ from services.tg_ui import (
     AnimatedThinkingCard, btn, build_kizora_hub_widget, edit_rich, pe,
     premium_emojis_enabled, react_message, rows_markup, send_rich, send_widget,
     set_premium_emojis_enabled,
-)
-from services.userbot_bridge import (
-    complete_code_login, disconnect_account, fetch_chat_messages_for_summary,
-    get_account_status, import_session_string, start_phone_login, userbot_manager,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -756,31 +753,19 @@ def _do_broadcast(origin_msg, text: str):
     except Exception:
         pass
 
-def _webapp_button(uid: int) -> dict:
-    base = (config.WEBAPP_URL or "").strip()
-    if base.startswith("https://"):
-        sep = "&" if "?" in base else "?"
-        return btn("Open Kizora App", web_app_url=f"{base}{sep}uid={uid}", style="primary", emoji_key="sparkle")
-    return btn("Open Kizora App", callback_data="kizora_miniapp", style="primary", emoji_key="sparkle")
-
-
 def main_menu_markup(uid: int) -> dict:
     priv = is_private_mode(uid)
     rows = [
-        [_webapp_button(uid), btn("Live Widget", callback_data="kizora_widget", style="success", emoji_key="robot")],
-        [btn("Memory", callback_data="kizora_memory", emoji_key="brain"), btn("Schedules", callback_data="kizora_schedules", emoji_key="bell")],
-        [btn("Connect & Apps", callback_data="kizora_apps", emoji_key="apps"), btn("TON Wallet", callback_data="kizora_wallet", emoji_key="wallet")],
-        [
-            btn(f"Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None, emoji_key="lock"),
-            btn("AI Model", callback_data="kizora_models", emoji_key="bolt"),
-        ],
-        [btn("Web Search", callback_data="kizora_search_hint", emoji_key="search"), btn("Stars Store", callback_data="kizora_stars", emoji_key="star")],
-        [btn("Personas", callback_data="menu_persona"), btn("Downloader", callback_data="menu_dl")],
-        [btn("Profile", callback_data="menu_status"), btn("New Chat", callback_data="menu_newchat")],
-        [btn("Language", callback_data="menu_lang")],
+        [btn("✨ Live Widget", callback_data="kizora_widget", style="primary"), btn("🔍 Web Search", callback_data="kizora_search_hint", style="success")],
+        [btn("⚡ AI Model", callback_data="kizora_models"), btn(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None)],
+        [btn("🔗 Auth Connect", callback_data="kizora_apps", style="primary"), btn("💎 TON Wallet", callback_data="kizora_wallet")],
+        [btn("🧠 Memory", callback_data="kizora_memory"), btn("⏰ Reminders", callback_data="kizora_schedules")],
+        [btn("🎨 Image AI", callback_data="kizora_img_hint"), btn("📥 Downloader", callback_data="menu_dl")],
+        [btn("⭐ Stars Store", callback_data="kizora_stars"), btn("🗑 New Chat", callback_data="menu_newchat")],
+        [btn("👤 Profile", callback_data="menu_status"), btn("🌐 Language", callback_data="menu_lang")],
     ]
     if is_admin(uid):
-        rows.append([btn("Admin Panel", callback_data="menu_admin", style="danger", emoji_key="bolt")])
+        rows.append([btn("⚙️ Admin Panel", callback_data="menu_admin", style="danger")])
     return rows_markup(rows)
 @bot.callback_query_handler(func=lambda c: True)
 def handle_callback(call):
@@ -868,32 +853,16 @@ def handle_callback(call):
         )
         return
 
-    if d in ("kizora_miniapp", "mira_miniapp"):
-        answer()
-        base = (config.WEBAPP_URL or f"{config.API_BASE}/app").strip()
-        edit_rich(
-            bot,
-            call.message.chat.id,
-            call.message.message_id,
-            f"{pe('sparkle')} <h3>Kizora Dashboard</h3>\n\n"
-            f"<p>WebApp URL: <code>{base}?uid={uid}</code></p>"
-            f"<footer>Set WEBAPP_URL to an HTTPS /app endpoint to launch natively inside Telegram.</footer>",
-            rows_markup([[btn("Back", callback_data="menu_back")]]),
-        )
-        return
-
     if d == "kizora_widget":
-        answer("Opening live widget...")
-        u = sync_get_user(uid)
-        plan = u.get("plan", "free")
-        mkey = sync_get_user_model(uid)
-        mlabel = MODEL_CATALOG.get(mkey, MODEL_CATALOG["auto:smart"])["label"]
+        answer("Opening widget...")
+        b = sync_get_user_bundle(uid)
+        mlabel = MODEL_CATALOG.get(b["ai_model"], MODEL_CATALOG["auto:smart"])["label"]
         w_html = build_kizora_hub_widget(
             call.from_user.first_name or "User",
-            plan,
+            b["plan"],
             mlabel,
-            sync_get_credits(uid),
-            is_private_mode(uid),
+            b["credits"],
+            b["private_mode"],
         )
         send_widget(
             bot,
@@ -901,8 +870,21 @@ def handle_callback(call):
             w_html,
             height=215,
             caption=f"{pe('sparkle')} <b>Kizora Live Hub</b>",
-            reply_markup=rows_markup([[_webapp_button(uid), btn("Menu", callback_data="menu_back")]]),
+            reply_markup=rows_markup([[btn("⚡ AI Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
             fallback_rich_html=_build_welcome(uid, call.from_user.first_name or "there", lang),
+        )
+        return
+
+    if d == "kizora_img_hint":
+        answer()
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('art')} <h3>AI Image Studio</h3>\n\n"
+            f"<p>Generate high-resolution art directly in chat:</p>\n"
+            f"<pre><code>/img futuristic cyberpunk Tokyo street in rain</code></pre>",
+            rows_markup([[btn("◀️ Back", callback_data="menu_back")]]),
         )
         return
 
@@ -913,10 +895,10 @@ def handle_callback(call):
             call.message.chat.id,
             call.message.message_id,
             f"{pe('search')} <h3>Live Web Search</h3>\n\n"
-            f"<p>Ask any live question directly in chat (news, prices, weather, releases) or run:</p>\n"
+            f"<p>Ask any real-time question directly in chat (news, prices, weather, updates) or run:</p>\n"
             f"<pre><code>/search latest AI model benchmarks</code></pre>"
             f"<footer>Powered by Kizora Live Search &amp; URL Reader</footer>",
-            rows_markup([[btn("Back", callback_data="menu_back")]]),
+            rows_markup([[btn("◀️ Back", callback_data="menu_back")]]),
         )
         return
 
@@ -985,39 +967,42 @@ def handle_callback(call):
 
     if d in ("kizora_apps", "mira_apps"):
         answer()
-        acct = get_account_status(uid)
+        acct = sync_get_tg_account(uid) or {}
         apps = list_connected_apps(uid)
         table_rows = "".join(
-            f"<tr><td><b>{a['provider'].title()}</b></td><td>{'Connected' if a['connected'] else 'Off'}</td></tr>"
+            f"<tr><td><b>{a['provider'].title()}</b></td><td>{'✅ Connected' if a['connected'] else '⚪ Off'}</td></tr>"
             for a in apps
         )
         html_msg = (
-            f"{pe('apps')} <h3>Account &amp; App Connectors</h3>\n"
+            f"{pe('apps')} <h3>One-Click Auth Connect</h3>\n"
+            f"<p>Tap any button below to authorize via secure HTTPS Auth Link—no passwords or tokens in chat.</p>\n"
             f"<table bordered striped compact>"
-            f"<tr><th>Integration</th><th>Status</th></tr>"
-            f"<tr><td><b>Telegram Account</b></td><td>{'@' + (acct.get('username') or 'Connected') if acct.get('connected') else 'Not linked'}</td></tr>"
-            f"<tr><td><b>Telegram Business</b></td><td>{'Active' if acct.get('business_connected') else 'Off'}</td></tr>"
-            f"{table_rows}</table>\n"
-            f"<footer>Use /connect for Telegram or /apps to link GitHub, Notion, Gmail, Calendar &amp; Webhooks.</footer>"
+            f"<tr><th>Service</th><th>Status</th></tr>"
+            f"<tr><td><b>Telegram Business</b></td><td>{'✅ Active' if acct.get('business_conn_id') else '⚪ Settings → Business → Chatbots'}</td></tr>"
+            f"{table_rows}</table>"
         )
         kb = rows_markup([
-            [btn("Connect Telegram", callback_data="kizora_start_connect", style="primary", emoji_key="lock"), btn("Back", callback_data="menu_back")],
+            [btn("🔗 Connect GitHub", url=build_auth_url(uid, "github"), style="primary"), btn("📧 Connect Google", url=build_auth_url(uid, "google"), style="primary")],
+            [btn("📝 Connect Notion", url=build_auth_url(uid, "notion")), btn("🔌 Webhook", url=build_auth_url(uid, "webhook"))],
+            [btn("💼 Telegram Business Guide", callback_data="kizora_start_connect", style="success"), btn("◀️ Back", callback_data="menu_back")],
         ])
         edit_rich(bot, call.message.chat.id, call.message.message_id, html_msg, kb)
         return
 
     if d in ("kizora_start_connect", "mira_start_connect"):
         answer()
-        _expect(uid, "tg_connect_phone")
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('lock')} <h3>Telegram Account Connect</h3>\n\n"
-            f"<p>Send your phone number with country code (e.g. <code>+919876543210</code>), "
-            f"or run <code>python connect_account.py</code> locally.</p>"
-            f"<footer>Or connect via Telegram Settings → Telegram Business → Chatbots. Type /cancel to abort.</footer>",
-            rows_markup([[btn("Back", callback_data="kizora_apps")]]),
+            f"{pe('lock')} <h3>Official Telegram Business Connect</h3>\n\n"
+            f"<p>No phone number, OTP, or account password needed. Connect safely using Telegram's official Bot Business API:</p>"
+            f"<ol>"
+            f"<li>Open <b>Telegram Settings → Telegram Business → Chatbots</b></li>"
+            f"<li>Select <b>@KizoraAi</b> and choose which chats it handles</li>"
+            f"<li>Kizora will auto-confirm here immediately</li>"
+            f"</ol>",
+            rows_markup([[btn("◀️ Back", callback_data="kizora_apps")]]),
         )
         return
 
@@ -1025,9 +1010,9 @@ def handle_callback(call):
         answer()
         w = get_wallet_summary(uid)
         kb = rows_markup([
-            [btn("Copy Address", copy_text=w["address"], style="primary")],
-            [btn("Testnet", callback_data="ton_net_testnet"), btn("Mainnet", callback_data="ton_net_mainnet")],
-            [btn("Back", callback_data="menu_back")],
+            [btn("📋 Copy Address", copy_text=w["address"], style="primary")],
+            [btn("🧪 Testnet", callback_data="ton_net_testnet"), btn("🌐 Mainnet", callback_data="ton_net_mainnet")],
+            [btn("◀️ Back", callback_data="menu_back")],
         ])
         edit_rich(
             bot,
@@ -1703,31 +1688,31 @@ def cmd_start(msg):
     send_rich(bot, msg.chat.id, text, reply_to=msg.message_id, reply_markup=main_menu_markup(uid))
 
 def _build_welcome(uid: int, name: str, lang: str) -> str:
-    plan = sync_get_user(uid).get("plan", "free").upper()
-    priv = is_private_mode(uid)
-    model_key = sync_get_user_model(uid)
-    model_label = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])["label"]
-    credits = sync_get_credits(uid)
+    b = sync_get_user_bundle(uid)
+    plan = b["plan"].upper()
+    priv = b["private_mode"]
+    model_label = MODEL_CATALOG.get(b["ai_model"], MODEL_CATALOG["auto:smart"])["label"]
+    credits = b["credits"]
     return (
         f"{pe('sparkle')} <h3>Kizora AI</h3>\n"
         f"<p>Welcome back, <b>{name}</b>.</p>\n"
         f"<table bordered striped compact>"
-        f"<tr><th>Engine</th><td><b>{model_label}</b></td></tr>"
+        f"<tr><th>Model</th><td><b>{model_label}</b></td></tr>"
         f"<tr><th>Plan</th><td><code>{plan}</code></td></tr>"
         f"<tr><th>Credits</th><td><code>{credits}</code></td></tr>"
         f"<tr><th>Private</th><td><b>{'ON' if priv else 'OFF'}</b></td></tr>"
         f"</table>\n"
-        f"<details><summary>⚡ Capabilities &amp; Commands</summary>"
+        f"<details><summary>⚡ Quick Commands</summary>"
         f"<ul>"
-        f"<li>{pe('search')} <code>/search &lt;query&gt;</code> — Live Web Search &amp; URL Reader</li>"
-        f"<li>{pe('art')} <code>/img &lt;prompt&gt;</code> — AI Image Generation</li>"
+        f"<li>{pe('search')} <code>/search &lt;query&gt;</code> — Live Web Search</li>"
+        f"<li>{pe('art')} <code>/img &lt;prompt&gt;</code> — AI Image Studio</li>"
         f"<li>{pe('brain')} <code>/memory</code> &amp; <code>/private</code> — Context Memory</li>"
-        f"<li>{pe('bell')} <code>/remind</code> &amp; <code>/schedulepost</code> — Reminders</li>"
-        f"<li>{pe('apps')} <code>/connect</code> &amp; <code>/apps</code> — Telegram, GitHub, Notion, Gmail</li>"
-        f"<li>{pe('wallet')} <code>/wallet</code> &amp; <code>/stars</code> — TON Wallet &amp; Stars</li>"
-        f"<li>{pe('rocket')} <code>/widget</code> &amp; <code>/app</code> — Interactive Widget &amp; Mini App</li>"
+        f"<li>{pe('bell')} <code>/remind</code> — Reminders &amp; Briefings</li>"
+        f"<li>{pe('apps')} <code>/apps</code> &amp; <code>/connect</code> — Auth Links &amp; Business</li>"
+        f"<li>{pe('wallet')} <code>/wallet</code> &amp; <code>/stars</code> — TON &amp; Stars</li>"
+        f"<li>{pe('rocket')} <code>/widget</code> — Interactive Chat Widget</li>"
         f"</ul></details>\n"
-        f"<footer>Tap any action below or send a message directly.</footer>"
+        f"<footer>Send any message, question, or media link to begin.</footer>"
     )
 
 @bot.message_handler(commands=["swv"])
@@ -1796,13 +1781,12 @@ def model_select_markup(current: str = "auto:smart") -> dict:
         active = key == current
         rows.append([
             btn(
-                f"{'✓ ' if active else ''}{info['label']}",
+                f"{'✅ ' if active else '⚡ '}{info['label']}",
                 callback_data=f"set_model_{key}",
                 style="primary" if active else None,
-                emoji_key="bolt" if active else None,
             )
         ])
-    rows.append([btn("Back", callback_data="menu_back")])
+    rows.append([btn("◀️ Back", callback_data="menu_back")])
     return rows_markup(rows)
 
 
@@ -1828,31 +1812,17 @@ def cmd_model(msg):
 
 # ───────────────── Kizora Rich Commands ─────────────────
 
-@bot.message_handler(commands=["app", "miniapp", "dashboard"])
-def cmd_app(msg):
-    uid = msg.from_user.id
-    base = (config.WEBAPP_URL or f"{config.API_BASE}/app").strip()
-    send_rich(
-        bot,
-        msg.chat.id,
-        f"{pe('sparkle')} <h3>Kizora App</h3>\n\n<p>Launch the interactive Mini App dashboard below:</p>\n<footer><code>{base}?uid={uid}</code></footer>",
-        reply_to=msg.message_id,
-        reply_markup=rows_markup([[_webapp_button(uid)]]),
-    )
-
-
 @bot.message_handler(commands=["widget"])
 def cmd_widget(msg):
     uid = msg.from_user.id
-    u = sync_get_user(uid)
-    mkey = sync_get_user_model(uid)
-    mlabel = MODEL_CATALOG.get(mkey, MODEL_CATALOG["auto:smart"])["label"]
+    b = sync_get_user_bundle(uid)
+    mlabel = MODEL_CATALOG.get(b["ai_model"], MODEL_CATALOG["auto:smart"])["label"]
     w_html = build_kizora_hub_widget(
         msg.from_user.first_name or "User",
-        u.get("plan", "free"),
+        b["plan"],
         mlabel,
-        sync_get_credits(uid),
-        is_private_mode(uid),
+        b["credits"],
+        b["private_mode"],
     )
     send_widget(
         bot,
@@ -1860,7 +1830,7 @@ def cmd_widget(msg):
         w_html,
         height=215,
         caption=f"{pe('sparkle')} <b>Kizora Interactive Hub</b>",
-        reply_markup=rows_markup([[_webapp_button(uid), btn("Menu", callback_data="menu_back")]]),
+        reply_markup=rows_markup([[btn("⚡ Switch Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
         fallback_rich_html=_build_welcome(uid, msg.from_user.first_name or "there", ulang(uid)),
     )
 
@@ -2026,73 +1996,42 @@ def cmd_schedulepost(msg):
     )
 
 
-@bot.message_handler(commands=["summarize", "scrape"])
+@bot.message_handler(commands=["summarize"])
 def cmd_summarize(msg):
     uid = msg.from_user.id
     parts = (msg.text or "").split()
-    target = parts[1] if len(parts) > 1 else "current"
-    limit = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 50
+    limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 50
     card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
-    card.start("Scraping & analyzing chat history...")
-    msgs = fetch_chat_messages_for_summary(uid, msg.chat.id, target, limit=limit)
+    card.start("Summarizing recent group conversation...")
+    msgs = sync_get_group_messages(msg.chat.id, limit=limit)
     if not msgs:
-        card.stream_finish("No messages available yet. Connect your Telegram account via <code>/connect</code> or chat in this group first.")
+        card.stream_finish("No recent group messages captured yet. Chat in this group with Kizora present and run <code>/summarize</code>.")
         return
     transcript = "\n".join(f"{m.get('sender', 'User')}: {m.get('text', '')}" for m in msgs[-50:])
     res = run_agent_turn(
-        f"Summarize these {len(msgs)} Telegram messages into Key Topics, Decisions, and Action Items:\n\n{transcript}",
+        f"Summarize these {len(msgs)} group messages into Key Topics, Decisions, and Action Items:\n\n{transcript}",
         uid=uid,
         model_key="auto:fast",
         enable_tools=False,
         chat_id=msg.chat.id,
     )
-    card.stream_finish(res.get("response", ""), footer_html=f"<i>Scraped {len(msgs)} messages</i>")
+    card.stream_finish(res.get("response", ""), footer_html=f"Summarized {len(msgs)} messages")
 
 
 @bot.message_handler(commands=["connect"])
 def cmd_connect(msg):
-    uid = msg.from_user.id
-    parts = (msg.text or "").split(maxsplit=2)
-    if len(parts) >= 3 and parts[1].lower() == "session":
-        res = import_session_string(uid, parts[2])
-        send_rich(bot, msg.chat.id, f"{pe('check')} <b>Account Connect:</b> {res.get('status')} {res.get('message', '')}", reply_to=msg.message_id)
-        return
-    _expect(uid, "tg_connect_phone")
     send_rich(
         bot,
         msg.chat.id,
-        f"{pe('lock')} <b>Connect Your Telegram Account</b>\n\n"
-        f"1. Reply with your phone number (e.g. <code>+919876543210</code>) to connect MTProto for chat scraping & personal automation.\n"
-        f"2. Or run <code>python connect_account.py</code> locally.\n"
-        f"3. Or open <b>Telegram Settings → Telegram Business → Chatbots</b> and select this bot!\n\n"
-        f"Type /cancel to abort.",
+        f"{pe('lock')} <h3>Safe Official Telegram Business Connect</h3>\n\n"
+        f"<p>Kizora never asks for your phone number, OTP, or account password. Connect safely via Telegram Business:</p>"
+        f"<ol>"
+        f"<li>Open <b>Telegram Settings → Telegram Business → Chatbots</b></li>"
+        f"<li>Select <b>@KizoraAi</b></li>"
+        f"</ol>"
+        f"<footer>Want to connect GitHub, Google, or Notion? Use /apps for 1-click Auth Links.</footer>",
         reply_to=msg.message_id,
     )
-
-
-@bot.message_handler(commands=["disconnect"])
-def cmd_disconnect(msg):
-    uid = msg.from_user.id
-    userbot_manager.stop_for_user(uid)
-    disconnect_account(uid)
-    send_rich(bot, msg.chat.id, f"{pe('check')} Telegram MTProto session disconnected.", reply_to=msg.message_id)
-
-
-@bot.message_handler(commands=["automode"])
-def cmd_automode(msg):
-    uid = msg.from_user.id
-    acct = sync_get_tg_account(uid)
-    if not acct or not acct.get("session"):
-        send_rich(bot, msg.chat.id, "Connect your Telegram account first with <code>/connect</code>.", reply_to=msg.message_id)
-        return
-    arg = ((msg.text or "").split(maxsplit=1)[1:2] or [""])[0].strip().lower()
-    new_val = True if arg == "on" else (False if arg == "off" else not bool(acct.get("auto_reply", False)))
-    sync_update_tg_account(uid, {"auto_reply": new_val})
-    if new_val:
-        userbot_manager.start_for_user(uid)
-    else:
-        userbot_manager.stop_for_user(uid)
-    send_rich(bot, msg.chat.id, f"{pe('robot')} <b>Personal Auto-Reply Mode: {'ON' if new_val else 'OFF'}</b>", reply_to=msg.message_id)
 
 
 @bot.message_handler(commands=["apps"])
@@ -2101,46 +2040,27 @@ def cmd_apps(msg):
     parts = (msg.text or "").split(maxsplit=3)
     if len(parts) >= 3 and parts[1].lower() == "disconnect":
         ok = disconnect_app(uid, parts[2])
-        send_rich(bot, msg.chat.id, f"Disconnected {parts[2]}: <b>{ok}</b>", reply_to=msg.message_id)
-        return
-    if len(parts) >= 3 and parts[1].lower() == "connect":
-        # /apps connect github <token>
-        prov = parts[2].lower()
-        cred_raw = parts[3].strip() if len(parts) > 3 else ""
-        if not cred_raw:
-            send_rich(bot, msg.chat.id, f"Usage: <code>/apps connect {prov} &lt;token_or_url&gt;</code>", reply_to=msg.message_id)
-            return
-        if prov == "github":
-            creds = {"token": cred_raw}
-        elif prov == "notion":
-            creds = {"token": cred_raw}
-        elif prov == "calendar":
-            creds = {"ics_url": cred_raw}
-        elif prov == "webhook":
-            creds = {"url": cred_raw}
-        elif prov == "gmail" and "|" in cred_raw:
-            em, pw = [x.strip() for x in cred_raw.split("|", 1)]
-            creds = {"email": em, "app_password": pw}
-        else:
-            send_rich(bot, msg.chat.id, "For Gmail use: <code>/apps connect gmail email@gmail.com | app_password</code>", reply_to=msg.message_id)
-            return
-        res = connect_app(uid, prov, creds)
-        send_rich(bot, msg.chat.id, f"{pe('check')} <b>{prov.title()}</b> connected!", reply_to=msg.message_id)
+        send_rich(bot, msg.chat.id, f"{pe('check')} Disconnected <b>{parts[2]}</b>: {ok}", reply_to=msg.message_id)
         return
 
     apps = list_connected_apps(uid)
-    lines = [f"{pe('bolt')} <b>Connected Apps</b>\n"]
-    for a in apps:
-        lines.append(f"{'✅' if a['connected'] else '⚪'} <b>{a['provider'].title()}</b>")
-    lines.append(
-        "\n<b>Quick Connect:</b>\n"
-        "• <code>/apps connect github YOUR_PAT</code>\n"
-        "• <code>/apps connect notion YOUR_SECRET</code>\n"
-        "• <code>/apps connect gmail you@gmail.com | app_pw</code>\n"
-        "• <code>/apps connect calendar YOUR_ICS_URL</code>\n"
-        "• <code>/apps connect webhook YOUR_URL</code>"
+    rows_html = "".join(
+        f"<tr><td><b>{a['provider'].title()}</b></td><td>{'✅ Connected' if a['connected'] else '⚪ Not connected'}</td></tr>"
+        for a in apps
     )
-    send_rich(bot, msg.chat.id, "\n".join(lines), reply_to=msg.message_id)
+    kb = rows_markup([
+        [btn("🔗 Connect GitHub", url=build_auth_url(uid, "github"), style="primary"), btn("📧 Connect Google", url=build_auth_url(uid, "google"), style="primary")],
+        [btn("📝 Connect Notion", url=build_auth_url(uid, "notion")), btn("🔌 Webhook", url=build_auth_url(uid, "webhook"))],
+    ])
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('apps')} <h3>One-Click Auth Links</h3>\n"
+        f"<p>Tap a button below to authorize via secure HTTPS Auth Link:</p>\n"
+        f"<table bordered striped compact><tr><th>App</th><th>Status</th></tr>{rows_html}</table>",
+        reply_to=msg.message_id,
+        reply_markup=kb,
+    )
 
 
 @bot.message_handler(commands=["wallet", "ton"])
@@ -2585,43 +2505,16 @@ def persona_select_markup() -> InlineKeyboardMarkup:
     kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
     return kb
 
-@bot.message_handler(commands=["game"])
-def cmd_game(msg):
-    uid = msg.from_user.id
-    sync_set_game_state(uid, {"active": True})
-    sync_clear_chat_history(uid) # Start fresh
-    
-    first_name = msg.from_user.first_name or "Adventurer"
-    
-    thinking = bot.reply_to(msg, "<b>✨ Starting your AI Adventure...</b>", parse_mode="HTML")
-    
-    game_prompt = (
-        f"You are a master Dungeon Master. Start a short and exciting text adventure game for {first_name}. "
-        "Describe the setting and give the user 3 choices to start. "
-        "Keep it immersive but concise. Reply in HTML."
-    )
-    
-    result = api_chat(game_prompt, uid, first_name=first_name)
-    _safe_delete(msg.chat.id, thinking.message_id)
-    
-    if result.get("status") == "success":
-        response = result.get("response", "")
-        bot.send_message(msg.chat.id, f"<b>🎮 AI ADVENTURE</b>\n\n{response}", parse_mode="HTML")
-        sync_add_chat_history(uid, "assistant", response)
-    else:
-        bot.reply_to(msg, "Could not start game. Try again.")
-
 @bot.message_handler(commands=["persona"])
 def cmd_persona(msg):
     uid = msg.from_user.id
     current = sync_get_user_persona(uid)
-    bot.reply_to(
-        msg,
-        f"<b>AI Persona Selector</b>\n\n"
-        f"Current: <b>{current.capitalize()}</b>\n\n"
-        f"Choose how you want me to talk:",
-        parse_mode="HTML",
-        reply_markup=persona_select_markup()
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"<h3>AI Persona</h3>\n<p>Current: <b>{current.capitalize()}</b></p>",
+        reply_to=msg.message_id,
+        reply_markup=persona_select_markup(),
     )
 
 @bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio"])
@@ -2653,45 +2546,6 @@ def handle_text(msg):
                 reply_markup=fsub_markup(not_joined), parse_mode="HTML"); return
 
     pending = _peek_pending(uid)
-
-    # User-level interactive pending flows (Telegram Account Connect)
-    if pending and pending.get("action") in ("tg_connect_phone", "tg_connect_code", "tg_connect_2fa"):
-        action = pending["action"]
-        _get_pending(uid)
-        if content_type != "text" or not prompt:
-            send_rich(bot, msg.chat.id, "Please send text or /cancel to abort.", reply_to=msg.message_id)
-            return
-        if action == "tg_connect_phone":
-            res = start_phone_login(uid, prompt)
-            if res.get("status") == "code_sent":
-                _expect(uid, "tg_connect_code")
-                send_rich(
-                    bot,
-                    msg.chat.id,
-                    f"{pe('lock')} <b>OTP Sent!</b>\nEnter the login code you received in Telegram.\n<i>Tip: Put spaces between digits (e.g. <code>1 2 3 4 5</code>) so Telegram doesn't invalidate it!</i>",
-                    reply_to=msg.message_id,
-                )
-            else:
-                send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', 'Failed to send code.')}", reply_to=msg.message_id)
-            return
-        if action == "tg_connect_code":
-            cleaned_code = re.sub(r"\s+", "", prompt)
-            res = complete_code_login(uid, code=cleaned_code)
-            if res.get("status") == "2fa_required":
-                _expect(uid, "tg_connect_2fa")
-                send_rich(bot, msg.chat.id, f"{pe('lock')} Enter your Telegram 2FA password (or /cancel):", reply_to=msg.message_id)
-            elif res.get("status") == "connected":
-                send_rich(bot, msg.chat.id, f"{pe('check')} <b>Account Connected!</b> (@{res.get('username') or uid})\nTry <code>/summarize @channel</code> or <code>/automode on</code>.", reply_to=msg.message_id)
-            else:
-                send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', 'Verification failed.')}", reply_to=msg.message_id)
-            return
-        if action == "tg_connect_2fa":
-            res = complete_code_login(uid, password=prompt)
-            if res.get("status") == "connected":
-                send_rich(bot, msg.chat.id, f"{pe('check')} <b>Account Connected!</b> (@{res.get('username') or uid})", reply_to=msg.message_id)
-            else:
-                send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', '2FA verification failed.')}", reply_to=msg.message_id)
-            return
 
     # Log group messages for /summarize even without MTProto userbot
     if not is_pm and content_type == "text" and prompt:
@@ -2986,22 +2840,34 @@ def handle_text(msg):
             limit = sync_get_config(f"{plan}_group_month")
             bot.reply_to(msg, tf("error.group_limit", lang, limit=limit)); return
 
-    try:
-        bot.send_chat_action(msg.chat.id, "typing")
-    except Exception:
-        pass
-
     first_name = msg.from_user.first_name or "User"
     username   = msg.from_user.username or "None"
-    priv       = is_private_mode(uid)
+    bundle     = sync_get_user_bundle(uid)
+    priv       = bundle["private_mode"]
 
     react_message(bot, msg.chat.id, msg.message_id, "⚡")
     card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
     card.start("Thinking...")
 
-    history = [] if priv else sync_get_chat_history(uid)
-    chosen_model = sync_get_user_model(uid)
-    result = api_chat(prompt, uid, first_name=first_name, username=username, history=history, model=chosen_model, chat_id=msg.chat.id)
+    history = [] if priv else bundle["chat_history"]
+    chosen_model = bundle["ai_model"]
+    if not chosen_model.startswith("auto:"):
+        chosen_model = "auto:smart"
+
+    if _use_direct_in_process():
+        result = run_agent_turn(
+            query=prompt,
+            uid=uid,
+            first_name=first_name,
+            username=username,
+            history=history,
+            model_key=chosen_model,
+            persona=bundle["persona"],
+            chat_id=msg.chat.id,
+            private_mode_override=priv,
+        )
+    else:
+        result = api_chat(prompt, uid, first_name=first_name, username=username, history=history, model=chosen_model, chat_id=msg.chat.id)
 
     if "response" in result and "status" not in result:
         result = {"status": "success", "response": result["response"]}
@@ -3048,7 +2914,6 @@ if __name__ == "__main__":
     print("                   ᴋɪᴢᴏʀᴀ  ᴀɪ")
     print("")
     mira_scheduler.start(bot)
-    userbot_manager.boot_all()
     print("[+] Kizora AI running...")
     try:
         bot.delete_webhook(drop_pending_updates=True)

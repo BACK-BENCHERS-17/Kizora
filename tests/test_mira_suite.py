@@ -267,37 +267,30 @@ def test_agent_tool_call_loop():
     assert "Scheduled!" in res["response"]
 
 
-def test_fastapi_miniapp_and_hmac_verification():
+def test_fastapi_auth_links_and_hmac():
     c_gpt = importlib.import_module("c-gpt")
+    from services.auth_links import build_auth_url, make_auth_token, verify_auth_token
 
-    bot_token = "123456:TEST_TOKEN"
-    user_payload = json.dumps({"id": 555123, "first_name": "Arjun"})
-    params = {"auth_date": "1700000000", "query_id": "AAH", "user": user_payload}
-    dcs = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
-    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-    params["hash"] = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
-    init_data = urllib.parse.urlencode(params)
+    tok = make_auth_token(555123, "github")
+    parsed = verify_auth_token(tok)
+    assert parsed and parsed["uid"] == 555123 and parsed["provider"] == "github"
+    assert verify_auth_token(tok + "tamper") is None
 
-    verified = c_gpt.verify_telegram_init_data(init_data, bot_token)
-    assert verified and verified["id"] == 555123
-    assert c_gpt.verify_telegram_init_data(init_data + "tamper", bot_token) is None
+    url = build_auth_url(555123, "google", base_url="https://kizoraai.vercel.app")
+    assert url.startswith("https://kizoraai.vercel.app/auth/google?t=")
 
     client = TestClient(c_gpt.app)
     r_home = client.get("/home")
     assert r_home.status_code == 200
     assert r_home.json()["name"] == "Kizora AI API"
 
-    r_app = client.get("/app")
-    assert r_app.status_code == 200
-    assert "Kizora AI" in r_app.text
-    assert "Mira" not in r_app.text
+    r_auth = client.get(f"/auth/github?t={tok}")
+    assert r_auth.status_code == 200
+    assert "Connect GitHub" in r_auth.text
 
-    with patch("services.wallet_service.get_ton_balance", return_value={"ok": True, "ton": 1.25}):
-        r_state = client.get("/api/miniapp/state", headers={"X-Dev-Uid": "555123"})
-        assert r_state.status_code == 200
-        data = r_state.json()
-        assert data["uid"] == 555123
-        assert "wallet" in data and "apps" in data
+    r_post = client.post("/auth/github", data={"t": tok, "secret1": "ghp_testtoken123"})
+    assert r_post.status_code == 200
+    assert "connected successfully" in r_post.text
 
 
 def test_vercel_entrypoint_webhook_and_cron():

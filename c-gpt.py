@@ -3,35 +3,21 @@
                    ᴋɪᴢᴏʀᴀ
 ╚══════════════════════════╝
 
-     @API—File (Upgraded with Mira Agent API & Telegram Mini App)
-
-  Read @licence File  And @README.md
-
-  Dev: https://t.me/xD3VS
-  Updates: https://t.me/BotXCore
-  Support: https://t.me/BotXCore
-  Donate: https://t.me/BotXCore
+     Kizora AI FastAPI Server (Vercel Fluid Compute + Webhook + OAuth Auth Links)
 """
 
 import asyncio
-import hashlib
-import hmac
 import json
-import os
-import subprocess
-import threading
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
 
-import config
-
-from bs4 import BeautifulSoup
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
+import config
 from models.db import (
     _day_key,
     async_check_img_limit,
@@ -44,47 +30,15 @@ from models.db import (
     async_set_config,
     async_set_user_plan,
     sync_ensure_config,
-    sync_get_chat_history,
-    sync_get_credits,
-    sync_get_user,
-    sync_get_user_model,
-    sync_get_user_persona,
-    sync_set_user_model,
-    sync_add_chat_history,
-    sync_update_tg_account,
-    sync_get_tg_account,
 )
 from services.ai_router import generate_image_free, run_agent_turn
-from services.integrations import connect_app, list_connected_apps
-from services.memory_service import (
-    add_memory,
-    clear_memories,
-    delete_memory,
-    is_private_mode,
-    list_memories,
-    set_private_mode,
+from services.auth_links import (
+    exchange_oauth_code,
+    get_oauth_redirect_url,
+    render_auth_page,
+    verify_auth_token,
 )
-from services.scheduler_service import (
-    cancel_user_schedule,
-    list_user_schedules,
-    schedule_from_text,
-)
-from services.userbot_bridge import (
-    complete_code_login,
-    disconnect_account,
-    fetch_chat_messages_for_summary,
-    get_account_status,
-    start_phone_login,
-    userbot_manager,
-)
-from services.wallet_service import get_wallet_summary, switch_wallet_network
-
-WEBAPP_HTML_PATH = os.path.join(os.path.dirname(__file__), "webapp", "index.html")
-try:
-    with open(WEBAPP_HTML_PATH, "r", encoding="utf-8") as _f:
-        _WEBAPP_HTML_CACHE = _f.read()
-except Exception:
-    _WEBAPP_HTML_CACHE = ""
+from services.integrations import connect_app
 
 _bot_module_cache = None
 _config_booted = False
@@ -109,107 +63,8 @@ async def require_bot_secret(x_bot_secret: str = Header(default=None)):
     if not x_bot_secret or x_bot_secret != secret:
         raise HTTPException(
             status_code=403,
-            detail="Access denied. This Endpoint Only Accessible Via Kizora Bot — @BotXCore.",
+            detail="Access denied. Authorized Kizora internal requests only.",
         )
-
-
-def verify_telegram_init_data(init_data: str, bot_token: str) -> dict | None:
-    """Validate Telegram Mini App WebApp initData using HMAC-SHA256."""
-    if not init_data or not bot_token:
-        return None
-    try:
-        parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
-        received_hash = parsed.pop("hash", "")
-        if not received_hash:
-            return None
-        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-        expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected_hash, received_hash):
-            return None
-        user_json = parsed.get("user")
-        return json.loads(user_json) if user_json else {}
-    except Exception:
-        return None
-
-
-def _resolve_miniapp_uid(
-    x_telegram_init_data: str = Header(default=""),
-    x_dev_uid: str = Header(default="0"),
-) -> int:
-    if x_telegram_init_data:
-        user_obj = verify_telegram_init_data(x_telegram_init_data, config.BOT_TOKEN)
-        if user_obj and user_obj.get("id"):
-            return int(user_obj["id"])
-        raise HTTPException(status_code=401, detail="Invalid Telegram Mini App signature")
-    try:
-        uid = int(x_dev_uid or 0)
-        if uid > 0:
-            return uid
-    except ValueError:
-        pass
-    # Fallback default dev UID for local browser inspection when not inside Telegram
-    return int((config.ADMIN_IDS or [0])[0])
-
-
-_xvfb = None
-
-
-def start_xvfb():
-    global _xvfb
-    try:
-        _xvfb = subprocess.Popen(
-            ["Xvfb", ":99", "-screen", "0", "1280x720x24", "-ac"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        os.environ["DISPLAY"] = ":99"
-        time.sleep(2)
-        print("[+] Xvfb started on :99")
-    except FileNotFoundError:
-        print("[!] Xvfb not found — headless mode")
-    except Exception as e:
-        print(f"[!] Xvfb failed: {e}")
-
-
-def stop_xvfb():
-    global _xvfb
-    if _xvfb:
-        _xvfb.terminate()
-        _xvfb = None
-
-
-_driver = None
-_lock = threading.Lock()
-
-
-def get_driver():
-    global _driver
-    with _lock:
-        if _driver is None:
-            from seleniumbase import Driver
-            has_display = bool(os.environ.get("DISPLAY"))
-            _driver = Driver(
-                uc=True,
-                headless=not has_display,
-                incognito=True,
-                no_sandbox=True,
-                disable_gpu=True,
-                chromium_arg="--disable-dev-shm-usage,--no-sandbox",
-            )
-            print(f"[+] Driver: {'headful (Xvfb)' if has_display else 'headless'}")
-        return _driver
-
-
-def quit_driver():
-    global _driver
-    with _lock:
-        if _driver:
-            try:
-                _driver.quit()
-            except Exception:
-                pass
-            _driver = None
 
 
 _image_cache: dict[str, str] = {}
@@ -218,39 +73,10 @@ _image_cache: dict[str, str] = {}
 def generate_image(prompt: str) -> dict:
     if prompt in _image_cache:
         return {"status": "success", "image_url": _image_cache[prompt], "cached": True}
-
-    # Primary: Free instant Pollinations.ai image generator
-    free_res = generate_image_free(prompt)
-    if free_res.get("status") == "success" and free_res.get("image_url"):
-        _image_cache[prompt] = free_res["image_url"]
-        return {**free_res, "cached": False}
-
-    # Optional fallback: SeleniumBase DeepAI
-    driver = get_driver()
-    try:
-        driver.get("https://deepai.org/machine-learning-model/text2img")
-        time.sleep(6)
-        input_box = driver.find_element("css selector", "textarea, input[type='text']")
-        safe_prompt = "".join(c for c in prompt if ord(c) <= 0xFFFF)
-        input_box.clear()
-        input_box.send_keys(safe_prompt or prompt[:200])
-        try:
-            driver.find_element("css selector", "button[type='submit']").click()
-        except Exception:
-            input_box.send_keys("\n")
-        time.sleep(12)
-        img_link = ""
-        try:
-            img_link = driver.find_element("css selector", "#main-image").get_attribute("src")
-        except Exception:
-            pass
-        if not img_link:
-            return {"status": "error", "message": "Image not found"}
-        _image_cache[prompt] = img_link
-        return {"status": "success", "image_url": img_link, "cached": False}
-    except Exception as e:
-        quit_driver()
-        return {"status": "error", "message": str(e)}
+    res = generate_image_free(prompt)
+    if res.get("status") == "success" and res.get("image_url"):
+        _image_cache[prompt] = res["image_url"]
+    return {**res, "cached": False}
 
 
 @asynccontextmanager
@@ -259,15 +85,7 @@ async def lifespan(app: FastAPI):
         await async_ensure_config()
     except Exception as e:
         print(f"[!] DB ensure_config warning: {e}")
-    if config.START_SELENIUM_ON_BOOT:
-        start_xvfb()
-        try:
-            get_driver()
-        except Exception as e:
-            print(f"[!] Driver init failed: {e}")
     yield
-    quit_driver()
-    stop_xvfb()
 
 
 app = FastAPI(title="Kizora AI API", lifespan=lifespan)
@@ -280,13 +98,11 @@ async def home():
         "name": "Kizora AI API",
         "platform": "vercel" if config.IS_VERCEL else "standalone",
         "routes": {
-            "chat_fast": "/?g=prompt (Kizora AI)",
-            "kizora_agent": "POST /api/kizora/chat",
-            "mini_app": "/app",
+            "chat": "POST /api/kizora/chat",
             "telegram_webhook": "POST /api/telegram/webhook",
             "set_webhook": "POST /api/telegram/set-webhook",
             "cron_tick": "GET /api/cron/tick",
-            "image": "/?i=prompt",
+            "auth_links": "GET /auth/{provider}?t=...",
         },
     }
 
@@ -295,16 +111,6 @@ async def home():
 async def ping():
     db_kind = "vercel-neon-postgres" if getattr(config, "DATABASE_URL", "") else "mongodb"
     return {"status": "alive", "vercel": config.IS_VERCEL, "db": db_kind, "time": int(time.time())}
-
-
-@app.get("/app", response_class=HTMLResponse)
-async def serve_mini_app():
-    if _WEBAPP_HTML_CACHE:
-        return HTMLResponse(_WEBAPP_HTML_CACHE, headers={"Cache-Control": "public, max-age=60"})
-    if not os.path.exists(WEBAPP_HTML_PATH):
-        raise HTTPException(status_code=404, detail="Mini App UI not found")
-    with open(WEBAPP_HTML_PATH, "r", encoding="utf-8") as f:
-        return HTMLResponse(f.read(), headers={"Cache-Control": "public, max-age=60"})
 
 
 @app.post("/api/telegram/webhook")
@@ -348,7 +154,7 @@ async def telegram_set_webhook(
         "url": webhook_url,
         "drop_pending_updates": False,
         "allowed_updates": [
-            "message", "edited_message", "callback_query", "inline_query",
+            "message", "edited_message", "inline_query", "callback_query",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
         ],
     }
@@ -374,6 +180,102 @@ async def cron_tick(
     return {"ok": True, "processed": processed}
 
 
+# ───────────────── One-Click HTTPS OAuth Auth Links ─────────────────
+
+def _base_url_from_request(request: Request) -> str:
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    proto = request.headers.get("x-forwarded-proto") or "https"
+    return f"{proto}://{host}" if host else config.PUBLIC_BASE_URL
+
+
+def _notify_user_connected(uid: int, provider: str):
+    try:
+        bot_mod = _get_bot_module()
+        from services.tg_ui import send_rich, pe
+        send_rich(
+            bot_mod.bot,
+            uid,
+            f"{pe('check')} <h3>{provider.title()} Connected</h3><p>Authorized securely via Auth Link. You can now ask Kizora to use {provider.title()} anytime.</p>",
+        )
+    except Exception:
+        pass
+
+
+@app.get("/auth/{provider}", response_class=HTMLResponse)
+async def auth_link_start(request: Request, provider: str, t: str = Query(default="")):
+    data = verify_auth_token(t)
+    if not data or data.get("provider") != provider.lower():
+        return HTMLResponse(render_auth_page(provider, "", error_msg="Invalid or expired Auth Link. Request a fresh link in Telegram (/apps)."), status_code=400)
+
+    base = _base_url_from_request(request)
+    oauth_url = get_oauth_redirect_url(provider, t, base)
+    if oauth_url:
+        return RedirectResponse(oauth_url)
+    return HTMLResponse(render_auth_page(provider, t))
+
+
+@app.post("/auth/{provider}", response_class=HTMLResponse)
+async def auth_link_submit(request: Request, provider: str):
+    raw = (await request.body()).decode("utf-8", errors="ignore")
+    ct = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ct:
+        body = json.loads(raw or "{}")
+        t = str(body.get("t", ""))
+        s1 = str(body.get("secret1", "")).strip()
+        s2 = str(body.get("secret2", "")).strip()
+    else:
+        parsed = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        t = (parsed.get("t") or [""])[0]
+        s1 = ((parsed.get("secret1") or [""])[0]).strip()
+        s2 = ((parsed.get("secret2") or [""])[0]).strip()
+
+    data = verify_auth_token(t)
+    if not data or data.get("provider") != provider.lower():
+        return HTMLResponse(render_auth_page(provider, "", error_msg="Auth Link expired. Generate a new link via /apps."), status_code=400)
+
+    uid = int(data["uid"])
+    p = provider.lower()
+    if not s1:
+        return HTMLResponse(render_auth_page(provider, t, error_msg="Credential cannot be empty."), status_code=400)
+
+    if p == "github":
+        await asyncio.to_thread(connect_app, uid, "github", {"token": s1})
+    elif p == "notion":
+        await asyncio.to_thread(connect_app, uid, "notion", {"token": s1, "database_id": s2})
+    elif p in ("google", "gmail"):
+        await asyncio.to_thread(connect_app, uid, "gmail", {"email": s1, "app_password": s2})
+    elif p == "calendar":
+        await asyncio.to_thread(connect_app, uid, "calendar", {"ics_url": s1})
+    elif p == "webhook":
+        await asyncio.to_thread(connect_app, uid, "webhook", {"url": s1})
+    else:
+        return HTMLResponse(render_auth_page(provider, t, error_msg="Unsupported provider."), status_code=400)
+
+    await asyncio.to_thread(_notify_user_connected, uid, p)
+    return HTMLResponse(render_auth_page(provider, t, status_msg=f"{p.title()} connected successfully!"))
+
+
+@app.get("/auth/{provider}/callback", response_class=HTMLResponse)
+async def auth_oauth_callback(
+    request: Request,
+    provider: str,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+):
+    data = verify_auth_token(state)
+    if not data or not code:
+        return HTMLResponse(render_auth_page(provider, "", error_msg="OAuth authorization cancelled or expired."), status_code=400)
+    uid = int(data["uid"])
+    base = _base_url_from_request(request)
+    res = await asyncio.to_thread(exchange_oauth_code, provider, code, uid, base)
+    if res.get("status") == "connected":
+        await asyncio.to_thread(_notify_user_connected, uid, provider)
+        return HTMLResponse(render_auth_page(provider, state, status_msg=f"{provider.title()} authorized via OAuth!"))
+    return HTMLResponse(render_auth_page(provider, state, error_msg=res.get("message", "OAuth failed.")), status_code=400)
+
+
+# ───────────────── Legacy & Internal Endpoints ─────────────────
+
 @app.get("/")
 async def main(
     i: str = None,
@@ -387,12 +289,10 @@ async def main(
     model: str = "auto:smart",
     x_bot_secret: str = Header(default=None),
 ):
-    # Public browser landing when no bot query params are passed
     if not (i or c or g) and not x_bot_secret:
         return JSONResponse({
             "name": "Kizora AI API",
             "status": "online",
-            "mini_app": "/app",
             "health": "/ping",
             "webhook": "/api/telegram/webhook",
         })
@@ -446,7 +346,7 @@ async def main(
     raise HTTPException(status_code=400, detail="Use ?c= or ?i= or ?g=")
 
 
-class MiraChatRequest(BaseModel):
+class AgentChatRequest(BaseModel):
     query: str
     uid: int
     first_name: str = "User"
@@ -460,8 +360,8 @@ class MiraChatRequest(BaseModel):
 
 @app.post("/api/kizora/chat", dependencies=[Depends(require_bot_secret)])
 @app.post("/api/mira/chat", dependencies=[Depends(require_bot_secret)])
-async def kizora_agent_chat(req: MiraChatRequest):
-    res = await asyncio.to_thread(
+async def kizora_agent_chat(req: AgentChatRequest):
+    return await asyncio.to_thread(
         run_agent_turn,
         req.query,
         req.uid,
@@ -474,13 +374,12 @@ async def kizora_agent_chat(req: MiraChatRequest):
         req.chat_id or req.uid,
         True,
     )
-    return res
 
 
 @app.post("/vision", dependencies=[Depends(require_bot_secret)])
 async def vision_endpoint(request: Request):
     body = await request.json()
-    res = await asyncio.to_thread(
+    return await asyncio.to_thread(
         run_agent_turn,
         body.get("query") or "Analyze this image.",
         int(body.get("uid") or 0),
@@ -493,190 +392,6 @@ async def vision_endpoint(request: Request):
         int(body.get("uid") or 0),
         False,
     )
-    return res
-
-
-# ───────────────── Telegram Mini App Endpoints ─────────────────
-
-@app.get("/api/miniapp/state")
-async def miniapp_state(uid: int = Depends(_resolve_miniapp_uid)):
-    user = await asyncio.to_thread(sync_get_user, uid)
-    return {
-        "uid": uid,
-        "plan": user.get("plan", "free"),
-        "credits": await asyncio.to_thread(sync_get_credits, uid),
-        "private_mode": await asyncio.to_thread(is_private_mode, uid),
-        "model": await asyncio.to_thread(sync_get_user_model, uid),
-        "memories": await asyncio.to_thread(list_memories, uid),
-        "reminders": await asyncio.to_thread(list_user_schedules, uid),
-        "telegram": await asyncio.to_thread(get_account_status, uid),
-        "apps": await asyncio.to_thread(list_connected_apps, uid),
-        "wallet": await asyncio.to_thread(get_wallet_summary, uid),
-    }
-
-
-@app.post("/api/miniapp/chat")
-async def miniapp_chat(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    query = (body.get("query") or "").strip()
-    if not query:
-        raise HTTPException(status_code=400, detail="query required")
-    model = body.get("model") or await asyncio.to_thread(sync_get_user_model, uid)
-    persona = await asyncio.to_thread(sync_get_user_persona, uid)
-    history = await asyncio.to_thread(sync_get_chat_history, uid)
-    res = await asyncio.to_thread(
-        run_agent_turn,
-        query,
-        uid,
-        "User",
-        "None",
-        history,
-        model,
-        None,
-        persona,
-        uid,
-        True,
-    )
-    if not res.get("private_mode") and res.get("response"):
-        await asyncio.to_thread(sync_add_chat_history, uid, "user", query)
-        await asyncio.to_thread(sync_add_chat_history, uid, "assistant", res["response"])
-    return res
-
-
-@app.post("/api/miniapp/private")
-async def miniapp_private(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    enabled = bool(body.get("enabled", False))
-    await asyncio.to_thread(set_private_mode, uid, enabled)
-    return {"private_mode": enabled}
-
-
-@app.post("/api/miniapp/model")
-async def miniapp_model(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    m = body.get("model", "auto:smart")
-    await asyncio.to_thread(sync_set_user_model, uid, m)
-    return {"model": m}
-
-
-@app.post("/api/miniapp/memory")
-async def miniapp_add_memory(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    content = (body.get("content") or "").strip()
-    mid = await asyncio.to_thread(add_memory, uid, content, body.get("category", "fact"), uid)
-    return {"id": mid, "saved": bool(mid)}
-
-
-@app.delete("/api/miniapp/memory/{memory_id}")
-async def miniapp_del_memory(memory_id: str, uid: int = Depends(_resolve_miniapp_uid)):
-    ok = await asyncio.to_thread(delete_memory, uid, memory_id)
-    return {"deleted": ok}
-
-
-@app.delete("/api/miniapp/memory")
-async def miniapp_clear_memory(uid: int = Depends(_resolve_miniapp_uid)):
-    count = await asyncio.to_thread(clear_memories, uid)
-    return {"cleared": count}
-
-
-@app.post("/api/miniapp/reminders")
-async def miniapp_add_reminder(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    when = (body.get("when") or "in 10m").strip()
-    task = (body.get("task") or "Reminder").strip()
-    return await asyncio.to_thread(schedule_from_text, uid, uid, when, task)
-
-
-@app.delete("/api/miniapp/reminders/{reminder_id}")
-async def miniapp_del_reminder(reminder_id: str, uid: int = Depends(_resolve_miniapp_uid)):
-    ok = await asyncio.to_thread(cancel_user_schedule, uid, reminder_id)
-    return {"deleted": ok}
-
-
-@app.post("/api/miniapp/scrape")
-async def miniapp_scrape(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    target = (body.get("target") or "").strip()
-    limit = int(body.get("limit") or 40)
-    msgs = await asyncio.to_thread(fetch_chat_messages_for_summary, uid, uid, target, limit)
-    if not msgs:
-        return {"status": "empty", "message": "No messages found. Connect your Telegram account first or pick a valid chat."}
-    transcript = "\n".join(f"{m.get('sender', 'User')}: {m.get('text', '')}" for m in msgs[-40:])
-    res = await asyncio.to_thread(
-        run_agent_turn,
-        f"Summarize these {len(msgs)} Telegram messages into key topics, decisions, and action items:\n\n{transcript}",
-        uid,
-        "User",
-        "None",
-        None,
-        "auto:fast",
-        None,
-        "professional",
-        uid,
-        False,
-    )
-    return {"status": "success", "count": len(msgs), "summary": res.get("response", "")}
-
-
-@app.post("/api/miniapp/tg/start")
-async def miniapp_tg_start(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    return await asyncio.to_thread(
-        start_phone_login,
-        uid,
-        (body.get("phone") or "").strip(),
-        int(body.get("api_id") or 0),
-        (body.get("api_hash") or "").strip(),
-    )
-
-
-@app.post("/api/miniapp/tg/verify")
-async def miniapp_tg_verify(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    return await asyncio.to_thread(
-        complete_code_login,
-        uid,
-        (body.get("code") or "").strip(),
-        body.get("password") or "",
-    )
-
-
-@app.post("/api/miniapp/tg/disconnect")
-async def miniapp_tg_disconnect(uid: int = Depends(_resolve_miniapp_uid)):
-    userbot_manager.stop_for_user(uid)
-    return {"disconnected": await asyncio.to_thread(disconnect_account, uid)}
-
-
-@app.post("/api/miniapp/tg/autoreply")
-async def miniapp_tg_autoreply(uid: int = Depends(_resolve_miniapp_uid)):
-    acct = await asyncio.to_thread(sync_get_tg_account, uid)
-    if not acct:
-        return {"auto_reply": False}
-    new_val = not bool(acct.get("auto_reply", False))
-    await asyncio.to_thread(sync_update_tg_account, uid, {"auto_reply": new_val})
-    if new_val:
-        userbot_manager.start_for_user(uid)
-    else:
-        userbot_manager.stop_for_user(uid)
-    return {"auto_reply": new_val}
-
-
-@app.post("/api/miniapp/apps")
-async def miniapp_connect_app(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    return await asyncio.to_thread(
-        connect_app,
-        uid,
-        body.get("provider", ""),
-        body.get("credentials") or {},
-        body.get("label", ""),
-    )
-
-
-@app.post("/api/miniapp/wallet/network")
-async def miniapp_wallet_network(request: Request, uid: int = Depends(_resolve_miniapp_uid)):
-    body = await request.json()
-    return await asyncio.to_thread(switch_wallet_network, uid, body.get("network", "testnet"))
 
 
 @app.get("/cache", dependencies=[Depends(require_bot_secret)])

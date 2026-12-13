@@ -1,5 +1,6 @@
-"""Telegram Bot API 10.x Rich UI Engine: sendRichMessage, sendRichMessageDraft, sendWidget, colored buttons & AI custom emojis."""
+"""Telegram Bot API 10.x Rich UI Engine: zero-overhead Rich Messages, Widgets, colored buttons & clean iOS icons."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import time
@@ -9,11 +10,13 @@ import config
 from models.db import sync_get_config, sync_set_config
 
 _TG_HTTP = httpx.Client(
-    timeout=12.0,
-    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    timeout=10.0,
+    limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
 )
+_BG_UI_POOL = ThreadPoolExecutor(max_workers=4)
+_CUSTOM_EMOJI_SUPPORTED: bool | None = None
 
-# Official Telegram AIActions pack (https://t.me/addemoji/AIActions) + clean iOS-style Unicode fallbacks
+# Official Telegram AIActions pack + crisp iOS Unicode icons
 AI_EMOJIS = {
     "sparkle": ("5535034915403333642", "✨"),
     "think":   ("5534958190107557910", "🧠"),
@@ -30,7 +33,7 @@ AI_EMOJIS = {
     "check":   ("5537346136089559052", "✅"),
     "robot":   ("5535151270362349597", "✦"),
     "brain":   ("5537651753077440526", "🧠"),
-    "apps":    ("5535007320238456850", "📱"),
+    "apps":    ("5535007320238456850", "🔗"),
 }
 
 _TG_EMOJI_RE = re.compile(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", re.S | re.I)
@@ -38,6 +41,8 @@ _TG_THINK_RE = re.compile(r"</?tg-thinking>", re.I)
 
 
 def premium_emojis_enabled() -> bool:
+    if _CUSTOM_EMOJI_SUPPORTED is False:
+        return False
     env_flag = os.getenv("PREMIUM_EMOJI_ENABLED", "").strip().lower()
     if env_flag in ("0", "false", "no"):
         return False
@@ -48,11 +53,13 @@ def premium_emojis_enabled() -> bool:
 
 
 def set_premium_emojis_enabled(enabled: bool):
+    global _CUSTOM_EMOJI_SUPPORTED
+    _CUSTOM_EMOJI_SUPPORTED = True if enabled else False
     sync_set_config("premium_emoji_enabled", bool(enabled))
 
 
 def pe(name: str, fallback: str = "") -> str:
-    """Return an official AIActions <tg-emoji> tag with iOS-clean fallback."""
+    """Return an official AIActions <tg-emoji> tag if supported, else crisp iOS Unicode icon."""
     emoji_id, default_fb = AI_EMOJIS.get(name, ("", fallback or "✦"))
     fb = fallback or default_fb
     if emoji_id and premium_emojis_enabled():
@@ -65,10 +72,8 @@ def strip_tg_emoji(html_text: str) -> str:
 
 
 def sanitize_rich_html(text: str) -> str:
-    """Sanitize text for Bot API 10.x Rich HTML (supports headings, lists, tables, details, expandable quotes)."""
     if not text:
         return ""
-    # Convert accidental Markdown bold/code into Rich HTML
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -76,7 +81,6 @@ def sanitize_rich_html(text: str) -> str:
 
 
 def to_classic_html(rich_html: str) -> str:
-    """Downgrade Rich HTML (headings/tables/details/hr) cleanly into classic Telegram HTML fallback."""
     s = sanitize_rich_html(rich_html)
     s = _TG_THINK_RE.sub("", s)
     s = re.sub(r"<h[1-6][^>]*>(.*?)</h[1-6]>", r"\n<b>\1</b>\n", s, flags=re.S | re.I)
@@ -93,7 +97,6 @@ def to_classic_html(rich_html: str) -> str:
     return s.strip()
 
 
-# Backwards-compatible alias
 def sanitize_telegram_html(text: str) -> str:
     return to_classic_html(text)
 
@@ -107,7 +110,7 @@ def btn(
     style: str = None,
     emoji_key: str = None,
 ) -> dict:
-    """Create a Bot API 10.x InlineKeyboardButton dict supporting style, copy_text, web_app, and icon_custom_emoji_id."""
+    """Create a Bot API 10.x InlineKeyboardButton dict with clean iOS label + style + copy_text."""
     b: dict = {"text": text}
     if style in ("primary", "success", "danger"):
         b["style"] = style
@@ -125,7 +128,6 @@ def btn(
 
 
 def rows_markup(rows: list[list[dict]]) -> dict:
-    """Build a JSON-ready InlineKeyboardMarkup dict."""
     return {"inline_keyboard": rows}
 
 
@@ -146,11 +148,6 @@ def _serialize_markup(reply_markup, strip_icons: bool = False) -> dict | None:
         return {"inline_keyboard": clean_rows}
     if hasattr(reply_markup, "to_dict"):
         return reply_markup.to_dict()
-    if hasattr(reply_markup, "keyboard"):
-        out = []
-        for row in reply_markup.keyboard:
-            out.append([b.to_dict() if hasattr(b, "to_dict") else dict(b) for b in row])
-        return {"inline_keyboard": out}
     return None
 
 
@@ -159,7 +156,7 @@ def _api_call(method: str, payload: dict) -> dict:
         r = _TG_HTTP.post(
             f"https://api.telegram.org/bot{config.BOT_TOKEN}/{method}",
             json=payload,
-            timeout=12.0,
+            timeout=10.0,
         )
         return r.json()
     except Exception as e:
@@ -167,19 +164,18 @@ def _api_call(method: str, payload: dict) -> dict:
 
 
 def react_message(bot, chat_id: int, message_id: int, emoji: str = "⚡"):
-    try:
+    def _fire():
         _api_call("setMessageReaction", {
             "chat_id": chat_id,
             "message_id": message_id,
             "reaction": [{"type": "emoji", "emoji": emoji}],
             "is_big": False,
         })
-    except Exception:
-        pass
+    _BG_UI_POOL.submit(_fire)
 
 
 def send_rich_draft(chat_id: int, draft_id: int, html_text: str, can_stop: bool = True) -> bool:
-    """Stream an animated Bot API 10.x Rich Message Draft (with <tg-thinking> or partial HTML)."""
+    global _CUSTOM_EMOJI_SUPPORTED
     if not chat_id or int(chat_id) < 0:
         return False
     res = _api_call("sendRichMessageDraft", {
@@ -189,7 +185,8 @@ def send_rich_draft(chat_id: int, draft_id: int, html_text: str, can_stop: bool 
         "can_stop": bool(can_stop),
         "keep_on_stop": True,
     })
-    if not res.get("ok") and ("custom emoji" in res.get("description", "").lower() or "document_invalid" in res.get("description", "").lower()):
+    if not res.get("ok") and any(k in res.get("description", "").lower() for k in ("custom emoji", "document_invalid", "tg-emoji", "emoji")):
+        _CUSTOM_EMOJI_SUPPORTED = False
         res = _api_call("sendRichMessageDraft", {
             "chat_id": chat_id,
             "draft_id": max(1, int(draft_id)),
@@ -218,8 +215,12 @@ def send_rich(
     reply_markup=None,
     business_connection_id: str = None,
 ):
-    """Send Bot API 10.x Rich Message first, gracefully falling back to classic HTML if needed."""
+    """Send Bot API 10.x Rich Message with one-shot custom-emoji capability caching."""
+    global _CUSTOM_EMOJI_SUPPORTED
     rich_html = sanitize_rich_html(text)
+    if _CUSTOM_EMOJI_SUPPORTED is False:
+        rich_html = strip_tg_emoji(rich_html)
+
     payload: dict = {
         "chat_id": chat_id,
         "rich_message": {"html": rich_html[:32000]},
@@ -228,7 +229,7 @@ def send_rich(
         payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
     if business_connection_id:
         payload["business_connection_id"] = business_connection_id
-    mk = _serialize_markup(reply_markup, strip_icons=False)
+    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
     if mk:
         payload["reply_markup"] = mk
 
@@ -237,8 +238,8 @@ def send_rich(
         return _DictMsg(res.get("result", {}))
 
     desc = (res.get("description") or "").lower()
-    # Retry sendRichMessage without custom emojis / button icons if bot doesn't have Fragment/Premium icon rights
     if any(k in desc for k in ("custom emoji", "document_invalid", "icon_custom_emoji", "tg-emoji", "emoji")):
+        _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
         mk_clean = _serialize_markup(reply_markup, strip_icons=True)
         if mk_clean:
@@ -247,7 +248,6 @@ def send_rich(
         if res2.get("ok"):
             return _DictMsg(res2.get("result", {}))
 
-    # Retry without button style if client/API rejects style
     if "style" in desc or "button" in desc:
         if mk:
             for row in payload.get("reply_markup", {}).get("inline_keyboard", []):
@@ -258,7 +258,6 @@ def send_rich(
         if res3.get("ok"):
             return _DictMsg(res3.get("result", {}))
 
-    # Classic HTML fallback (or mocked bot.send_message in tests)
     classic = strip_tg_emoji(to_classic_html(rich_html))[:4096]
     kwargs: dict = {"parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_to:
@@ -266,7 +265,6 @@ def send_rich(
     if reply_markup is not None and not isinstance(reply_markup, dict):
         kwargs["reply_markup"] = reply_markup
     elif mk:
-        # Convert dict markup cleanly for classic fallback
         kwargs["reply_markup"] = _dict_to_telebot_markup(_serialize_markup(reply_markup, strip_icons=True))
     if business_connection_id:
         kwargs["business_connection_id"] = business_connection_id
@@ -280,14 +278,17 @@ def send_rich(
 
 
 def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
-    """Edit an existing Rich or HTML message using Bot API 10.x editMessageText(rich_message=...)."""
+    global _CUSTOM_EMOJI_SUPPORTED
     rich_html = sanitize_rich_html(text)
+    if _CUSTOM_EMOJI_SUPPORTED is False:
+        rich_html = strip_tg_emoji(rich_html)
+
     payload: dict = {
         "chat_id": chat_id,
         "message_id": int(message_id),
         "rich_message": {"html": rich_html[:32000]},
     }
-    mk = _serialize_markup(reply_markup, strip_icons=False)
+    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
     if mk:
         payload["reply_markup"] = mk
 
@@ -300,6 +301,7 @@ def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
         return None
 
     if any(k in desc for k in ("custom emoji", "document_invalid", "icon_custom_emoji", "tg-emoji", "emoji")):
+        _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
         mk_clean = _serialize_markup(reply_markup, strip_icons=True)
         if mk_clean:
@@ -308,7 +310,6 @@ def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
         if res2.get("ok") or "message is not modified" in (res2.get("description") or "").lower():
             return _DictMsg(res2.get("result", {})) if isinstance(res2.get("result"), dict) else True
 
-    # Fallback to classic edit_message_text
     classic = strip_tg_emoji(to_classic_html(rich_html))[:4096]
     kwargs: dict = {"parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup is not None:
@@ -327,12 +328,11 @@ def send_widget(
     bot,
     chat_id: int,
     widget_html: str,
-    height: int = 230,
+    height: int = 215,
     caption: str = "",
     reply_markup=None,
     fallback_rich_html: str = "",
 ):
-    """Send an interactive Bot API 10.4 HTML Widget in private chats, falling back to sendRichMessage."""
     if int(chat_id) > 0:
         payload: dict = {
             "chat_id": chat_id,
@@ -356,7 +356,7 @@ def send_widget(
 def _dict_to_telebot_markup(mk_dict: dict | None):
     if not mk_dict:
         return None
-    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
     kb = InlineKeyboardMarkup()
     for row in mk_dict.get("inline_keyboard", []):
         btns = []
@@ -366,8 +366,6 @@ def _dict_to_telebot_markup(mk_dict: dict | None):
                 kw["callback_data"] = item["callback_data"]
             elif "url" in item:
                 kw["url"] = item["url"]
-            elif "web_app" in item:
-                kw["web_app"] = WebAppInfo(url=item["web_app"]["url"])
             elif "copy_text" in item:
                 kw["callback_data"] = "noop_copy"
             btns.append(InlineKeyboardButton(item["text"], **kw))
@@ -377,39 +375,38 @@ def _dict_to_telebot_markup(mk_dict: dict | None):
 
 
 def build_kizora_hub_widget(name: str, plan: str, model_label: str, credits: int, private_on: bool) -> str:
-    """Compact iOS-styled HTML Widget card for Telegram Bot API 10.4 sendWidget."""
     priv_pill = "ON" if private_on else "OFF"
-    priv_col = "#fb7185" if private_on else "#34d399"
+    priv_col = "#ff375f" if private_on else "#30d158"
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,SF Pro Display,Inter,sans-serif}}
-body{{background:transparent;color:#f8fafc;padding:2px}}
-.card{{background:linear-gradient(145deg,#0c1222,#131b31);border:1px solid rgba(148,163,184,.2);border-radius:18px;padding:14px}}
+body{{background:transparent;color:#f5f5f7;padding:2px}}
+.card{{background:linear-gradient(145deg,#0d0d10,#18181f);border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:14px}}
 .top{{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}}
 .logo{{display:flex;align-items:center;gap:8px}}
-.orb{{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,#38bdf8,#818cf8);display:grid;place-items:center;font-weight:800;font-size:14px}}
+.orb{{width:30px;height:30px;border-radius:10px;background:linear-gradient(135deg,#0a84ff,#5e5ce6);display:grid;place-items:center;font-weight:800;font-size:15px}}
 .ttl{{font-size:15px;font-weight:700;letter-spacing:-.2px}}
-.sub{{font-size:11px;color:#94a3b8}}
+.sub{{font-size:11px;color:#98989f}}
 .pill{{font-size:10px;font-weight:700;padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.07);color:{priv_col};border:1px solid rgba(255,255,255,.1)}}
 .grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}}
-.stat{{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:8px}}
-.k{{font-size:10px;color:#94a3b8;margin-bottom:2px}}
-.v{{font-size:12px;font-weight:700;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.stat{{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:8px}}
+.k{{font-size:10px;color:#98989f;margin-bottom:2px}}
+.v{{font-size:12px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .caps{{display:flex;flex-wrap:wrap;gap:5px}}
-.tag{{font-size:10px;padding:4px 8px;border-radius:8px;background:rgba(56,189,248,.12);color:#bae6fd;border:1px solid rgba(56,189,248,.22)}}
+.tag{{font-size:10px;padding:4px 8px;border-radius:8px;background:rgba(10,132,255,.16);color:#cce5ff;border:1px solid rgba(10,132,255,.28)}}
 </style></head><body><div class="card">
 <div class="top"><div class="logo"><div class="orb">K</div><div><div class="ttl">Kizora AI</div><div class="sub">Hi, {name}</div></div></div><div class="pill">Private {priv_pill}</div></div>
 <div class="grid">
-<div class="stat"><div class="k">Engine</div><div class="v">{model_label}</div></div>
+<div class="stat"><div class="k">Model</div><div class="v">{model_label}</div></div>
 <div class="stat"><div class="k">Plan</div><div class="v">{plan.upper()}</div></div>
 <div class="stat"><div class="k">Credits</div><div class="v">{credits}</div></div>
 </div>
 <div class="caps">
-<span class="tag">🌐 Web Search</span><span class="tag">🧠 Memory</span><span class="tag">🎨 Image AI</span><span class="tag">💎 TON</span><span class="tag">🔌 Apps</span><span class="tag">⏰ Schedule</span>
+<span class="tag">🔍 Live Search</span><span class="tag">🧠 Memory</span><span class="tag">🎨 Image AI</span><span class="tag">🔗 Auth Apps</span><span class="tag">💎 TON</span><span class="tag">⏰ Reminders</span>
 </div></div></body></html>"""
 
 
 class AnimatedThinkingCard:
-    """Bot API 10.x thinking draft (<tg-thinking>) + rich message finalizer."""
+    """Zero-latency Bot API 10.x thinking draft (async background) + instant Rich finalizer."""
 
     def __init__(self, bot, chat_id: int, reply_to: int = None, business_connection_id: str = None):
         self.bot = bot
@@ -417,48 +414,22 @@ class AnimatedThinkingCard:
         self.reply_to = reply_to
         self.business_connection_id = business_connection_id
         self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
-        self.used_draft = False
-        self.msg = None
 
     def start(self, label: str = "Thinking..."):
-        if self.business_connection_id:
+        if self.business_connection_id or int(self.chat_id) <= 0:
             return
-        if int(self.chat_id) > 0:
-            ok = send_rich_draft(
-                self.chat_id,
-                self.draft_id,
-                f"<tg-thinking>{pe('think')} <b>Kizora AI</b> — {label}</tg-thinking>",
-                can_stop=True,
-            )
-            if ok:
-                self.used_draft = True
-                return
-        self.msg = send_rich(
-            self.bot,
+        # Fire thinking draft asynchronously so LLM execution starts with 0ms delay
+        _BG_UI_POOL.submit(
+            send_rich_draft,
             self.chat_id,
-            f"{pe('think')} <b>Kizora AI</b>\n<i>{label}</i>",
-            reply_to=self.reply_to,
+            self.draft_id,
+            f"<tg-thinking>{pe('think')} <b>Kizora AI</b> — {label}</tg-thinking>",
+            True,
         )
-
-    def update(self, label: str):
-        if self.used_draft and int(self.chat_id) > 0:
-            send_rich_draft(
-                self.chat_id,
-                self.draft_id,
-                f"<tg-thinking>{pe('search')} <b>Kizora AI</b> — {label}</tg-thinking>",
-                can_stop=True,
-            )
-        elif self.msg:
-            edit_rich(self.bot, self.chat_id, self.msg.message_id, f"{pe('search')} <b>Kizora AI</b>\n<i>{label}</i>")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
         rich = sanitize_rich_html(final_html)
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
-
-        if self.msg and not self.used_draft:
-            edit_rich(self.bot, self.chat_id, self.msg.message_id, full_text, reply_markup=reply_markup)
-            return
-
         send_rich(
             self.bot,
             self.chat_id,
