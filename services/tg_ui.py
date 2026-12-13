@@ -564,8 +564,8 @@ def build_emoji_inspector_card(details: list[dict]) -> tuple[str, dict | None]:
         f"{rows_html}</table>\n"
         f"<footer>Tap Copy ID below or copy directly from the table.</footer>"
     )
-    copy_btns = [{"text": f"📋 Copy {d['emoji']} ID", "copy_text": d["id"], "style": "primary"} for d in details[:4]]
-    return html_msg, buttons_from_tool_specs(copy_btns, include_feedback=True)
+    copy_btns = [{"text": f"Copy {d['emoji']} ID", "copy_text": d["id"], "style": "primary", "emoji_key": "sparkle"} for d in details[:4]]
+    return html_msg, buttons_from_tool_specs(copy_btns, include_feedback=False)
 
 
 def feedback_row() -> list[dict]:
@@ -579,8 +579,8 @@ def feedback_markup() -> dict:
     return rows_markup([feedback_row()])
 
 
-def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = True):
-    """Build a compact 2-per-row Rich InlineKeyboardMarkup from agent tool button specs."""
+def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = False):
+    """Build a compact 2-per-row Bot API 10.x Rich InlineKeyboardMarkup from agent tool button specs."""
     clean: list[dict] = []
     seen: set[str] = set()
     for sp in (specs or [])[:6]:
@@ -595,6 +595,7 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = T
                 callback_data=sp.get("callback_data"),
                 style=sp.get("style"),
                 copy_text=sp.get("copy_text"),
+                emoji_key=sp.get("emoji_key"),
             )
         )
     rows = [clean[i : i + 2] for i in range(0, len(clean), 2)] if clean else []

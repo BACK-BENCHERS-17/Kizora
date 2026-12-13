@@ -1654,7 +1654,6 @@ def cmd_start(msg):
 
     thread_id = getattr(msg, "message_thread_id", None) or None
     text = _build_welcome(uid, name, lang)
-    react_message(bot, msg.chat.id, msg.message_id, "👋")
     sync_log_chat_message(msg.chat.id, uid, name, "user", "/start", thread_id=thread_id or 0)
     sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", text, thread_id=thread_id or 0)
     send_rich(
@@ -2180,7 +2179,6 @@ if hasattr(bot, "business_message_handler"):
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
             theme = pick_question_theme(raw_text)
-            react_message(bot, msg.chat.id, msg.message_id, theme["reaction"])
             res = run_agent_turn(
                 query=full_query,
                 uid=sender.id,
@@ -2196,10 +2194,11 @@ if hasattr(bot, "business_message_handler"):
             reply_html = res.get("response", "")
             if reply_html:
                 reply_html = enrich_rich_with_emojis(reply_html, icon_key=theme["icon_key"])
-                reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=True)
+                reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False)
                 send_rich(bot, msg.chat.id, reply_html, reply_to=msg.message_id, reply_markup=reply_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
                 sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True)
-                react_message(bot, msg.chat.id, msg.message_id, theme["done_reaction"])
+                if res.get("reaction"):
+                    react_message(bot, msg.chat.id, msg.message_id, res["reaction"])
         except Exception as e:
             print(f"[business] Message handler error: {e}")
 
@@ -2619,7 +2618,7 @@ def handle_text(msg):
                         sync_add_chat_history(uid, "user", f"[Image] {vision_prompt}", thread_id=thread_id)
                         sync_add_chat_history(uid, "assistant", response, thread_id=thread_id)
                     
-                    send_rich(bot, msg.chat.id, response, reply_to=msg.message_id, reply_markup=feedback_markup(), message_thread_id=thread_id or None)
+                    send_rich(bot, msg.chat.id, response, reply_to=msg.message_id, message_thread_id=thread_id or None)
                     sync_set_last_msg(uid)
                 else:
                     bot.reply_to(msg, f"<b>Vision Error:</b> {result.get('message','unknown')}", parse_mode="HTML")
@@ -2827,7 +2826,7 @@ def handle_text(msg):
 
     if not prompt: return
 
-    if is_any_url(prompt):
+    if is_dl_url(prompt) or is_terabox_url(prompt):
         url = extract_url(prompt)
         if url:
             handle_download(msg, url)
@@ -2873,7 +2872,6 @@ def handle_text(msg):
     theme      = pick_question_theme(prompt)
 
     send_typing(msg.chat.id, message_thread_id=thread_id or None)
-    react_message(bot, msg.chat.id, msg.message_id, theme["reaction"])
     card = AnimatedThinkingCard(
         bot,
         msg.chat.id,
@@ -2936,10 +2934,11 @@ def handle_text(msg):
         if priv:
             meta_parts.append("🔒 Private")
         footer = " • ".join(meta_parts)
-        reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=True)
+        reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=False)
 
         card.stream_finish(response, footer_html=footer, reply_markup=reply_kb)
-        react_message(bot, msg.chat.id, msg.message_id, theme["done_reaction"])
+        if result.get("reaction"):
+            react_message(bot, msg.chat.id, msg.message_id, result["reaction"])
 
         if result.get("trigger_widget"):
             fresh_b = sync_get_user_bundle(uid, thread_id=thread_id)

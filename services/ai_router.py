@@ -125,7 +125,9 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
-- Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.) and call manage_settings / manage_memory / manage_skill whenever appropriate.
+- Self-improvement: notice user preferences, corrections, and repeated tasks, and autonomously call manage_memory(action='adapt_style', ...) or manage_skill(action='create', ...) to continuously upgrade yourself.
+- Autonomous reactions: ONLY when a user message genuinely warrants a reaction (warmth, win, humor, surprise, gratitude — NOT on routine questions), optionally include one <react emoji="🔥"/> tag (e.g. 👍 ❤️ 🔥 🥰 👏 🤔 🤯 🎉 ⚡ 👀 🫡) in your reply; omit <react> otherwise.
+- Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.).
 - NEVER print raw function/tool call brackets like [open_hub_widget()] or <tool_call> in your message.
 
 OUTPUT FORMAT (Telegram Rich HTML):
@@ -294,10 +296,23 @@ _OPENAI_TOOLS = [
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 _BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image)\([^)]*\)\]", re.I)
+_REACT_TAG_RE = re.compile(r"<react\s+emoji=[\"']([^\"']+)[\"']\s*/?>", re.I)
+_ALLOWED_REACTIONS = {"👍", "❤️", "🔥", "🥰", "👏", "🤔", "🤯", "🎉", "⚡", "👀", "🫡", "😁", "👎"}
 _LIVE_QUERY_RE = re.compile(
     r"\b(latest|today|tonight|news|price|rate|usd|inr|crypto|live|weather|forecast|temperature|score|current|now|2026|2027|trending|search|google|update|stock|btc|bitcoin|ton|eth|sol|gold|who|when|release|version)\b",
     re.I,
 )
+
+
+def _extract_reaction_tag(text: str) -> str:
+    if not text:
+        return ""
+    m = _REACT_TAG_RE.search(text)
+    if m:
+        em = m.group(1).strip()
+        if em in _ALLOWED_REACTIONS:
+            return em
+    return ""
 
 
 def _sanitize_model_output(text: str) -> str:
@@ -305,6 +320,7 @@ def _sanitize_model_output(text: str) -> str:
         return ""
     s = _TOOL_CALL_RE.sub("", text)
     s = _BRACKET_TOOL_RE.sub("", s)
+    s = _REACT_TAG_RE.sub("", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
@@ -946,24 +962,24 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             if action == "switch_network":
                 net = str(args.get("network", "testnet")).lower()
                 w = switch_wallet_network(uid, net)
-                return {"switched": w, "_ui_buttons": [{"text": "💎 Open Wallet", "callback_data": "kizora_wallet", "style": "primary"}]}
+                return {"switched": w, "_ui_buttons": [{"text": "Open Wallet", "callback_data": "kizora_wallet", "style": "primary", "emoji_key": "wallet"}]}
             if action == "prepare_send":
                 to_addr = str(args.get("to_address", "")).strip()
                 amt = float(args.get("amount_ton", 0.0) or 0.0)
                 res = sign_transfer_intent(uid, to_addr, amt)
                 btns = []
                 if res.get("deeplink"):
-                    btns.append({"text": f"💎 Send {amt} TON", "url": res["deeplink"], "style": "primary"})
+                    btns.append({"text": f"Send {amt} TON", "url": res["deeplink"], "style": "primary", "emoji_key": "wallet"})
                 res["_ui_buttons"] = btns
                 return res
             if action == "stars_plans":
                 btns = [
-                    {"text": f"⭐ {info['title']} ({info['stars']} XTR)", "callback_data": f"buy_{pid}", "style": "primary" if pid == "plan_pro" else None}
+                    {"text": f"{info['title']} ({info['stars']} XTR)", "callback_data": f"buy_{pid}", "style": "primary" if pid == "plan_pro" else None, "emoji_key": "star"}
                     for pid, info in STAR_PRODUCTS.items()
                 ]
                 return {"plans": STAR_PRODUCTS, "_ui_buttons": btns}
             w = get_wallet_summary(uid)
-            w["_ui_buttons"] = [{"text": "📋 Copy TON Address", "copy_text": w["address"], "style": "primary"}]
+            w["_ui_buttons"] = [{"text": "Copy TON Address", "copy_text": w["address"], "style": "primary", "emoji_key": "wallet"}]
             return w
 
         if tool_name == "generate_image":
@@ -1132,6 +1148,7 @@ def run_agent_turn(
 
         match = _TOOL_CALL_RE.search(reply) if (enable_tools and not image_data) else None
         if not match:
+            reaction = _extract_reaction_tag(reply)
             return {
                 "status": "success",
                 "response": _sanitize_model_output(reply),
@@ -1140,6 +1157,7 @@ def run_agent_turn(
                 "images": generated_images,
                 "ui_buttons": ui_buttons,
                 "trigger_widget": trigger_widget,
+                "reaction": reaction,
                 "private_mode": priv,
             }
 
@@ -1148,6 +1166,7 @@ def run_agent_turn(
             tool_name = call_obj.get("tool", "")
             tool_args = call_obj.get("args") or {}
         except Exception:
+            reaction = _extract_reaction_tag(reply)
             return {
                 "status": "success",
                 "response": _sanitize_model_output(reply) or reply,
@@ -1156,6 +1175,7 @@ def run_agent_turn(
                 "images": generated_images,
                 "ui_buttons": ui_buttons,
                 "trigger_widget": trigger_widget,
+                "reaction": reaction,
                 "private_mode": priv,
             }
 
@@ -1178,6 +1198,7 @@ def run_agent_turn(
         _emit_status("✨ Writing your answer...")
 
     final_reply, model_label = call_free_llm(messages, model_key=model_key, has_image=False)
+    reaction = _extract_reaction_tag(final_reply)
     return {
         "status": "success",
         "response": _sanitize_model_output(final_reply) or final_reply,
@@ -1186,5 +1207,6 @@ def run_agent_turn(
         "images": generated_images,
         "ui_buttons": ui_buttons,
         "trigger_widget": trigger_widget,
+        "reaction": reaction,
         "private_mode": priv,
     }

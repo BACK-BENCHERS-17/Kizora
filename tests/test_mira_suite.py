@@ -479,8 +479,7 @@ def test_autonomous_tools_topics_and_live_theme():
     assert len(statuses) >= 2
     assert db_mod.sync_get_user_model(8801) == "auto:fast"
     assert db_mod.sync_get_user_persona(8801) == "sarcastic"
-    kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=True)
-    assert kb and kb["inline_keyboard"][-1][0]["text"] == "👍"
+    assert buttons_from_tool_specs(res.get("ui_buttons")) is None
 
 
 def test_domain_dns_and_redirect_inspection():
@@ -527,9 +526,15 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     from types import SimpleNamespace
     from services.tg_ui import build_emoji_inspector_card, extract_custom_emoji_ids
     from services.skills_registry import create_or_update_skill, list_all_skills, remove_skill
-    from services.ai_router import _sanitize_model_output
+    from services.ai_router import _extract_reaction_tag, _sanitize_model_output
 
-    assert _sanitize_model_output("Here it is! [open_hub_widget()] Ready.") == "Here it is!  Ready."
+    assert _sanitize_model_output("Here it is! [open_hub_widget()] Ready. <react emoji=\"🔥\"/>") == "Here it is!  Ready."
+    assert _extract_reaction_tag("Nice work! <react emoji=\"🔥\"/>") == "🔥"
+    assert _extract_reaction_tag("Routine answer.") == ""
+
+    import bot as bot_mod
+    assert bot_mod.is_dl_url("https://iflex.eu.cc") is False
+    assert bot_mod.is_dl_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") is True
 
     fake_msg = SimpleNamespace(
         entities=[SimpleNamespace(type="custom_emoji", custom_emoji_id="5535034915403333642")],
