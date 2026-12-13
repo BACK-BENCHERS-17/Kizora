@@ -26,10 +26,10 @@ TON_ENDPOINTS = {
 }
 
 STAR_PRODUCTS = {
-    "plan_basic":  {"title": "Kizora Mira Basic (30d)",     "stars": 50,  "plan": "basic",     "credits": 25},
-    "plan_pro":    {"title": "Kizora Mira Pro (30d)",       "stars": 150, "plan": "pro",       "credits": 100},
-    "plan_ultra":  {"title": "Kizora Mira Ultra (30d)",     "stars": 350, "plan": "ultra",     "credits": 300},
-    "credits_50":  {"title": "50 Mira AI Media Credits",    "stars": 25,  "plan": None,        "credits": 50},
+    "plan_basic":  {"title": "Kizora Basic (30d)",     "stars": 50,  "plan": "basic",     "credits": 25},
+    "plan_pro":    {"title": "Kizora Pro (30d)",       "stars": 150, "plan": "pro",       "credits": 100},
+    "plan_ultra":  {"title": "Kizora Ultra (30d)",     "stars": 350, "plan": "ultra",     "credits": 300},
+    "credits_50":  {"title": "50 Kizora AI Credits",   "stars": 25,  "plan": None,        "credits": 50},
 }
 
 

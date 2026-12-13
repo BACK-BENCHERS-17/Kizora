@@ -285,11 +285,12 @@ def test_fastapi_miniapp_and_hmac_verification():
     client = TestClient(c_gpt.app)
     r_home = client.get("/home")
     assert r_home.status_code == 200
-    assert r_home.json()["name"] == "Kizora Mira API"
+    assert r_home.json()["name"] == "Kizora AI API"
 
     r_app = client.get("/app")
     assert r_app.status_code == 200
-    assert "Kizora Mira" in r_app.text
+    assert "Kizora AI" in r_app.text
+    assert "Mira" not in r_app.text
 
     with patch("services.wallet_service.get_ton_balance", return_value={"ok": True, "ton": 1.25}):
         r_state = client.get("/api/miniapp/state", headers={"X-Dev-Uid": "555123"})
@@ -360,10 +361,9 @@ def test_pg_store_operators_and_datetime_roundtrip():
 
 def test_telegram_start_webhook_end_to_end():
     vercel_app = importlib.import_module("app")
-    import bot as bot_mod
     client = TestClient(vercel_app.app)
 
-    sent_calls = []
+    rich_calls = []
     fake_update = {
         "update_id": 777001,
         "message": {
@@ -376,8 +376,37 @@ def test_telegram_start_webhook_end_to_end():
         },
     }
 
-    with patch.object(bot_mod.bot, "send_message", side_effect=lambda *a, **kw: sent_calls.append((a, kw))):
+    def _fake_api(method, payload):
+        rich_calls.append((method, payload))
+        return {"ok": True, "result": {"message_id": 55}}
+
+    with patch("services.tg_ui._api_call", side_effect=_fake_api):
         r = client.post("/api/telegram/webhook", json=fake_update)
     assert r.status_code == 200
-    assert len(sent_calls) == 1
-    assert "KIZORA MIRA AI" in sent_calls[0][0][1]
+    assert any(m == "sendRichMessage" for m, _ in rich_calls)
+    sent_payload = [p for m, p in rich_calls if m == "sendRichMessage"][0]
+    html_body = sent_payload["rich_message"]["html"]
+    assert "Kizora AI" in html_body
+    assert "Mira" not in html_body
+    assert sent_payload["reply_markup"]["inline_keyboard"][0][0]["style"] == "primary"
+
+
+def test_rich_widget_and_live_web_search_formatting():
+    from services.tg_ui import build_kizora_hub_widget, btn, rows_markup
+    from services.ai_router import web_search_free
+
+    widget_html = build_kizora_hub_widget("Arjun", "pro", "Kizora Pro", 100, False)
+    assert len(widget_html) < 4096
+    assert "Kizora AI" in widget_html and "Mira" not in widget_html
+
+    mk = rows_markup([[btn("Copy", copy_text="EQ_TEST", style="primary")]])
+    assert mk["inline_keyboard"][0][0]["copy_text"] == {"text": "EQ_TEST"}
+
+    # Verify multi-source search aggregates Wikipedia/News/DuckDuckGo gracefully
+    with patch("services.ai_router._HTTP") as mock_http:
+        mock_http.post.return_value.status_code = 200
+        mock_http.post.return_value.text = '<a class="result-link" href="https://example.com">Kizora News</a><td class="result-snippet">Latest AI release</td>'
+        mock_http.get.return_value.status_code = 404
+        hits = web_search_free("latest AI", max_results=3)
+    assert len(hits) >= 1
+    assert hits[0]["url"] == "https://example.com"

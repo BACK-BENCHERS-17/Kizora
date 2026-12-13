@@ -55,13 +55,14 @@ from models.db import (
     _month_key, _day_key, VALID_PLANS,
 )
 from lang import t, tf, LANGUAGES, SUPPORTED
-from services.ai_router import FREE_MODEL_CATALOG, generate_image_free, run_agent_turn
+from services.ai_router import MODEL_CATALOG, generate_image_free, run_agent_turn, web_search_free
 from services.integrations import connect_app, disconnect_app, execute_app_action, list_connected_apps
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
 from services.tg_ui import (
-    AnimatedThinkingCard, edit_rich, pe, premium_emojis_enabled,
-    react_message, send_rich, set_premium_emojis_enabled,
+    AnimatedThinkingCard, btn, build_kizora_hub_widget, edit_rich, pe,
+    premium_emojis_enabled, react_message, rows_markup, send_rich, send_widget,
+    set_premium_emojis_enabled,
 )
 from services.userbot_bridge import (
     complete_code_login, disconnect_account, fetch_chat_messages_for_summary,
@@ -755,46 +756,32 @@ def _do_broadcast(origin_msg, text: str):
     except Exception:
         pass
 
-def _webapp_button(uid: int) -> InlineKeyboardButton:
+def _webapp_button(uid: int) -> dict:
     base = (config.WEBAPP_URL or "").strip()
     if base.startswith("https://"):
         sep = "&" if "?" in base else "?"
-        return InlineKeyboardButton("✨ Open Mira App", web_app=WebAppInfo(url=f"{base}{sep}uid={uid}"))
-    return InlineKeyboardButton("✨ Open Mira App", callback_data="mira_miniapp")
+        return btn("Open Kizora App", web_app_url=f"{base}{sep}uid={uid}", style="primary", emoji_key="sparkle")
+    return btn("Open Kizora App", callback_data="kizora_miniapp", style="primary", emoji_key="sparkle")
 
 
-def main_menu_markup(uid: int) -> InlineKeyboardMarkup:
-    lang = ulang(uid)
+def main_menu_markup(uid: int) -> dict:
     priv = is_private_mode(uid)
-    kb = InlineKeyboardMarkup()
-    kb.row(_webapp_button(uid))
-    kb.row(
-        InlineKeyboardButton("🧠 Memory",     callback_data="mira_memory"),
-        InlineKeyboardButton("⏰ Schedules",  callback_data="mira_schedules"),
-    )
-    kb.row(
-        InlineKeyboardButton("🔌 Account & Apps", callback_data="mira_apps"),
-        InlineKeyboardButton("💎 TON Wallet", callback_data="mira_wallet"),
-    )
-    kb.row(
-        InlineKeyboardButton(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="mira_toggle_private"),
-        InlineKeyboardButton("⭐ Stars Plans", callback_data="mira_stars"),
-    )
-    kb.row(
-        InlineKeyboardButton("🤖 AI Model",   callback_data="mira_models"),
-        InlineKeyboardButton("🎭 Personas",   callback_data="menu_persona"),
-    )
-    kb.row(
-        InlineKeyboardButton("👤 Profile",    callback_data="menu_status"),
-        InlineKeyboardButton("📥 Downloader", callback_data="menu_dl"),
-    )
-    kb.row(
-        InlineKeyboardButton("✨ New Chat",   callback_data="menu_newchat"),
-        InlineKeyboardButton("🌐 Language",   callback_data="menu_lang"),
-    )
+    rows = [
+        [_webapp_button(uid), btn("Live Widget", callback_data="kizora_widget", style="success", emoji_key="robot")],
+        [btn("Memory", callback_data="kizora_memory", emoji_key="brain"), btn("Schedules", callback_data="kizora_schedules", emoji_key="bell")],
+        [btn("Connect & Apps", callback_data="kizora_apps", emoji_key="apps"), btn("TON Wallet", callback_data="kizora_wallet", emoji_key="wallet")],
+        [
+            btn(f"Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None, emoji_key="lock"),
+            btn("AI Model", callback_data="kizora_models", emoji_key="bolt"),
+        ],
+        [btn("Web Search", callback_data="kizora_search_hint", emoji_key="search"), btn("Stars Store", callback_data="kizora_stars", emoji_key="star")],
+        [btn("Personas", callback_data="menu_persona"), btn("Downloader", callback_data="menu_dl")],
+        [btn("Profile", callback_data="menu_status"), btn("New Chat", callback_data="menu_newchat")],
+        [btn("Language", callback_data="menu_lang")],
+    ]
     if is_admin(uid):
-        kb.row(InlineKeyboardButton("⚡ Admin Panel", callback_data="menu_admin"))
-    return kb
+        rows.append([btn("Admin Panel", callback_data="menu_admin", style="danger", emoji_key="bolt")])
+    return rows_markup(rows)
 @bot.callback_query_handler(func=lambda c: True)
 def handle_callback(call):
     uid  = call.from_user.id
@@ -881,21 +868,59 @@ def handle_callback(call):
         )
         return
 
-    if d == "mira_miniapp":
+    if d in ("kizora_miniapp", "mira_miniapp"):
         answer()
         base = (config.WEBAPP_URL or f"{config.API_BASE}/app").strip()
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('sparkle')} <b>Kizora Mira Mini App</b>\n\n"
-            f"Dashboard URL: <code>{base}?uid={uid}</code>\n\n"
-            f"<i>Set <code>WEBAPP_URL=https://your-domain/app</code> in .env to open it directly inside Telegram!</i>",
-            back_markup("menu_back", lang),
+            f"{pe('sparkle')} <h3>Kizora Dashboard</h3>\n\n"
+            f"<p>WebApp URL: <code>{base}?uid={uid}</code></p>"
+            f"<footer>Set WEBAPP_URL to an HTTPS /app endpoint to launch natively inside Telegram.</footer>",
+            rows_markup([[btn("Back", callback_data="menu_back")]]),
         )
         return
 
-    if d == "mira_toggle_private":
+    if d == "kizora_widget":
+        answer("Opening live widget...")
+        u = sync_get_user(uid)
+        plan = u.get("plan", "free")
+        mkey = sync_get_user_model(uid)
+        mlabel = MODEL_CATALOG.get(mkey, MODEL_CATALOG["auto:smart"])["label"]
+        w_html = build_kizora_hub_widget(
+            call.from_user.first_name or "User",
+            plan,
+            mlabel,
+            sync_get_credits(uid),
+            is_private_mode(uid),
+        )
+        send_widget(
+            bot,
+            call.message.chat.id,
+            w_html,
+            height=215,
+            caption=f"{pe('sparkle')} <b>Kizora Live Hub</b>",
+            reply_markup=rows_markup([[_webapp_button(uid), btn("Menu", callback_data="menu_back")]]),
+            fallback_rich_html=_build_welcome(uid, call.from_user.first_name or "there", lang),
+        )
+        return
+
+    if d == "kizora_search_hint":
+        answer()
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('search')} <h3>Live Web Search</h3>\n\n"
+            f"<p>Ask any live question directly in chat (news, prices, weather, releases) or run:</p>\n"
+            f"<pre><code>/search latest AI model benchmarks</code></pre>"
+            f"<footer>Powered by Kizora Live Search &amp; URL Reader</footer>",
+            rows_markup([[btn("Back", callback_data="menu_back")]]),
+        )
+        return
+
+    if d in ("kizora_toggle_private", "mira_toggle_private"):
         new_val = not is_private_mode(uid)
         set_private_mode(uid, new_val)
         answer(f"Private Mode {'ON' if new_val else 'OFF'}")
@@ -903,7 +928,7 @@ def handle_callback(call):
         edit_rich(bot, call.message.chat.id, call.message.message_id, _build_welcome(uid, name, lang), main_menu_markup(uid))
         return
 
-    if d == "mira_models":
+    if d in ("kizora_models", "mira_models"):
         answer()
         current = sync_get_user_model(uid)
         edit_rich(bot, call.message.chat.id, call.message.message_id, _model_text(current), model_select_markup(current))
@@ -911,106 +936,111 @@ def handle_callback(call):
 
     if d.startswith("set_model_"):
         mkey = d[len("set_model_"):]
-        if mkey in FREE_MODEL_CATALOG:
+        if mkey in MODEL_CATALOG:
             sync_set_user_model(uid, mkey)
-            answer(f"Model: {mkey}")
+            answer(f"Switched to {MODEL_CATALOG[mkey]['label']}")
             edit_rich(bot, call.message.chat.id, call.message.message_id, _model_text(mkey), model_select_markup(mkey))
         else:
             answer("Unknown model")
         return
 
-    if d == "mira_memory":
+    if d in ("kizora_memory", "mira_memory"):
         answer()
         mems = list_memories(uid, limit=15)
         priv = is_private_mode(uid)
-        lines = [f"{pe('brain')} <b>Persistent Social Memory</b>\nPrivate Mode: <b>{'ON (Zero Retention)' if priv else 'OFF'}</b>\n"]
+        lines = [
+            f"{pe('brain')} <h3>Persistent Memory</h3>",
+            f"<p>Private Mode: <b>{'ON (Zero Retention)' if priv else 'OFF'}</b></p>",
+        ]
         if mems:
-            for m in mems[:10]:
-                lines.append(f"• <code>[{m.get('category', 'fact')}]</code> {m.get('content', '')}")
+            lines.append("<ul>" + "".join(
+                f"<li><code>{m.get('category', 'fact')}</code> — {m.get('content', '')}</li>" for m in mems[:10]
+            ) + "</ul>")
         else:
-            lines.append("<i>No memories saved yet. Chat naturally or use /memory add &lt;fact&gt;.</i>")
-        kb = InlineKeyboardMarkup()
-        kb.row(
-            InlineKeyboardButton("🗑 Clear Memory", callback_data="mira_memory_clear"),
-            InlineKeyboardButton("Back", callback_data="menu_back"),
-        )
+            lines.append("<p><i>No memories stored yet. Chat naturally or run <code>/memory add ...</code>.</i></p>")
+        kb = rows_markup([
+            [btn("Clear Memory", callback_data="kizora_memory_clear", style="danger"), btn("Back", callback_data="menu_back")],
+        ])
         edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), kb)
         return
 
-    if d == "mira_memory_clear":
+    if d in ("kizora_memory_clear", "mira_memory_clear"):
         cnt = clear_memories(uid)
         answer(f"Cleared {cnt} memories")
-        edit_rich(bot, call.message.chat.id, call.message.message_id, f"{pe('check')} Cleared <b>{cnt}</b> stored memories.", back_markup("menu_back", lang))
+        edit_rich(bot, call.message.chat.id, call.message.message_id, f"{pe('check')} Cleared <b>{cnt}</b> stored memories.", rows_markup([[btn("Back", callback_data="menu_back")]]))
         return
 
-    if d == "mira_schedules":
+    if d in ("kizora_schedules", "mira_schedules"):
         answer()
         items = list_user_schedules(uid)
-        lines = [f"{pe('bell')} <b>Active Reminders & Briefings</b>\n"]
+        lines = [f"{pe('bell')} <h3>Schedules &amp; Reminders</h3>"]
         if items:
-            for it in items[:10]:
-                lines.append(f"• <code>{it.get('run_at', '')[:16]}</code> — {it.get('text', '')}")
+            lines.append("<ul>" + "".join(
+                f"<li><code>{it.get('run_at', '')[:16]}</code> — {it.get('text', '')}</li>" for it in items[:10]
+            ) + "</ul>")
         else:
-            lines.append("<i>No active reminders. Try: <code>/remind in 15m check builds</code></i>")
-        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), back_markup("menu_back", lang))
+            lines.append("<p><i>No active schedules. Try <code>/remind in 15m | Check builds</code>.</i></p>")
+        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), rows_markup([[btn("Back", callback_data="menu_back")]]))
         return
 
-    if d == "mira_apps":
+    if d in ("kizora_apps", "mira_apps"):
         answer()
         acct = get_account_status(uid)
         apps = list_connected_apps(uid)
-        lines = [
-            f"{pe('globe')} <b>Telegram Account & App Connectors</b>\n",
-            f"Personal MTProto: <b>{'Connected (@' + (acct.get('username') or 'active') + ')' if acct.get('connected') else 'Not Connected (/connect)'}</b>",
-            f"Telegram Business: <b>{'Connected' if acct.get('business_connected') else 'Link via TG Business Settings'}</b>",
-            f"Auto-Reply Mode: <b>{'ON' if acct.get('auto_reply') else 'OFF'}</b>\n",
-            "<b>External Free Connectors:</b>",
-        ]
-        for a in apps:
-            mark = "✅" if a["connected"] else "⚪"
-            lines.append(f"{mark} <b>{a['provider'].title()}</b>")
-        lines.append("\n<i>Use /connect for Telegram account or /apps for GitHub, Notion, Gmail, Calendar, Webhooks.</i>")
-        kb = InlineKeyboardMarkup()
-        kb.row(
-            InlineKeyboardButton("📱 Connect Telegram", callback_data="mira_start_connect"),
-            InlineKeyboardButton("Back", callback_data="menu_back"),
+        table_rows = "".join(
+            f"<tr><td><b>{a['provider'].title()}</b></td><td>{'Connected' if a['connected'] else 'Off'}</td></tr>"
+            for a in apps
         )
-        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), kb)
+        html_msg = (
+            f"{pe('apps')} <h3>Account &amp; App Connectors</h3>\n"
+            f"<table bordered striped compact>"
+            f"<tr><th>Integration</th><th>Status</th></tr>"
+            f"<tr><td><b>Telegram Account</b></td><td>{'@' + (acct.get('username') or 'Connected') if acct.get('connected') else 'Not linked'}</td></tr>"
+            f"<tr><td><b>Telegram Business</b></td><td>{'Active' if acct.get('business_connected') else 'Off'}</td></tr>"
+            f"{table_rows}</table>\n"
+            f"<footer>Use /connect for Telegram or /apps to link GitHub, Notion, Gmail, Calendar &amp; Webhooks.</footer>"
+        )
+        kb = rows_markup([
+            [btn("Connect Telegram", callback_data="kizora_start_connect", style="primary", emoji_key="lock"), btn("Back", callback_data="menu_back")],
+        ])
+        edit_rich(bot, call.message.chat.id, call.message.message_id, html_msg, kb)
         return
 
-    if d == "mira_start_connect":
+    if d in ("kizora_start_connect", "mira_start_connect"):
         answer()
         _expect(uid, "tg_connect_phone")
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('lock')} <b>Official Telegram Account Connect</b>\n\n"
-            f"Send your phone number with country code (e.g. <code>+919876543210</code>).\n"
-            f"Or use local CLI: <code>python connect_account.py</code>.\n"
-            f"<i>Or connect via Telegram Settings → Telegram Business → Chatbots!</i>\n\nType /cancel to abort.",
-            back_markup("mira_apps", lang),
+            f"{pe('lock')} <h3>Telegram Account Connect</h3>\n\n"
+            f"<p>Send your phone number with country code (e.g. <code>+919876543210</code>), "
+            f"or run <code>python connect_account.py</code> locally.</p>"
+            f"<footer>Or connect via Telegram Settings → Telegram Business → Chatbots. Type /cancel to abort.</footer>",
+            rows_markup([[btn("Back", callback_data="kizora_apps")]]),
         )
         return
 
-    if d == "mira_wallet":
+    if d in ("kizora_wallet", "mira_wallet"):
         answer()
         w = get_wallet_summary(uid)
-        kb = InlineKeyboardMarkup()
-        kb.row(
-            InlineKeyboardButton("🧪 Testnet", callback_data="ton_net_testnet"),
-            InlineKeyboardButton("🌐 Mainnet", callback_data="ton_net_mainnet"),
-        )
-        kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
+        kb = rows_markup([
+            [btn("Copy Address", copy_text=w["address"], style="primary")],
+            [btn("Testnet", callback_data="ton_net_testnet"), btn("Mainnet", callback_data="ton_net_mainnet")],
+            [btn("Back", callback_data="menu_back")],
+        ])
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('wallet')} <b>TON Wallet ({w['network'].upper()})</b>\n\n"
-            f"Address:\n<code>{w['address']}</code>\n\n"
-            f"Balance: <b>{w['balance_ton']} TON</b>\n"
-            f"Safety Cap: <code>{w['max_tx_ton']} TON / tx</code>\n\n"
-            f"<i>Use <code>/tonsend &lt;address&gt; &lt;amount&gt;</code> for bounded transfers.</i>",
+            f"{pe('wallet')} <h3>TON Wallet</h3>\n"
+            f"<table bordered striped compact>"
+            f"<tr><th>Network</th><td><b>{w['network'].upper()}</b></td></tr>"
+            f"<tr><th>Balance</th><td><b>{w['balance_ton']} TON</b></td></tr>"
+            f"<tr><th>Tx Cap</th><td><code>{w['max_tx_ton']} TON</code></td></tr>"
+            f"</table>\n"
+            f"<p>Address: <code>{w['address']}</code></p>"
+            f"<footer>Send intent: /tonsend &lt;address&gt; &lt;amount&gt;</footer>",
             kb,
         )
         return
@@ -1020,35 +1050,35 @@ def handle_callback(call):
         switch_wallet_network(uid, net)
         answer(f"Switched to {net}")
         w = get_wallet_summary(uid)
-        kb = InlineKeyboardMarkup()
-        kb.row(
-            InlineKeyboardButton("🧪 Testnet", callback_data="ton_net_testnet"),
-            InlineKeyboardButton("🌐 Mainnet", callback_data="ton_net_mainnet"),
-        )
-        kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
+        kb = rows_markup([
+            [btn("Copy Address", copy_text=w["address"], style="primary")],
+            [btn("Testnet", callback_data="ton_net_testnet"), btn("Mainnet", callback_data="ton_net_mainnet")],
+            [btn("Back", callback_data="menu_back")],
+        ])
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('wallet')} <b>TON Wallet ({w['network'].upper()})</b>\n\n"
-            f"Address:\n<code>{w['address']}</code>\n\n"
-            f"Balance: <b>{w['balance_ton']} TON</b>",
+            f"{pe('wallet')} <h3>TON Wallet</h3>\n"
+            f"<table bordered striped compact>"
+            f"<tr><th>Network</th><td><b>{w['network'].upper()}</b></td></tr>"
+            f"<tr><th>Balance</th><td><b>{w['balance_ton']} TON</b></td></tr>"
+            f"</table>\n"
+            f"<p>Address: <code>{w['address']}</code></p>",
             kb,
         )
         return
 
-    if d == "mira_stars":
+    if d in ("kizora_stars", "mira_stars"):
         answer()
-        kb = InlineKeyboardMarkup()
-        for pid, prod in STAR_PRODUCTS.items():
-            kb.row(InlineKeyboardButton(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}"))
-        kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
+        rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}", style="primary")] for pid, prod in STAR_PRODUCTS.items()]
+        rows.append([btn("Back", callback_data="menu_back")])
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('star')} <b>Telegram Stars Upgrades</b>\n\nChoose a plan or credit pack to unlock instant Mira Pro features via Telegram Stars (XTR):",
-            kb,
+            f"{pe('star')} <h3>Kizora Stars Store</h3>\n\n<p>Upgrade instantly using Telegram Stars (XTR):</p>",
+            rows_markup(rows),
         )
         return
 
@@ -1673,25 +1703,31 @@ def cmd_start(msg):
     send_rich(bot, msg.chat.id, text, reply_to=msg.message_id, reply_markup=main_menu_markup(uid))
 
 def _build_welcome(uid: int, name: str, lang: str) -> str:
-    plan = sync_get_user(uid).get("plan", "free")
-    badge = PLAN_BADGE.get(plan, plan).strip()
+    plan = sync_get_user(uid).get("plan", "free").upper()
     priv = is_private_mode(uid)
     model_key = sync_get_user_model(uid)
+    model_label = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])["label"]
     credits = sync_get_credits(uid)
     return (
-        f"{pe('sparkle')} <b>KIZORA MIRA AI</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n\n"
-        f"Welcome, <b>{name}</b>!\n"
-        f"Plan: <code>{badge}</code>  |  Model: <code>{model_key}</code>\n"
-        f"Credits: <code>{credits}</code>  |  Private: <code>{'ON' if priv else 'OFF'}</code>\n\n"
-        f"Your Telegram-native personal AI agent & execution assistant:\n"
-        f"• {pe('brain')} Persistent memory + <code>/private</code> zero-retention\n"
-        f"• {pe('bell')} <code>/remind</code> & daily briefings + <code>/schedulepost</code>\n"
-        f"• {pe('globe')} <code>/connect</code> Telegram account + <code>/summarize</code> chats\n"
-        f"• {pe('bolt')} <code>/apps</code> (GitHub, Notion, Gmail, Calendar, Webhooks)\n"
-        f"• {pe('wallet')} <code>/wallet</code> (TON) & <code>/stars</code> upgrades\n"
-        f"• 🎨 <code>/img</code> free art  |  📥 <code>/dl</code> media downloader\n\n"
-        f"<i>Tap a button below or just chat naturally!</i>"
+        f"{pe('sparkle')} <h3>Kizora AI</h3>\n"
+        f"<p>Welcome back, <b>{name}</b>.</p>\n"
+        f"<table bordered striped compact>"
+        f"<tr><th>Engine</th><td><b>{model_label}</b></td></tr>"
+        f"<tr><th>Plan</th><td><code>{plan}</code></td></tr>"
+        f"<tr><th>Credits</th><td><code>{credits}</code></td></tr>"
+        f"<tr><th>Private</th><td><b>{'ON' if priv else 'OFF'}</b></td></tr>"
+        f"</table>\n"
+        f"<details><summary>⚡ Capabilities &amp; Commands</summary>"
+        f"<ul>"
+        f"<li>{pe('search')} <code>/search &lt;query&gt;</code> — Live Web Search &amp; URL Reader</li>"
+        f"<li>{pe('art')} <code>/img &lt;prompt&gt;</code> — AI Image Generation</li>"
+        f"<li>{pe('brain')} <code>/memory</code> &amp; <code>/private</code> — Context Memory</li>"
+        f"<li>{pe('bell')} <code>/remind</code> &amp; <code>/schedulepost</code> — Reminders</li>"
+        f"<li>{pe('apps')} <code>/connect</code> &amp; <code>/apps</code> — Telegram, GitHub, Notion, Gmail</li>"
+        f"<li>{pe('wallet')} <code>/wallet</code> &amp; <code>/stars</code> — TON Wallet &amp; Stars</li>"
+        f"<li>{pe('rocket')} <code>/widget</code> &amp; <code>/app</code> — Interactive Widget &amp; Mini App</li>"
+        f"</ul></details>\n"
+        f"<footer>Tap any action below or send a message directly.</footer>"
     )
 
 @bot.message_handler(commands=["swv"])
@@ -1754,21 +1790,32 @@ def umodel(uid: int) -> str:
     return sync_get_user_model(uid)
 
 
-def model_select_markup(current: str = "auto:smart") -> InlineKeyboardMarkup:
-    kb = InlineKeyboardMarkup()
-    for key, info in FREE_MODEL_CATALOG.items():
-        mark = "✅ " if key == current else ""
-        kb.row(InlineKeyboardButton(f"{mark}{info['label']}", callback_data=f"set_model_{key}"))
-    kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
-    return kb
+def model_select_markup(current: str = "auto:smart") -> dict:
+    rows = []
+    for key, info in MODEL_CATALOG.items():
+        active = key == current
+        rows.append([
+            btn(
+                f"{'✓ ' if active else ''}{info['label']}",
+                callback_data=f"set_model_{key}",
+                style="primary" if active else None,
+                emoji_key="bolt" if active else None,
+            )
+        ])
+    rows.append([btn("Back", callback_data="menu_back")])
+    return rows_markup(rows)
 
 
 def _model_text(current: str) -> str:
-    label = FREE_MODEL_CATALOG.get(current, FREE_MODEL_CATALOG["auto:smart"])["label"]
+    info = MODEL_CATALOG.get(current, MODEL_CATALOG["auto:smart"])
+    rows_html = "".join(
+        f"<tr><td><b>{v['label']}</b>{' ✓' if k == current else ''}</td><td>{v['desc']}</td></tr>"
+        for k, v in MODEL_CATALOG.items()
+    )
     return (
-        f"{pe('robot')} <b>Free Multi-Model Router</b>\n\n"
-        f"Active Route: <b>{label}</b> (<code>{current}</code>)\n\n"
-        "Routes automatically across free Groq, OpenRouter <code>:free</code>, Pollinations, FreeLLMAPI, and Ollama."
+        f"{pe('robot')} <h3>Kizora AI Models</h3>\n"
+        f"<p>Active: <b>{info['label']}</b></p>\n"
+        f"<table bordered striped compact><tr><th>Model</th><th>Specialty</th></tr>{rows_html}</table>"
     )
 
 
@@ -1779,21 +1826,78 @@ def cmd_model(msg):
     send_rich(bot, msg.chat.id, _model_text(cur), reply_to=msg.message_id, reply_markup=model_select_markup(cur))
 
 
-# ───────────────── Mira Feature Commands ─────────────────
+# ───────────────── Kizora Rich Commands ─────────────────
 
-@bot.message_handler(commands=["mira", "miniapp", "app"])
-def cmd_mira(msg):
+@bot.message_handler(commands=["app", "miniapp", "dashboard"])
+def cmd_app(msg):
     uid = msg.from_user.id
-    kb = InlineKeyboardMarkup()
-    kb.row(_webapp_button(uid))
     base = (config.WEBAPP_URL or f"{config.API_BASE}/app").strip()
     send_rich(
         bot,
         msg.chat.id,
-        f"{pe('sparkle')} <b>Kizora Mira Dashboard</b>\n\nLaunch the interactive Mini App below or open:\n<code>{base}?uid={uid}</code>",
+        f"{pe('sparkle')} <h3>Kizora App</h3>\n\n<p>Launch the interactive Mini App dashboard below:</p>\n<footer><code>{base}?uid={uid}</code></footer>",
         reply_to=msg.message_id,
-        reply_markup=kb,
+        reply_markup=rows_markup([[_webapp_button(uid)]]),
     )
+
+
+@bot.message_handler(commands=["widget"])
+def cmd_widget(msg):
+    uid = msg.from_user.id
+    u = sync_get_user(uid)
+    mkey = sync_get_user_model(uid)
+    mlabel = MODEL_CATALOG.get(mkey, MODEL_CATALOG["auto:smart"])["label"]
+    w_html = build_kizora_hub_widget(
+        msg.from_user.first_name or "User",
+        u.get("plan", "free"),
+        mlabel,
+        sync_get_credits(uid),
+        is_private_mode(uid),
+    )
+    send_widget(
+        bot,
+        msg.chat.id,
+        w_html,
+        height=215,
+        caption=f"{pe('sparkle')} <b>Kizora Interactive Hub</b>",
+        reply_markup=rows_markup([[_webapp_button(uid), btn("Menu", callback_data="menu_back")]]),
+        fallback_rich_html=_build_welcome(uid, msg.from_user.first_name or "there", ulang(uid)),
+    )
+
+
+@bot.message_handler(commands=["search", "web"])
+def cmd_search(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        send_rich(
+            bot,
+            msg.chat.id,
+            f"{pe('search')} <h3>Live Web Search</h3>\n<p>Usage: <code>/search your query here</code></p>",
+            reply_to=msg.message_id,
+        )
+        return
+    q = parts[1].strip()
+    card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
+    card.start(f"Searching web for: {q[:60]}...")
+    hits = web_search_free(q, max_results=6)
+    res = run_agent_turn(
+        f"Synthesize a clear, accurate, rich HTML answer for the query '{q}' using these live web search results:\n{json.dumps(hits, ensure_ascii=False)}",
+        uid=uid,
+        first_name=msg.from_user.first_name or "User",
+        username=msg.from_user.username or "None",
+        model_key=sync_get_user_model(uid),
+        chat_id=msg.chat.id,
+        enable_tools=False,
+    )
+    src_links = "".join(
+        f'<li><a href="{h["url"]}">{h["title"][:70]}</a></li>'
+        for h in hits[:5] if h.get("url")
+    )
+    body = res.get("response", "")
+    if src_links:
+        body += f"\n\n<details><summary>🌐 Sources ({len(hits)})</summary><ul>{src_links}</ul></details>"
+    card.stream_finish(body, footer_html=f"{MODEL_CATALOG.get(sync_get_user_model(uid), MODEL_CATALOG['auto:smart'])['label']} • Live Web")
 
 
 @bot.message_handler(commands=["private"])
@@ -2043,19 +2147,21 @@ def cmd_apps(msg):
 def cmd_wallet(msg):
     uid = msg.from_user.id
     w = get_wallet_summary(uid)
-    kb = InlineKeyboardMarkup()
-    kb.row(
-        InlineKeyboardButton("🧪 Testnet", callback_data="ton_net_testnet"),
-        InlineKeyboardButton("🌐 Mainnet", callback_data="ton_net_mainnet"),
-    )
+    kb = rows_markup([
+        [btn("Copy Address", copy_text=w["address"], style="primary")],
+        [btn("Testnet", callback_data="ton_net_testnet"), btn("Mainnet", callback_data="ton_net_mainnet")],
+    ])
     send_rich(
         bot,
         msg.chat.id,
-        f"{pe('wallet')} <b>TON Wallet ({w['network'].upper()})</b>\n\n"
-        f"Address:\n<code>{w['address']}</code>\n\n"
-        f"Balance: <b>{w['balance_ton']} TON</b>\n"
-        f"Safety Limit: <code>{w['max_tx_ton']} TON / tx</code>\n\n"
-        f"Send intent: <code>/tonsend &lt;address&gt; &lt;amount&gt;</code>",
+        f"{pe('wallet')} <h3>TON Wallet</h3>\n"
+        f"<table bordered striped compact>"
+        f"<tr><th>Network</th><td><b>{w['network'].upper()}</b></td></tr>"
+        f"<tr><th>Balance</th><td><b>{w['balance_ton']} TON</b></td></tr>"
+        f"<tr><th>Tx Limit</th><td><code>{w['max_tx_ton']} TON</code></td></tr>"
+        f"</table>\n"
+        f"<p>Address: <code>{w['address']}</code></p>"
+        f"<footer>Send intent: /tonsend &lt;address&gt; &lt;amount&gt;</footer>",
         reply_to=msg.message_id,
         reply_markup=kb,
     )
@@ -2093,15 +2199,13 @@ def cmd_tonsend(msg):
 
 @bot.message_handler(commands=["stars"])
 def cmd_stars(msg):
-    kb = InlineKeyboardMarkup()
-    for pid, prod in STAR_PRODUCTS.items():
-        kb.row(InlineKeyboardButton(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}"))
+    rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}", style="primary")] for pid, prod in STAR_PRODUCTS.items()]
     send_rich(
         bot,
         msg.chat.id,
-        f"{pe('star')} <b>Telegram Stars Store</b>\n\nSelect a plan or credit pack below to pay directly with Telegram Stars:",
+        f"{pe('star')} <h3>Kizora Stars Store</h3>\n\n<p>Select a plan or credit pack below to pay with Telegram Stars:</p>",
         reply_to=msg.message_id,
-        reply_markup=kb,
+        reply_markup=rows_markup(rows),
     )
 
 
@@ -2142,11 +2246,11 @@ if hasattr(bot, "business_connection_handler"):
                 username=getattr(conn.user, "username", "") or "",
                 business_conn_id=conn.id if conn.is_enabled else "",
             )
-            bot.send_message(
+            send_rich(
+                bot,
                 uid,
                 f"{pe('check')} <b>Telegram Business {'Connected' if conn.is_enabled else 'Disconnected'}!</b>\n"
-                f"Mira can now handle your Business DMs automatically.",
-                parse_mode="HTML",
+                f"Kizora AI can now handle your Business DMs automatically.",
             )
         except Exception as e:
             print(f"[business] Connection handler error: {e}")
@@ -2893,7 +2997,7 @@ def handle_text(msg):
 
     react_message(bot, msg.chat.id, msg.message_id, "⚡")
     card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
-    card.start("Routing via Free Multi-Model AI...")
+    card.start("Thinking...")
 
     history = [] if priv else sync_get_chat_history(uid)
     chosen_model = sync_get_user_model(uid)
@@ -2912,35 +3016,25 @@ def handle_text(msg):
             sync_add_chat_history(uid, "user", prompt)
             sync_add_chat_history(uid, "assistant", response)
 
-        kb = None
-        urls = re.findall(r"https?://\S+", response)
-        if urls:
-            kb = InlineKeyboardMarkup()
-            for u in urls[:3]:
-                if u.startswith("https://"):
-                    kb.row(InlineKeyboardButton("🔗 Open Link", web_app=WebAppInfo(url=u)))
-
         sync_set_last_msg(uid)
         mk = _month_key()
         sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
 
-        prov = result.get("provider", "")
+        model_label = result.get("provider") or MODEL_CATALOG.get(chosen_model, MODEL_CATALOG["auto:smart"])["label"]
         tools_used = result.get("tools_used") or []
-        meta_parts = []
-        if prov and prov != "none":
-            meta_parts.append(f"<code>{prov}</code>")
-        if tools_used:
-            meta_parts.append(f"tools: <code>{', '.join(tools_used)}</code>")
+        meta_parts = [model_label]
+        if "web_search" in tools_used:
+            meta_parts.append("Live Web")
         if priv:
-            meta_parts.append("🔒 <i>Private</i>")
+            meta_parts.append("🔒 Private")
         footer = " • ".join(meta_parts)
 
-        card.stream_finish(response, footer_html=footer, reply_markup=kb)
+        card.stream_finish(response, footer_html=footer)
         react_message(bot, msg.chat.id, msg.message_id, "🔥")
 
         for img_url in (result.get("images") or [])[:2]:
             try:
-                bot.send_photo(msg.chat.id, img_url, caption=f"{pe('sparkle')} Generated by Kizora Mira", parse_mode="HTML")
+                bot.send_photo(msg.chat.id, img_url, caption=f"{pe('sparkle')} Generated by Kizora AI", parse_mode="HTML")
             except Exception:
                 pass
     else:
@@ -2951,11 +3045,11 @@ def handle_text(msg):
 if __name__ == "__main__":
     sync_ensure_config()
     print("")
-    print("                   ᴋɪᴢᴏʀᴀ  x  ᴍɪʀᴀ")
+    print("                   ᴋɪᴢᴏʀᴀ  ᴀɪ")
     print("")
     mira_scheduler.start(bot)
     userbot_manager.boot_all()
-    print("[+] Bot running (with Business, Stars, Scheduler & Userbot)...")
+    print("[+] Kizora AI running...")
     try:
         bot.delete_webhook(drop_pending_updates=True)
     except Exception:

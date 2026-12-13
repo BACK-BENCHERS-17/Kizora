@@ -152,7 +152,7 @@ class MiraScheduler:
                         model_key="auto:fast",
                         enable_tools=False,
                     )
-                    msg_html = f"{pe('sparkle')} <b>Daily Mira Briefing</b>\n\n{res.get('response', text)}"
+                    msg_html = f"{pe('sparkle')} <h3>Daily Kizora Briefing</h3>\n\n{res.get('response', text)}"
                     send_rich(self._bot, chat_id, msg_html)
 
                 elif kind == "scheduled_post" and target_chat:
@@ -164,7 +164,7 @@ class MiraScheduler:
                     send_rich(self._bot, chat_id, f"{pe('check')} <b>Scheduled post published</b> to <code>{target_chat}</code>")
 
                 else:
-                    msg_html = f"{pe('bell')} <b>Mira Reminder</b>\n\n{text}"
+                    msg_html = f"{pe('bell')} <h3>Kizora Reminder</h3>\n\n<p>{text}</p>"
                     send_rich(self._bot, chat_id, msg_html)
                 processed += 1
             except Exception as e:

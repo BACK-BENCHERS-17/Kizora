@@ -1,5 +1,5 @@
 [project]
-name = "kizora-mira"
+name = "kizora-ai"
 version = "2.1.0"
 requires-python = ">=3.12"
 dependencies = [

@@ -6,7 +6,7 @@ from services.userbot_bridge import start_phone_login, complete_code_login
 
 
 def main():
-    print("\n=== Kizora x Mira — Official Telegram Account Connect ===")
+    print("\n=== Kizora AI — Official Telegram Account Connect ===")
     print("Your OTP and 2FA password stay strictly on your local machine.\n")
 
     uid_str = input("Your Telegram numeric User ID (e.g. from @userinfobot): ").strip()

@@ -270,23 +270,23 @@ async def lifespan(app: FastAPI):
     stop_xvfb()
 
 
-app = FastAPI(title="Kizora Mira API", lifespan=lifespan)
+app = FastAPI(title="Kizora AI API", lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
 @app.get("/home")
 async def home():
     return {
-        "name": "Kizora Mira API",
+        "name": "Kizora AI API",
         "platform": "vercel" if config.IS_VERCEL else "standalone",
         "routes": {
-            "chat_fast": "/?g=prompt (Free Multi-Model Router)",
-            "mira_agent": "POST /api/mira/chat",
+            "chat_fast": "/?g=prompt (Kizora AI)",
+            "kizora_agent": "POST /api/kizora/chat",
             "mini_app": "/app",
             "telegram_webhook": "POST /api/telegram/webhook",
             "set_webhook": "POST /api/telegram/set-webhook",
             "cron_tick": "GET /api/cron/tick",
-            "image": "/?i=prompt (Free Pollinations)",
+            "image": "/?i=prompt",
         },
     }
 
@@ -390,7 +390,7 @@ async def main(
     # Public browser landing when no bot query params are passed
     if not (i or c or g) and not x_bot_secret:
         return JSONResponse({
-            "name": "Kizora Mira API",
+            "name": "Kizora AI API",
             "status": "online",
             "mini_app": "/app",
             "health": "/ping",
@@ -458,8 +458,9 @@ class MiraChatRequest(BaseModel):
     image_data: str | None = None
 
 
+@app.post("/api/kizora/chat", dependencies=[Depends(require_bot_secret)])
 @app.post("/api/mira/chat", dependencies=[Depends(require_bot_secret)])
-async def mira_agent_chat(req: MiraChatRequest):
+async def kizora_agent_chat(req: MiraChatRequest):
     res = await asyncio.to_thread(
         run_agent_turn,
         req.query,

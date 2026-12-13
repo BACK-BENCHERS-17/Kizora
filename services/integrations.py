@@ -84,7 +84,7 @@ def _github_action(creds: dict, action: str, params: dict) -> dict:
 
     if action == "create_issue":
         repo = params.get("repo", "")
-        title = params.get("title", "Issue from Kizora Mira")
+        title = params.get("title", "Issue from Kizora AI")
         body = params.get("body", "")
         if not repo:
             return {"error": "params.repo (owner/repo) is required"}
@@ -122,7 +122,7 @@ def _notion_action(creds: dict, action: str, params: dict) -> dict:
 
     if action == "create_page":
         parent_id = params.get("database_id") or creds.get("database_id", "")
-        title = params.get("title", "Mira Note")
+        title = params.get("title", "Kizora Note")
         content = params.get("content", "")
         if not parent_id:
             return {"error": "Notion database_id is required"}
@@ -173,7 +173,7 @@ def _gmail_action(creds: dict, action: str, params: dict) -> dict:
 
     if action == "send_email":
         to = params.get("to", "")
-        subject = params.get("subject", "Message from Kizora Mira")
+        subject = params.get("subject", "Message from Kizora AI")
         body = params.get("body", "")
         if not to:
             return {"error": "Recipient 'to' is required."}
