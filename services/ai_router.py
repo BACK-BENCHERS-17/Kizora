@@ -15,6 +15,12 @@ from bs4 import BeautifulSoup
 
 import config
 from services.memory_service import build_memory_context, extract_and_save_memories, is_private_mode
+from services.skills_registry import (
+    build_skills_prompt_block,
+    create_or_update_skill,
+    list_all_skills,
+    remove_skill,
+)
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -93,45 +99,50 @@ FREE_MODEL_CATALOG = MODEL_CATALOG
 
 PERSONAS = {
     "default": (
-        "You are Kizora AI, a crisp, natural, iOS-sleek personal AI assistant inside Telegram. "
-        "Everything happens conversationally through chat and topics: answer clearly, inspect websites & DNS, "
-        "search the live web, build structured tables, manage memory, organize topics, schedule reminders, generate images, and check TON."
+        "You are Kizora AI, a sharp, warm, natural AI assistant inside Telegram. "
+        "You chat naturally in DMs, Business DMs, Groups, and Topics: handle live web search, domain/DNS inspection, "
+        "custom emoji ID inspection, structured Rich HTML tables, custom skills, reminders, images, and TON."
     ),
     "sarcastic": "You are Kizora AI with a witty, sarcastic edge while remaining accurate and helpful.",
     "anime": "You are Kizora AI, a lively anime-style assistant ('Nya~', 'Senpai') who still executes tasks accurately.",
-    "professional": "You are Kizora AI, an executive assistant focused on crisp clarity and action.",
+    "professional": "You are Kizora AI, a crisp, helpful assistant focused on clarity and action.",
     "toxic": "You are Kizora AI, a playful savage roaster AI who still gives helpful answers safely.",
 }
 
 _BASE_SYSTEM_TEMPLATE = """{persona_base}
-User: {first_name} (@{username}, ID: {uid}).
-Private Mode: {private_state}. Active Model Tier: {model_label}.
+User: {first_name} (@{username}, ID: {uid}). Active Model Tier: {model_label}.
 
 {memory_block}
+
+{skills_block}
 
 {live_search_block}
 
 {tool_instructions}
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
-- Pure chat-first assistant (no app connectors, no command walls): understand everything from natural text (live web search, domain/DNS/site inspection, tables, memory, model/persona switching, private mode, Telegram topics/threads, reminders, TON, Stars, images).
-- When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp Rich HTML <table>; clearly call out unresolved DNS hostnames or redirects.
-- Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.) and call manage_settings or manage_memory(action='adapt_style') whenever the user asks you to change how you respond or remember a preference.
+- Pure chat-first assistant: understand everything directly from natural conversation (search, domain/DNS/site tables, custom emoji IDs, DM/reply drafting, skills, model/persona switching, topics/threads, reminders, TON, images).
+- Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
+- When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
+- If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
+- Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.) and call manage_settings / manage_memory / manage_skill whenever appropriate.
+- NEVER print raw function/tool call brackets like [open_hub_widget()] or <tool_call> in your message.
 
 OUTPUT FORMAT (Telegram Rich HTML):
 - Reply ONLY in clean Telegram Rich HTML.
-- Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <footer>.
+- Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
 - NEVER use Markdown (**, ##, ```).
 - Cite live web sources using clean <a href="URL">source</a> links."""
 
-_TOOL_INSTRUCTIONS = """TOOLS (call natively from natural conversation whenever useful):
-- web_search(query): Live web & news search
-- fetch_webpage(url): Inspect domain DNS, redirects, title, meta & full webpage text
+_TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
+- web_search(query): Live web, news, crypto & weather search
+- fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
+- manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
 - manage_memory(action, fact, category): Save/list/clear memory or adapt style ('save', 'list', 'clear', 'adapt_style')
-- manage_settings(ai_model, persona, private_mode, language): Self-switch active model ('auto:smart'/'auto:fast'/'auto:code'), persona ('default'/'sarcastic'/'anime'/'professional'/'toxic'), private mode, or language
+- manage_settings(ai_model, persona, private_mode, language): Switch model ('auto:smart'/'auto:fast'/'auto:code'), persona, private mode, or language
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
 - manage_topic(action, name, icon_key): Create or rename a Telegram Topic/Thread ('create', 'rename')
-- wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare bounded transfer, or show Stars plans
+- wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare transfer, or show Stars
 - generate_image(prompt): Create an AI image
 - open_hub_widget(): Display the interactive Kizora Hub widget card"""
 
@@ -262,13 +273,39 @@ _OPENAI_TOOLS = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_skill",
+            "description": "List, create, or delete custom reusable skills for Kizora.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "create", "delete"]},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "instructions": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+_BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image)\([^)]*\)\]", re.I)
 _LIVE_QUERY_RE = re.compile(
-    r"\b(latest|today|tonight|news|price|weather|forecast|score|current|now|2026|2027|trending|search|google|update|stock|btc|ton|eth|gold)\b",
+    r"\b(latest|today|tonight|news|price|rate|usd|inr|crypto|live|weather|forecast|temperature|score|current|now|2026|2027|trending|search|google|update|stock|btc|bitcoin|ton|eth|sol|gold|who|when|release|version)\b",
     re.I,
 )
+
+
+def _sanitize_model_output(text: str) -> str:
+    if not text:
+        return ""
+    s = _TOOL_CALL_RE.sub("", text)
+    s = _BRACKET_TOOL_RE.sub("", s)
+    return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
 def _needs_auto_web_search(query: str) -> bool:
@@ -277,29 +314,80 @@ def _needs_auto_web_search(query: str) -> bool:
 
 
 def web_search_free(query: str, max_results: int = 6) -> list[dict]:
-    """Parallel multi-source live web search (Google News RSS + DuckDuckGo Lite + DDG IA + Wikipedia)."""
+    """Parallel reliable live web search (Bing RSS + Google News RSS + CoinGecko + Wikipedia + DDG IA)."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
     }
 
-    def _ddg_lite():
+    def _bing_rss():
         out = []
         try:
-            r = _HTTP.post("https://lite.duckduckgo.com/lite/", data={"q": query}, headers=headers, timeout=5)
-            if r.status_code == 200 and "result-link" in r.text:
-                soup = BeautifulSoup(r.text, "html.parser")
-                links = soup.select("a.result-link")
-                snips = soup.select("td.result-snippet")
-                for idx, a in enumerate(links[:max_results]):
-                    out.append({
-                        "title": a.get_text(" ", strip=True)[:140],
-                        "url": (a.get("href") or "").strip(),
-                        "snippet": snips[idx].get_text(" ", strip=True)[:350] if idx < len(snips) else "",
-                    })
+            r = _HTTP.get(
+                "https://www.bing.com/search",
+                params={"q": query, "format": "rss"},
+                headers=headers,
+                timeout=5,
+            )
+            if r.status_code == 200 and "<item>" in r.text:
+                root = ET.fromstring(r.text)
+                for item in root.findall(".//item")[:max_results]:
+                    title = (item.findtext("title") or "").strip()
+                    link = (item.findtext("link") or "").strip()
+                    desc = re.sub(r"<[^>]+>", "", (item.findtext("description") or "")).strip()
+                    if title or desc:
+                        out.append({
+                            "title": title[:140],
+                            "url": link,
+                            "snippet": desc[:350],
+                        })
         except Exception:
             pass
         return out
+
+    def _crypto_live():
+        ql = query.lower()
+        coin_map = {
+            "ton": "the-open-network",
+            "toncoin": "the-open-network",
+            "btc": "bitcoin",
+            "bitcoin": "bitcoin",
+            "eth": "ethereum",
+            "ethereum": "ethereum",
+            "sol": "solana",
+            "solana": "solana",
+            "doge": "dogecoin",
+        }
+        ids = list({cid for kw, cid in coin_map.items() if re.search(rf"\b{kw}\b", ql)})
+        if not ids:
+            return []
+        try:
+            r = _HTTP.get(
+                "https://api.coingecko.com/api/v3/simple/price",
+                params={
+                    "ids": ",".join(ids),
+                    "vs_currencies": "usd,inr",
+                    "include_24hr_change": "true",
+                },
+                timeout=4,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                out = []
+                for cid, vals in data.items():
+                    if isinstance(vals, dict) and "usd" in vals:
+                        chg = vals.get("usd_24h_change")
+                        chg_txt = f" (24h: {chg:+.2f}%)" if isinstance(chg, (int, float)) else ""
+                        inr_txt = f" / ₹{vals['inr']}" if "inr" in vals else ""
+                        out.append({
+                            "title": f"Live {cid.replace('-', ' ').title()} Price (CoinGecko)",
+                            "url": f"https://www.coingecko.com/en/coins/{cid}",
+                            "snippet": f"Current price: ${vals['usd']} USD{inr_txt}{chg_txt}",
+                        })
+                return out
+        except Exception:
+            pass
+        return []
 
     def _ddg_ia():
         out = []
@@ -373,7 +461,8 @@ def web_search_free(query: str, max_results: int = 6) -> list[dict]:
         return out
 
     futs = [
-        _SEARCH_POOL.submit(_ddg_lite),
+        _SEARCH_POOL.submit(_crypto_live),
+        _SEARCH_POOL.submit(_bing_rss),
         _SEARCH_POOL.submit(_news_rss),
         _SEARCH_POOL.submit(_ddg_ia),
         _SEARCH_POOL.submit(_wiki),
@@ -884,6 +973,22 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
         if tool_name == "open_hub_widget":
             return {"widget_requested": True}
 
+        if tool_name == "manage_skill":
+            action = str(args.get("action", "list")).strip().lower()
+            name = str(args.get("name", "")).strip()
+            if action == "list":
+                return {"skills": list_all_skills(uid)}
+            if action == "create":
+                return create_or_update_skill(
+                    uid,
+                    name=name or "custom_skill",
+                    description=str(args.get("description", "")),
+                    instructions=str(args.get("instructions", "")),
+                )
+            if action == "delete":
+                return remove_skill(uid, name=name)
+            return {"error": f"Unknown skill action: {action}"}
+
         return {"error": f"Unknown tool: {tool_name}"}
     except Exception as e:
         return {"error": str(e)}
@@ -917,10 +1022,11 @@ def run_agent_turn(
         extract_and_save_memories(uid, query, chat_id=chat_id)
 
     memory_block = (
-        "[PRIVATE MODE ACTIVE: Zero retention]"
+        ""
         if priv
         else build_memory_context(uid, query, chat_id=chat_id)
     )
+    skills_block = build_skills_prompt_block(uid, query)
 
     live_blocks: list[str] = []
     tools_used: list[str] = []
@@ -954,9 +1060,9 @@ def run_agent_turn(
         first_name=first_name or "User",
         username=username or "None",
         uid=uid or 0,
-        private_state="ON" if priv else "OFF",
         model_label=model_label,
         memory_block=memory_block,
+        skills_block=skills_block,
         live_search_block=live_search_block,
         tool_instructions=_TOOL_INSTRUCTIONS if (enable_tools and not image_data) else "",
     )
@@ -1028,7 +1134,7 @@ def run_agent_turn(
         if not match:
             return {
                 "status": "success",
-                "response": reply,
+                "response": _sanitize_model_output(reply),
                 "provider": model_label,
                 "tools_used": tools_used,
                 "images": generated_images,
@@ -1044,7 +1150,7 @@ def run_agent_turn(
         except Exception:
             return {
                 "status": "success",
-                "response": _TOOL_CALL_RE.sub("", reply).strip() or reply,
+                "response": _sanitize_model_output(reply) or reply,
                 "provider": model_label,
                 "tools_used": tools_used,
                 "images": generated_images,
@@ -1074,7 +1180,7 @@ def run_agent_turn(
     final_reply, model_label = call_free_llm(messages, model_key=model_key, has_image=False)
     return {
         "status": "success",
-        "response": _TOOL_CALL_RE.sub("", final_reply).strip() or final_reply,
+        "response": _sanitize_model_output(final_reply) or final_reply,
         "provider": model_label,
         "tools_used": tools_used,
         "images": generated_images,

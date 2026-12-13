@@ -34,7 +34,11 @@ class _FakeDeleteResult:
 
 class _FakeCursor(list):
     def sort(self, key, direction=1):
-        return self
+        field = key[0][0] if isinstance(key, list) else key
+        d = key[0][1] if isinstance(key, list) else direction
+        items = list(self)
+        items.sort(key=lambda x: str(x.get(field, "")), reverse=(d < 0))
+        return _FakeCursor(items)
 
     def limit(self, n):
         return _FakeCursor(self[:n])
@@ -147,6 +151,8 @@ class _FakeDB:
         self.user_logs = _FakeCollection()
         self.chatbot_settings = _FakeCollection()
         self.ads = _FakeCollection()
+        self.chat_logs = _FakeCollection()
+        self.skills = _FakeCollection()
 
 
 @pytest.fixture(autouse=True)
@@ -383,8 +389,7 @@ def test_telegram_start_webhook_end_to_end():
     assert "Test" in html_body
     assert "Mira" not in html_body
     assert sent_payload.get("message_thread_id") == 42
-    assert sent_payload["reply_markup"]["inline_keyboard"][0][0]["text"] == "👍"
-    assert sent_payload["reply_markup"]["inline_keyboard"][0][1]["text"] == "👎"
+    assert "reply_markup" not in sent_payload
 
 
 def test_rich_widget_and_live_web_search_formatting():
@@ -398,11 +403,22 @@ def test_rich_widget_and_live_web_search_formatting():
     mk = rows_markup([[btn("Copy", copy_text="EQ_TEST", style="primary")]])
     assert mk["inline_keyboard"][0][0]["copy_text"] == {"text": "EQ_TEST"}
 
-    # Verify multi-source search aggregates Wikipedia/News/DuckDuckGo gracefully
+    # Verify multi-source search parses Bing RSS + News RSS + CoinGecko cleanly
+    class _FakeResp:
+        def __init__(self, code=404, text="", data=None):
+            self.status_code = code
+            self.text = text
+            self._data = data or {}
+        def json(self):
+            return self._data
+
+    def _fake_get(url, **kw):
+        if "bing.com/search" in url:
+            return _FakeResp(200, "<rss><channel><item><title>Kizora News</title><link>https://example.com</link><description>Latest AI release</description></item></channel></rss>")
+        return _FakeResp(404, "")
+
     with patch("services.ai_router._HTTP") as mock_http:
-        mock_http.post.return_value.status_code = 200
-        mock_http.post.return_value.text = '<a class="result-link" href="https://example.com">Kizora News</a><td class="result-snippet">Latest AI release</td>'
-        mock_http.get.return_value.status_code = 404
+        mock_http.get.side_effect = _fake_get
         hits = web_search_free("latest AI", max_results=3)
     assert len(hits) >= 1
     assert hits[0]["url"] == "https://example.com"
@@ -505,3 +521,42 @@ def test_keyless_pool_fallback_skips_cooled_models():
     assert "Keyless OK" in msg["content"]
     assert label == "Kizora Pro"
     assert any("ovh.net" in u and m == "Qwen3.5-397B-A17B" for u, m in calls)
+
+
+def test_custom_emoji_inspector_skills_and_business_dm_logging():
+    from types import SimpleNamespace
+    from services.tg_ui import build_emoji_inspector_card, extract_custom_emoji_ids
+    from services.skills_registry import create_or_update_skill, list_all_skills, remove_skill
+    from services.ai_router import _sanitize_model_output
+
+    assert _sanitize_model_output("Here it is! [open_hub_widget()] Ready.") == "Here it is!  Ready."
+
+    fake_msg = SimpleNamespace(
+        entities=[SimpleNamespace(type="custom_emoji", custom_emoji_id="5535034915403333642")],
+        caption_entities=None,
+        sticker=None,
+        reply_to_message=SimpleNamespace(
+            entities=[],
+            caption_entities=[],
+            sticker=SimpleNamespace(custom_emoji_id="5535088426400874513"),
+        ),
+    )
+    ids = extract_custom_emoji_ids(fake_msg)
+    assert ids == ["5535034915403333642", "5535088426400874513"]
+
+    html_card, kb = build_emoji_inspector_card([
+        {"id": "5535034915403333642", "emoji": "✨", "set_name": "AIActions", "format": "Animated (.TGS)"},
+    ])
+    assert "5535034915403333642" in html_card and "AIActions" in html_card
+    assert kb["inline_keyboard"][0][0]["copy_text"] == {"text": "5535034915403333642"}
+
+    # Custom skills CRUD + persistent DM/chat logs
+    saved = create_or_update_skill(8063, "cold_email", "3-line B2B pitch", "Keep pitches under 3 sentences.")
+    assert saved["status"] == "saved"
+    assert any(s["name"] == "cold_email" for s in list_all_skills(8063))
+    assert remove_skill(8063, "cold_email")["status"] == "deleted"
+
+    db_mod.sync_log_chat_message(9911, 1001, "Client", "user", "Price please?", is_business=True)
+    db_mod.sync_log_chat_message(9911, 8063, "Dev", "user", "reply his all msgs", is_business=True)
+    ctx = db_mod.sync_get_recent_chat_context(9911, limit=10)
+    assert len(ctx) == 2 and ctx[0]["text"] == "Price please?"

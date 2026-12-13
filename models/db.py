@@ -14,6 +14,7 @@
 """
 
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -885,3 +886,71 @@ def sync_get_user_bundle(uid: int, thread_id: int = 0) -> dict:
         "restricted": bool(u.get("restricted", False)),
         "counts": u.get("counts", {}),
     }
+
+
+def sync_log_chat_message(
+    chat_id: int,
+    uid: int,
+    sender_name: str,
+    role: str,
+    text: str,
+    thread_id: int = 0,
+    is_business: bool = False,
+):
+    """Persist every DM, Group, Topic & Business message to DB so full context is never lost."""
+    if not text:
+        return
+    try:
+        db = get_sync_db()
+        db.chat_logs.insert_one({
+            "chat_id": int(chat_id),
+            "uid": int(uid),
+            "sender": (sender_name or "User")[:64],
+            "role": role,
+            "text": str(text)[:4000],
+            "thread_id": int(thread_id or 0),
+            "is_business": bool(is_business),
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+    except Exception:
+        pass
+
+
+def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 24) -> list[dict]:
+    try:
+        db = get_sync_db()
+        q: dict = {"chat_id": int(chat_id)}
+        if thread_id:
+            q["thread_id"] = int(thread_id)
+        rows = list(db.chat_logs.find(q).sort("ts", 1))
+        return rows[-limit:]
+    except Exception:
+        return []
+
+
+def sync_save_skill(uid: int, name: str, description: str, instructions: str, scope: str = "user") -> dict:
+    db = get_sync_db()
+    slug = re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_") or "custom_skill"
+    doc = {
+        "uid": int(uid),
+        "name": slug,
+        "description": (description or slug)[:200],
+        "instructions": (instructions or "")[:2500],
+        "scope": scope,
+        "updated": datetime.now(timezone.utc).isoformat(),
+    }
+    db.skills.update_one({"uid": int(uid), "name": slug}, {"$set": doc}, upsert=True)
+    return doc
+
+
+def sync_list_skills(uid: int = None) -> list[dict]:
+    db = get_sync_db()
+    q = {"uid": int(uid)} if uid is not None else {}
+    return list(db.skills.find(q).limit(50))
+
+
+def sync_delete_skill(uid: int, name: str) -> bool:
+    db = get_sync_db()
+    slug = re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_")
+    res = db.skills.delete_one({"uid": int(uid), "name": slug})
+    return getattr(res, "deleted_count", 0) > 0

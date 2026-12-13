@@ -1,0 +1,81 @@
+"""Modular Built-In + User-Creatable Kizora Skills Registry (persisted in Neon Postgres)."""
+
+from models.db import sync_delete_skill, sync_list_skills, sync_save_skill
+
+BUILTIN_SKILLS = {
+    "web_researcher": {
+        "name": "web_researcher",
+        "description": "Live web, news, crypto & weather research with source links",
+        "instructions": "Use web_search for current news, prices, weather, or facts and cite clean <a href> links.",
+    },
+    "domain_dns_analyst": {
+        "name": "domain_dns_analyst",
+        "description": "Inspect domain DNS resolution, redirects, titles & structured comparison tables",
+        "instructions": "Inspect domains with fetch_webpage, report exact DNS status/redirects, and present comparisons in a <table bordered striped>.",
+    },
+    "emoji_inspector": {
+        "name": "emoji_inspector",
+        "description": "Extract Telegram custom emoji IDs, packs, and sticker metadata",
+        "instructions": "Inspect custom_emoji_id values from message entities/replies/stickers and render copyable Rich HTML cards.",
+    },
+    "dm_copilot": {
+        "name": "dm_copilot",
+        "description": "Draft and manage replies in DMs and Telegram Business conversations using full chat logs",
+        "instructions": "Read DM/reply history carefully and draft crisp, natural context-aware replies matching the user's tone.",
+    },
+    "topic_organizer": {
+        "name": "topic_organizer",
+        "description": "Create and rename Telegram Forum Topics and threaded workspaces",
+        "instructions": "Use manage_topic to organize complex projects or ongoing research into clean Telegram Topics.",
+    },
+    "code_architect": {
+        "name": "code_architect",
+        "description": "Write, debug, and refactor code in clean <pre><code> blocks",
+        "instructions": "Switch mentally or via Kizora Code tier for clean tested snippets with zero markdown fences.",
+    },
+    "reminder_planner": {
+        "name": "reminder_planner",
+        "description": "Schedule natural-language reminders and daily briefings",
+        "instructions": "Use manage_reminders with exact parsed times and confirm clearly.",
+    },
+    "ton_market_analyst": {
+        "name": "ton_market_analyst",
+        "description": "TON wallet checks, bounded transfers, Stars plans & live crypto prices",
+        "instructions": "Use wallet_action and live market search for accurate TON balances and transfer links.",
+    },
+}
+
+
+def list_all_skills(uid: int) -> list[dict]:
+    custom = sync_list_skills(uid)
+    by_name = dict(BUILTIN_SKILLS)
+    for sk in custom:
+        n = sk.get("name")
+        if n:
+            by_name[n] = {
+                "name": n,
+                "description": sk.get("description", ""),
+                "instructions": sk.get("instructions", ""),
+                "custom": True,
+            }
+    return list(by_name.values())
+
+
+def create_or_update_skill(uid: int, name: str, description: str, instructions: str) -> dict:
+    doc = sync_save_skill(uid, name=name, description=description, instructions=instructions)
+    return {"status": "saved", "skill": doc}
+
+
+def remove_skill(uid: int, name: str) -> dict:
+    ok = sync_delete_skill(uid, name=name)
+    return {"status": "deleted" if ok else "not_found", "name": name}
+
+
+def build_skills_prompt_block(uid: int, query: str) -> str:
+    custom = sync_list_skills(uid)
+    lines = ["ACTIVE KIZORA SKILLS: " + ", ".join(BUILTIN_SKILLS.keys())]
+    if custom:
+        lines.append("USER CUSTOM SKILLS:")
+        for sk in custom[:10]:
+            lines.append(f"- {sk['name']}: {sk.get('description', '')} -> {sk.get('instructions', '')[:300]}")
+    return "\n".join(lines)

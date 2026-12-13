@@ -47,6 +47,7 @@ from models.db import (
     sync_log_user_action, sync_get_user_history,
     sync_get_chat_history, sync_add_chat_history, sync_clear_chat_history,
     sync_log_group_message, sync_get_group_messages, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
+    sync_log_chat_message, sync_get_recent_chat_context,
     sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
     sync_get_fsub_channels, sync_add_fsub_channel, sync_remove_fsub_channel,
     sync_fsub_enabled, sync_set_fsub_enabled,
@@ -62,10 +63,11 @@ from services.integrations import connect_app, disconnect_app, execute_app_actio
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
 from services.tg_ui import (
-    AnimatedThinkingCard, btn, build_kizora_hub_widget, buttons_from_tool_specs,
-    edit_rich, feedback_markup, pe, pick_question_theme, premium_emojis_enabled,
-    react_message, rows_markup, send_rich, send_typing, send_widget,
-    set_premium_emojis_enabled,
+    AnimatedThinkingCard, btn, build_emoji_inspector_card, build_kizora_hub_widget,
+    buttons_from_tool_specs, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
+    feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
+    premium_emojis_enabled, react_message, rows_markup, send_rich, send_typing,
+    send_widget, set_premium_emojis_enabled,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -1651,36 +1653,27 @@ def cmd_start(msg):
         return
 
     thread_id = getattr(msg, "message_thread_id", None) or None
-    wv = sync_get_welcome_video()
-    if wv.get("file_id"):
-        caption = wv.get("caption") or _build_welcome(uid, name, lang)
-        kb = main_menu_markup(uid)
-        try:
-            kw = {"caption": caption, "parse_mode": "HTML", "reply_markup": kb}
-            if thread_id:
-                kw["message_thread_id"] = int(thread_id)
-            bot.send_video(msg.chat.id, wv["file_id"], **kw)
-            return
-        except Exception as e:
-            print(f"[!] Welcome video send failed: {e}")
-
     text = _build_welcome(uid, name, lang)
     react_message(bot, msg.chat.id, msg.message_id, "👋")
+    sync_log_chat_message(msg.chat.id, uid, name, "user", "/start", thread_id=thread_id or 0)
+    sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", text, thread_id=thread_id or 0)
     send_rich(
         bot,
         msg.chat.id,
         text,
         reply_to=msg.message_id,
-        reply_markup=feedback_markup(),
+        reply_markup=None,
         message_thread_id=thread_id,
     )
 
 
 _GREETING_VARIANTS = (
-    lambda name: f"{pe('sparkle')} Hey, welcome back{', <b>' + name + '</b>' if name and name != 'there' else ''}! 👋\n\nWhat are we getting into today?",
-    lambda name: f"{pe('sparkle')} Hey{', <b>' + name + '</b>' if name and name != 'there' else ''}, good to see you again! 👋\n\nFresh start — what do you need today?",
-    lambda name: f"{pe('sparkle')} Hello again{', <b>' + name + '</b>' if name and name != 'there' else ''}! 👋\n\nGood to see you back. What would you like to do today?",
-    lambda name: f"{pe('sparkle')} Ready whenever you are{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nDrop any question, site link, or topic idea.",
+    lambda name: f"{pe('sparkle')} Hey{', <b>' + name + '</b>' if name and name != 'there' else ''}, welcome back! 👋\n\nWhat are we getting into today?",
+    lambda name: f"{pe('sparkle')} Good to see you again{', <b>' + name + '</b>' if name and name != 'there' else ''}! 👋\n\nFresh start — what do you need today?",
+    lambda name: f"{pe('sparkle')} Hello again{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nWhat would you like to explore or build right now?",
+    lambda name: f"{pe('rocket')} Ready whenever you are{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nAsk anything, drop a site link, send a custom emoji, or start a new topic.",
+    lambda name: f"{pe('think')} Hey{', <b>' + name + '</b>' if name and name != 'there' else ''} — Kizora is tuned in. ✦\n\nWhat’s on your mind today?",
+    lambda name: f"{pe('bolt')} Back in action{', <b>' + name + '</b>' if name and name != 'there' else ''}! ⚡\n\nTell me what you want to check, create, or look up.",
 )
 
 
@@ -2117,28 +2110,96 @@ if hasattr(bot, "business_connection_handler"):
             print(f"[business] Connection handler error: {e}")
 
 
+def _extract_reply_context(msg) -> str:
+    rep = getattr(msg, "reply_to_message", None)
+    if not rep:
+        return ""
+    r_from = getattr(getattr(rep, "from_user", None), "first_name", None) or "User"
+    r_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
+    if not r_txt and getattr(rep, "sticker", None):
+        r_txt = f"[Sticker {getattr(rep.sticker, 'emoji', '')}]"
+    if not r_txt:
+        return ""
+    return f'[Replying to {r_from}: "{r_txt[:700]}"]'
+
+
+def _is_emoji_id_request(prompt: str, content_type: str, emoji_ids: list[str]) -> bool:
+    if not emoji_ids:
+        return False
+    if content_type == "sticker":
+        return True
+    p = (prompt or "").strip().lower()
+    if any(k in p for k in ("emoji id", "id?", "iska id", "give id", "custom emoji", "emoji_id", "sticker id")):
+        return True
+    # Also trigger when message is strictly emoji(s) or <= 2 short tokens alongside custom emoji
+    stripped = re.sub(r"[^\w\s]", "", p).strip()
+    return len(stripped) <= 3
+
+
 if hasattr(bot, "business_message_handler"):
     @bot.business_message_handler(func=lambda m: True)
     def handle_business_message(msg):
         try:
             conn_id = getattr(msg, "business_connection_id", None)
-            if not conn_id or not msg.text:
+            if not conn_id:
                 return
             sender = msg.from_user
             if getattr(sender, "is_bot", False):
                 return
+
+            sender_name = sender.first_name or "User"
+            raw_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+            ctype = getattr(msg, "content_type", "text")
+            thread_id = getattr(msg, "message_thread_id", None) or 0
+            emoji_ids = extract_custom_emoji_ids(msg)
+
+            if raw_text:
+                sync_log_chat_message(msg.chat.id, sender.id, sender_name, "user", raw_text, thread_id=thread_id, is_business=True)
+
+            if _is_emoji_id_request(raw_text, ctype, emoji_ids):
+                details = inspect_custom_emojis(emoji_ids)
+                card_html, card_kb = build_emoji_inspector_card(details)
+                send_rich(bot, msg.chat.id, card_html, reply_to=msg.message_id, reply_markup=card_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
+                return
+
+            if not raw_text:
+                return
+
+            reply_ctx = _extract_reply_context(msg)
+            dm_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=20)
+            history = [
+                {"role": "assistant" if row.get("role") == "assistant" else "user", "content": f"{row.get('sender', 'User')}: {row.get('text', '')}"}
+                for row in dm_logs[:-1]
+                if row.get("text")
+            ]
+
+            bundle = sync_get_user_bundle(sender.id, thread_id=thread_id)
+            chosen_model = bundle["ai_model"] if bundle["ai_model"].startswith("auto:") else "auto:smart"
+            full_query = f"{reply_ctx}\n{raw_text}".strip() if reply_ctx else raw_text
+            if emoji_ids:
+                full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
+
+            theme = pick_question_theme(raw_text)
+            react_message(bot, msg.chat.id, msg.message_id, theme["reaction"])
             res = run_agent_turn(
-                query=msg.text,
+                query=full_query,
                 uid=sender.id,
-                first_name=sender.first_name or "Customer",
+                first_name=sender_name,
                 username=sender.username or "None",
-                model_key="auto:fast",
-                persona="professional",
+                history=history,
+                model_key=chosen_model,
+                persona=bundle["persona"],
                 chat_id=msg.chat.id,
+                private_mode_override=bundle["private_mode"],
+                message_thread_id=thread_id or None,
             )
             reply_html = res.get("response", "")
             if reply_html:
-                send_rich(bot, msg.chat.id, reply_html, business_connection_id=conn_id)
+                reply_html = enrich_rich_with_emojis(reply_html, icon_key=theme["icon_key"])
+                reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=True)
+                send_rich(bot, msg.chat.id, reply_html, reply_to=msg.message_id, reply_markup=reply_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
+                sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True)
+                react_message(bot, msg.chat.id, msg.message_id, theme["done_reaction"])
         except Exception as e:
             print(f"[business] Message handler error: {e}")
 
@@ -2458,16 +2519,38 @@ def cmd_persona(msg):
         reply_markup=persona_select_markup(),
     )
 
-@bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio"])
+@bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio","sticker"])
 def handle_text(msg):
     uid    = msg.from_user.id
     lang   = ulang(uid)
     is_pm  = msg.chat.type == "private"
     content_type = msg.content_type
     prompt = (msg.text or msg.caption or "").strip()
+    thread_id = getattr(msg, "message_thread_id", None) or 0
+    emoji_ids = extract_custom_emoji_ids(msg)
 
     if prompt.startswith("/"):
         return # Commands are handled by their own handlers
+
+    if prompt:
+        sync_log_chat_message(msg.chat.id, uid, msg.from_user.first_name or "User", "user", prompt, thread_id=thread_id)
+
+    if _is_emoji_id_request(prompt, content_type, emoji_ids):
+        react_message(bot, msg.chat.id, msg.message_id, "✨")
+        details = inspect_custom_emojis(emoji_ids)
+        card_html, card_kb = build_emoji_inspector_card(details)
+        send_rich(
+            bot,
+            msg.chat.id,
+            card_html,
+            reply_to=msg.message_id,
+            reply_markup=card_kb,
+            message_thread_id=thread_id or None,
+        )
+        return
+
+    if content_type == "sticker":
+        return
 
     if sync_is_banned(uid):
         bot.reply_to(msg,
@@ -2805,9 +2888,14 @@ def handle_text(msg):
     if not chosen_model.startswith("auto:"):
         chosen_model = "auto:smart"
 
+    reply_ctx  = _extract_reply_context(msg)
+    ai_query   = f"{reply_ctx}\n{prompt}".strip() if reply_ctx else prompt
+    if emoji_ids:
+        ai_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
+
     if _use_direct_in_process():
         result = run_agent_turn(
-            query=prompt,
+            query=ai_query,
             uid=uid,
             first_name=first_name,
             username=username,
@@ -2820,7 +2908,7 @@ def handle_text(msg):
             message_thread_id=thread_id or None,
         )
     else:
-        result = api_chat(prompt, uid, first_name=first_name, username=username, history=history, model=chosen_model, chat_id=msg.chat.id)
+        result = api_chat(ai_query, uid, first_name=first_name, username=username, history=history, model=chosen_model, chat_id=msg.chat.id)
 
     if "response" in result and "status" not in result:
         result = {"status": "success", "response": result["response"]}
@@ -2831,6 +2919,7 @@ def handle_text(msg):
             card.stream_finish(t("ai.no_response", lang))
             return
 
+        sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", response, thread_id=thread_id)
         if not priv:
             sync_add_chat_history(uid, "user", prompt, thread_id=thread_id)
             sync_add_chat_history(uid, "assistant", response, thread_id=thread_id)

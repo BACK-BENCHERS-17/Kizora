@@ -259,7 +259,7 @@ def send_rich_draft(
     if message_thread_id:
         payload["message_thread_id"] = int(message_thread_id)
     res = _api_call("sendRichMessageDraft", payload)
-    if not res.get("ok") and any(k in res.get("description", "").lower() for k in ("custom emoji", "document_invalid", "tg-emoji", "emoji")):
+    if not res.get("ok") and any(k in res.get("description", "").lower() for k in ("custom_emoji_invalid", "document_invalid", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(sanitize_rich_html(html_text))[:32000]}
         res = _api_call("sendRichMessageDraft", payload)
@@ -310,7 +310,7 @@ def send_rich(
         return _DictMsg(res.get("result", {}))
 
     desc = (res.get("description") or "").lower()
-    if any(k in desc for k in ("custom emoji", "document_invalid", "icon_custom_emoji", "tg-emoji", "emoji")):
+    if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
         mk_clean = _serialize_markup(reply_markup, strip_icons=True)
@@ -374,7 +374,7 @@ def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
     if "message is not modified" in desc:
         return None
 
-    if any(k in desc for k in ("custom emoji", "document_invalid", "icon_custom_emoji", "tg-emoji", "emoji")):
+    if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
         mk_clean = _serialize_markup(reply_markup, strip_icons=True)
@@ -488,6 +488,86 @@ body{{background:transparent;color:#f5f5f7;padding:2px}}
 </div></div></body></html>"""
 
 
+def enrich_rich_with_emojis(html_text: str, icon_key: str = "sparkle") -> str:
+    """Ensure Rich HTML starts cleanly with the question-matched animated AIActions emoji."""
+    s = (html_text or "").strip()
+    if not s or not premium_emojis_enabled():
+        return s
+    if "<tg-emoji" in s[:160]:
+        return s
+    badge = pe(icon_key or "sparkle")
+    if s.startswith("<h3>"):
+        return re.sub(r"^<h3>", f"<h3>{badge} ", s, count=1)
+    return f"{badge} {s}"
+
+
+def extract_custom_emoji_ids(msg) -> list[str]:
+    """Collect unique custom_emoji_ids from message entities, stickers, and replied-to messages."""
+    found: list[str] = []
+
+    def _collect(m):
+        if not m:
+            return
+        for ent in (getattr(m, "entities", None) or []) + (getattr(m, "caption_entities", None) or []):
+            if getattr(ent, "type", "") == "custom_emoji" and getattr(ent, "custom_emoji_id", None):
+                cid = str(ent.custom_emoji_id)
+                if cid not in found:
+                    found.append(cid)
+        st = getattr(m, "sticker", None)
+        if st and getattr(st, "custom_emoji_id", None):
+            cid = str(st.custom_emoji_id)
+            if cid not in found:
+                found.append(cid)
+
+    _collect(msg)
+    _collect(getattr(msg, "reply_to_message", None))
+    return found[:12]
+
+
+def inspect_custom_emojis(emoji_ids: list[str]) -> list[dict]:
+    """Resolve metadata for Telegram custom emoji IDs via getCustomEmojiStickers."""
+    if not emoji_ids:
+        return []
+    res = _api_call("getCustomEmojiStickers", {"custom_emoji_ids": emoji_ids[:20]})
+    stickers = res.get("result") if res.get("ok") else []
+    by_id = {str(s.get("custom_emoji_id")): s for s in (stickers or []) if isinstance(s, dict)}
+    out: list[dict] = []
+    for cid in emoji_ids:
+        st = by_id.get(str(cid), {})
+        fmt = "Animated (.TGS)" if st.get("is_animated") else ("Video (.WEBM)" if st.get("is_video") else "Static")
+        out.append({
+            "id": str(cid),
+            "emoji": st.get("emoji") or "✨",
+            "set_name": st.get("set_name") or "Unknown Pack",
+            "format": fmt,
+        })
+    return out
+
+
+def build_emoji_inspector_card(details: list[dict]) -> tuple[str, dict | None]:
+    """Render a crisp Bot API 10.x Rich HTML card for custom emoji IDs with one-tap copy buttons."""
+    if not details:
+        return f"{pe('sparkle')} Send or reply to any custom emoji/sticker and ask for its ID.", feedback_markup()
+    rows_html = "".join(
+        f"<tr>"
+        f"<td><tg-emoji emoji-id=\"{d['id']}\">{d['emoji']}</tg-emoji></td>"
+        f"<td><code>{d['id']}</code></td>"
+        f"<td>{d['set_name']}</td>"
+        f"<td>{d['format']}</td>"
+        f"</tr>"
+        for d in details[:10]
+    )
+    html_msg = (
+        f"{pe('sparkle')} <h3>Custom Emoji Inspector</h3>\n"
+        f"<table bordered striped compact>"
+        f"<tr><th>Preview</th><th>Emoji ID</th><th>Pack</th><th>Type</th></tr>"
+        f"{rows_html}</table>\n"
+        f"<footer>Tap Copy ID below or copy directly from the table.</footer>"
+    )
+    copy_btns = [{"text": f"📋 Copy {d['emoji']} ID", "copy_text": d["id"], "style": "primary"} for d in details[:4]]
+    return html_msg, buttons_from_tool_specs(copy_btns, include_feedback=True)
+
+
 def feedback_row() -> list[dict]:
     return [
         btn("👍", callback_data="kizora_fb_up"),
@@ -583,7 +663,7 @@ class AnimatedThinkingCard:
         self._push_draft(f"<tg-thinking>{pe(self.icon_key)} <b>Kizora AI</b>\n{trail}</tg-thinking>")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
-        rich = sanitize_rich_html(final_html)
+        rich = enrich_rich_with_emojis(sanitize_rich_html(final_html), icon_key=self.icon_key)
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
         if not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 140:
             plain_preview = re.sub(r"<[^>]+>", "", rich).strip()
