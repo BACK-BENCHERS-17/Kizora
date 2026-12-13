@@ -403,3 +403,82 @@ def test_rich_widget_and_live_web_search_formatting():
         hits = web_search_free("latest AI", max_results=3)
     assert len(hits) >= 1
     assert hits[0]["url"] == "https://example.com"
+
+
+def test_autonomous_tools_settings_auth_and_live_status():
+    from services.ai_router import run_agent_turn
+    from services.tg_ui import buttons_from_tool_specs
+
+    statuses = []
+    fake_msgs = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "tc_1",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_settings",
+                        "arguments": '{"ai_model": "auto:fast", "persona": "sarcastic"}',
+                    },
+                },
+                {
+                    "id": "tc_2",
+                    "type": "function",
+                    "function": {
+                        "name": "get_auth_links",
+                        "arguments": '{"provider": "github"}',
+                    },
+                },
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "<b>Switched to Kizora Flash!</b> Tap below to link GitHub.",
+        },
+    ])
+
+    with patch("services.ai_router.call_llm_message", side_effect=lambda *a, **kw: (next(fake_msgs), "Kizora Flash")):
+        res = run_agent_turn(
+            "Switch to fast sarcastic mode and give me GitHub connect link",
+            uid=8801,
+            chat_id=8801,
+            on_status=statuses.append,
+        )
+
+    assert res["status"] == "success"
+    assert "manage_settings" in res["tools_used"]
+    assert "get_auth_links" in res["tools_used"]
+    assert len(statuses) >= 2
+    assert db_mod.sync_get_user_model(8801) == "auto:fast"
+    assert db_mod.sync_get_user_persona(8801) == "sarcastic"
+    kb = buttons_from_tool_specs(res.get("ui_buttons"))
+    assert kb and "/auth/github" in kb["inline_keyboard"][0][0]["url"]
+
+
+def test_keyless_pool_fallback_skips_cooled_models():
+    from services.ai_router import _KEYLESS_COOLDOWN, call_llm_message
+
+    _KEYLESS_COOLDOWN.clear()
+    calls = []
+
+    def fake_compat(url, model, messages, headers=None, tools=None, timeout=15, extra_body=None):
+        calls.append((url, model))
+        if "pollinations" in url:
+            return None, 402
+        if "ovh.net" in url and model == "DeepSeek-V4.1-Flash-1017":
+            return None, 429
+        if "ovh.net" in url:
+            return {"role": "assistant", "content": "<b>Keyless OK</b>"}, 200
+        return None, 500
+
+    with patch("config.get_groq_keys", return_value=[]), \
+         patch("config.OPENROUTER_API_KEY", ""), \
+         patch("config.FREELLMAPI_URL", ""), \
+         patch("services.ai_router._call_openai_compat", side_effect=fake_compat):
+        msg, label = call_llm_message([{"role": "user", "content": "hi"}], model_key="auto:smart")
+
+    assert "Keyless OK" in msg["content"]
+    assert label == "Kizora Pro"
+    assert any("ovh.net" in u and m == "Qwen3.5-397B-A17B" for u, m in calls)

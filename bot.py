@@ -61,9 +61,9 @@ from services.integrations import connect_app, disconnect_app, execute_app_actio
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
 from services.tg_ui import (
-    AnimatedThinkingCard, btn, build_kizora_hub_widget, edit_rich, pe,
-    premium_emojis_enabled, react_message, rows_markup, send_rich, send_widget,
-    set_premium_emojis_enabled,
+    AnimatedThinkingCard, btn, build_kizora_hub_widget, buttons_from_tool_specs,
+    edit_rich, pe, premium_emojis_enabled, react_message, rows_markup,
+    send_rich, send_widget, set_premium_emojis_enabled,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -756,16 +756,12 @@ def _do_broadcast(origin_msg, text: str):
 def main_menu_markup(uid: int) -> dict:
     priv = is_private_mode(uid)
     rows = [
-        [btn("✨ Live Widget", callback_data="kizora_widget", style="primary"), btn("🔍 Web Search", callback_data="kizora_search_hint", style="success")],
-        [btn("⚡ AI Model", callback_data="kizora_models"), btn(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None)],
-        [btn("🔗 Auth Connect", callback_data="kizora_apps", style="primary"), btn("💎 TON Wallet", callback_data="kizora_wallet")],
-        [btn("🧠 Memory", callback_data="kizora_memory"), btn("⏰ Reminders", callback_data="kizora_schedules")],
-        [btn("🎨 Image AI", callback_data="kizora_img_hint"), btn("📥 Downloader", callback_data="menu_dl")],
-        [btn("⭐ Stars Store", callback_data="kizora_stars"), btn("🗑 New Chat", callback_data="menu_newchat")],
-        [btn("👤 Profile", callback_data="menu_status"), btn("🌐 Language", callback_data="menu_lang")],
+        [btn("✨ Live Hub", callback_data="kizora_widget", style="primary"), btn("⚡ AI Mode", callback_data="kizora_models")],
+        [btn("🔗 Auth Connect", callback_data="kizora_apps", style="primary"), btn(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None)],
+        [btn("💎 Wallet", callback_data="kizora_wallet"), btn("🗑 New Chat", callback_data="menu_newchat")],
     ]
     if is_admin(uid):
-        rows.append([btn("⚙️ Admin Panel", callback_data="menu_admin", style="danger")])
+        rows.append([btn("⚙️ Admin", callback_data="menu_admin", style="danger")])
     return rows_markup(rows)
 @bot.callback_query_handler(func=lambda c: True)
 def handle_callback(call):
@@ -1695,24 +1691,19 @@ def _build_welcome(uid: int, name: str, lang: str) -> str:
     credits = b["credits"]
     return (
         f"{pe('sparkle')} <h3>Kizora AI</h3>\n"
-        f"<p>Welcome back, <b>{name}</b>.</p>\n"
+        f"<p>Hey <b>{name}</b>, just ask anything in plain text — no commands needed.</p>\n"
         f"<table bordered striped compact>"
-        f"<tr><th>Model</th><td><b>{model_label}</b></td></tr>"
+        f"<tr><th>Mode</th><td><b>{model_label}</b></td></tr>"
         f"<tr><th>Plan</th><td><code>{plan}</code></td></tr>"
         f"<tr><th>Credits</th><td><code>{credits}</code></td></tr>"
         f"<tr><th>Private</th><td><b>{'ON' if priv else 'OFF'}</b></td></tr>"
         f"</table>\n"
-        f"<details><summary>⚡ Quick Commands</summary>"
         f"<ul>"
-        f"<li>{pe('search')} <code>/search &lt;query&gt;</code> — Live Web Search</li>"
-        f"<li>{pe('art')} <code>/img &lt;prompt&gt;</code> — AI Image Studio</li>"
-        f"<li>{pe('brain')} <code>/memory</code> &amp; <code>/private</code> — Context Memory</li>"
-        f"<li>{pe('bell')} <code>/remind</code> — Reminders &amp; Briefings</li>"
-        f"<li>{pe('apps')} <code>/apps</code> &amp; <code>/connect</code> — Auth Links &amp; Business</li>"
-        f"<li>{pe('wallet')} <code>/wallet</code> &amp; <code>/stars</code> — TON &amp; Stars</li>"
-        f"<li>{pe('rocket')} <code>/widget</code> — Interactive Chat Widget</li>"
-        f"</ul></details>\n"
-        f"<footer>Send any message, question, or media link to begin.</footer>"
+        f"<li>{pe('search')} Live web, links &amp; real-time answers</li>"
+        f"<li>{pe('brain')} Self-adapting memory &amp; instant style/mode switching</li>"
+        f"<li>{pe('apps')} One-tap Auth Links, TON wallet, images &amp; reminders</li>"
+        f"</ul>\n"
+        f"<footer>Try: “search today's AI news”, “connect GitHub”, or “switch to fast mode”.</footer>"
     )
 
 @bot.message_handler(commands=["swv"])
@@ -2864,6 +2855,7 @@ def handle_text(msg):
             model_key=chosen_model,
             persona=bundle["persona"],
             chat_id=msg.chat.id,
+            on_status=card.update,
             private_mode_override=priv,
         )
     else:
@@ -2894,9 +2886,16 @@ def handle_text(msg):
         if priv:
             meta_parts.append("🔒 Private")
         footer = " • ".join(meta_parts)
+        reply_kb = buttons_from_tool_specs(result.get("ui_buttons"))
 
-        card.stream_finish(response, footer_html=footer)
+        card.stream_finish(response, footer_html=footer, reply_markup=reply_kb)
         react_message(bot, msg.chat.id, msg.message_id, "🔥")
+
+        if result.get("trigger_widget"):
+            fresh_b = sync_get_user_bundle(uid)
+            fresh_ml = MODEL_CATALOG.get(fresh_b["ai_model"], MODEL_CATALOG["auto:smart"])["label"]
+            w_html = build_kizora_hub_widget(first_name, fresh_b["plan"], fresh_ml, fresh_b["credits"], fresh_b["private_mode"])
+            send_widget(bot, msg.chat.id, w_html, height=215, caption=f"{pe('sparkle')} <b>Kizora Live Hub</b>", reply_markup=main_menu_markup(uid), fallback_rich_html=response)
 
         for img_url in (result.get("images") or [])[:2]:
             try:

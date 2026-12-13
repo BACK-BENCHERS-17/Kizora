@@ -161,7 +161,12 @@ async def telegram_set_webhook(
     if config.WEBHOOK_SECRET:
         kwargs["secret_token"] = config.WEBHOOK_SECRET
     ok = await asyncio.to_thread(bot_mod.bot.set_webhook, **kwargs)
-    return {"ok": bool(ok), "webhook_url": webhook_url}
+    try:
+        from telebot.types import BotCommand
+        await asyncio.to_thread(bot_mod.bot.set_my_commands, [BotCommand("start", "Open Kizora AI")])
+    except Exception:
+        pass
+    return {"ok": bool(ok), "webhook_url": webhook_url, "commands": ["/start"]}
 
 
 @app.get("/api/cron/tick")

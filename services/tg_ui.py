@@ -405,8 +405,34 @@ body{{background:transparent;color:#f5f5f7;padding:2px}}
 </div></div></body></html>"""
 
 
+def buttons_from_tool_specs(specs: list[dict] | None):
+    """Build a compact 2-per-row Rich InlineKeyboardMarkup from agent tool button specs."""
+    if not specs:
+        return None
+    clean: list[dict] = []
+    seen: set[str] = set()
+    for sp in specs[:6]:
+        txt = str(sp.get("text") or "").strip()
+        if not txt or txt in seen:
+            continue
+        seen.add(txt)
+        clean.append(
+            btn(
+                txt,
+                url=sp.get("url"),
+                callback_data=sp.get("callback_data"),
+                style=sp.get("style"),
+                copy_text=sp.get("copy_text"),
+            )
+        )
+    if not clean:
+        return None
+    rows = [clean[i : i + 2] for i in range(0, len(clean), 2)]
+    return rows_markup(rows)
+
+
 class AnimatedThinkingCard:
-    """Zero-latency Bot API 10.x thinking draft (async background) + instant Rich finalizer."""
+    """Zero-latency Bot API 10.x live self-updating draft + instant Rich finalizer."""
 
     def __init__(self, bot, chat_id: int, reply_to: int = None, business_connection_id: str = None):
         self.bot = bot
@@ -414,18 +440,40 @@ class AnimatedThinkingCard:
         self.reply_to = reply_to
         self.business_connection_id = business_connection_id
         self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
+        self._stages: list[str] = []
+        self._last_update = 0.0
 
-    def start(self, label: str = "Thinking..."):
+    def _push_draft(self, html_body: str):
         if self.business_connection_id or int(self.chat_id) <= 0:
             return
-        # Fire thinking draft asynchronously so LLM execution starts with 0ms delay
         _BG_UI_POOL.submit(
             send_rich_draft,
             self.chat_id,
             self.draft_id,
-            f"<tg-thinking>{pe('think')} <b>Kizora AI</b> — {label}</tg-thinking>",
+            f"<tg-thinking>{html_body}</tg-thinking>",
             True,
         )
+
+    def start(self, label: str = "Thinking..."):
+        self._stages = [label]
+        self._last_update = time.time()
+        self._push_draft(f"{pe('think')} <b>Kizora AI</b> — {label}")
+
+    def update(self, stage_label: str):
+        stage = (stage_label or "").strip()
+        if not stage:
+            return
+        if not self._stages or self._stages[-1] != stage:
+            self._stages.append(stage)
+        now = time.time()
+        if now - self._last_update < 0.25:
+            return
+        self._last_update = now
+        trail = "\n".join(
+            f"{'▸' if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
+            for idx, s in enumerate(self._stages[-4:])
+        )
+        self._push_draft(f"{pe('think')} <b>Kizora AI</b>\n{trail}")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
         rich = sanitize_rich_html(final_html)

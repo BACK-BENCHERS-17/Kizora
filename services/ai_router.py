@@ -3,6 +3,7 @@
 import json
 import random
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,9 @@ from services.memory_service import build_memory_context, extract_and_save_memor
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+OVH_CHAT_URL = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"
+AIHORDE_API_URL = "https://aihorde.net/api/v2"
+DEVTOOLBOX_AI_URL = "https://devtoolbox-api.devtoolbox-api.workers.dev/ai/generate"
 
 _HTTP = httpx.Client(
     timeout=18.0,
@@ -25,6 +29,33 @@ _HTTP = httpx.Client(
 
 _SEARCH_POOL = ThreadPoolExecutor(max_workers=6)
 _BAD_GROQ_KEYS: set[str] = set()
+_KEYLESS_COOLDOWN: dict[str, float] = {}
+
+_OVH_TIER_MODELS = {
+    "auto:smart": [
+        "DeepSeek-V4.1-Flash-1017",
+        "Qwen3.5-397B-A17B",
+        "gpt-oss-120b",
+        "Qwen3.8-27B",
+        "Meta-Llama-3_3-70B-Instruct",
+    ],
+    "auto:fast": [
+        "gpt-oss-20b",
+        "gemma-4-26b-a4b",
+        "Qwen3.5-9B",
+        "DeepSeek-V4.1-Flash-1017",
+    ],
+    "auto:code": [
+        "Qwen3.8-27B",
+        "Qwen3.6-27B",
+        "qwen3.6-35b-a3b",
+        "Mistral-Small-3.2-24B-Instruct-2506",
+    ],
+    "auto:vision": [
+        "Qwen2.5-VL-72B-Instruct",
+        "qwen3-vl-30b-a3b",
+    ],
+}
 
 MODEL_CATALOG = {
     "auto:smart": {
@@ -73,7 +104,7 @@ PERSONAS = {
 
 _BASE_SYSTEM_TEMPLATE = """{persona_base}
 User: {first_name} (@{username}, ID: {uid}).
-Private Mode: {private_state}.
+Private Mode: {private_state}. Active Model Tier: {model_label}.
 
 {memory_block}
 
@@ -81,20 +112,27 @@ Private Mode: {private_state}.
 
 {tool_instructions}
 
+AUTONOMOUS BEHAVIOR & ADAPTATION:
+- Kizora works cleanly without slash commands: understand every request from natural text (search, links, reminders, memory, model/persona switching, private mode, auth links, TON wallet, Stars, images, interactive widget).
+- Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.) and call manage_settings or manage_memory(action='adapt_style') whenever the user asks you to change how you respond or remember a preference.
+
 OUTPUT FORMAT (Telegram Rich HTML):
 - Reply ONLY in clean Telegram Rich HTML.
 - Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table><tr><th><td>, <a href="URL">, <footer>.
 - NEVER use Markdown (**, ##, ```).
 - Cite live web sources using clean <a href="URL">source</a> links."""
 
-_TOOL_INSTRUCTIONS = """TOOLS (call natively when needed):
+_TOOL_INSTRUCTIONS = """TOOLS (call natively from natural conversation whenever useful):
 - web_search(query): Live web & news search
 - fetch_webpage(url): Read and summarize any webpage URL
-- save_memory(fact, category): Save a persistent user preference or fact
-- create_reminder(when, task): Schedule a reminder or daily briefing
+- manage_memory(action, fact, category): Save/list/clear memory or adapt style ('save', 'list', 'clear', 'adapt_style')
+- manage_settings(ai_model, persona, private_mode, language): Self-switch active model ('auto:smart'/'auto:fast'/'auto:code'), persona ('default'/'sarcastic'/'anime'/'professional'/'toxic'), private mode, or language
+- manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
+- get_auth_links(provider): Generate one-tap HTTPS Auth Links for GitHub, Google, Notion, Webhook + Telegram Business guide
+- wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare bounded transfer, or show Stars plans
 - generate_image(prompt): Create an AI image
-- wallet_info(): Check TON wallet address and balance
-- app_action(provider, action, params): Run GitHub / Notion / Gmail / Calendar / Webhook actions"""
+- open_hub_widget(): Display the interactive Kizora Hub widget card
+- app_action(provider, action, params): Execute GitHub / Notion / Gmail / Calendar / Webhook actions"""
 
 _OPENAI_TOOLS = [
     {
@@ -124,30 +162,79 @@ _OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "save_memory",
-            "description": "Save a persistent preference or fact to memory.",
+            "name": "manage_memory",
+            "description": "Save, list, or clear persistent user facts/preferences, or adapt style.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["save", "list", "clear", "adapt_style"]},
                     "fact": {"type": "string"},
-                    "category": {"type": "string", "enum": ["preference", "profile", "task", "fact"]},
+                    "category": {"type": "string", "enum": ["preference", "profile", "task", "fact", "style"]},
                 },
-                "required": ["fact"],
+                "required": ["action"],
             },
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "create_reminder",
-            "description": "Schedule a reminder or daily briefing.",
+            "name": "manage_settings",
+            "description": "Switch Kizora's AI model, persona, Private Mode, or language automatically from chat.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "ai_model": {"type": "string", "enum": ["auto:smart", "auto:fast", "auto:code"]},
+                    "persona": {"type": "string", "enum": ["default", "sarcastic", "anime", "professional", "toxic"]},
+                    "private_mode": {"type": "boolean"},
+                    "language": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_reminders",
+            "description": "Create, list, or delete a reminder or recurring daily briefing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "list", "delete"]},
                     "when": {"type": "string", "description": "'in 15m', 'tomorrow 09:00', or 'daily 08:30'"},
                     "task": {"type": "string"},
+                    "reminder_id": {"type": "string"},
                 },
-                "required": ["when", "task"],
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_auth_links",
+            "description": "Generate signed HTTPS Auth Links to connect GitHub, Google, Notion, Webhook, or Telegram Business without passwords.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provider": {"type": "string", "description": "github, google, notion, webhook, telegram, or all"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wallet_action",
+            "description": "Check TON wallet balance, switch testnet/mainnet, prepare bounded TON transfer link, or show Telegram Stars plans.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["info", "switch_network", "prepare_send", "stars_plans"]},
+                    "network": {"type": "string", "enum": ["testnet", "mainnet"]},
+                    "to_address": {"type": "string"},
+                    "amount_ton": {"type": "number"},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -166,8 +253,8 @@ _OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "wallet_info",
-            "description": "Check the user's TON wallet address and live balance.",
+            "name": "open_hub_widget",
+            "description": "Display the interactive Kizora AI Hub card/widget when user asks for status, menu, dashboard, or widget.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -379,25 +466,145 @@ def _call_openai_compat(
         return None, 0
 
 
-def _call_pollinations_text(messages: list[dict], model: str = "openai") -> Optional[str]:
-    try:
-        r = _HTTP.post(
-            config.POLLINATIONS_TEXT,
-            json={"model": model, "messages": messages},
-            timeout=18,
+def _is_cooled_down(key: str) -> bool:
+    exp = _KEYLESS_COOLDOWN.get(key, 0.0)
+    if exp and time.time() < exp:
+        return True
+    if key in _KEYLESS_COOLDOWN:
+        _KEYLESS_COOLDOWN.pop(key, None)
+    return False
+
+
+def _mark_cooldown(key: str, seconds: int = 45):
+    _KEYLESS_COOLDOWN[key] = time.time() + seconds
+
+
+def _call_pollinations_openai(
+    messages: list[dict],
+    model: str = "openai-fast",
+    tools: list[dict] = None,
+) -> Optional[dict]:
+    if _is_cooled_down(f"poll:{model}"):
+        return None
+    msg, code = _call_openai_compat(
+        config.POLLINATIONS_TEXT,
+        model,
+        messages,
+        tools=tools,
+        timeout=14,
+    )
+    if msg:
+        return msg
+    if code in (402, 429):
+        _mark_cooldown(f"poll:{model}", 45)
+    elif code == 404:
+        _mark_cooldown(f"poll:{model}", 3600)
+    return None
+
+
+def _call_ovh_anonymous(
+    messages: list[dict],
+    model_key: str = "auto:smart",
+    tools: list[dict] = None,
+) -> Optional[dict]:
+    """Rotate across keyless OVHcloud AI Endpoints anonymous models (2 RPM/IP/model)."""
+    candidates = _OVH_TIER_MODELS.get(model_key, _OVH_TIER_MODELS["auto:smart"])
+    tried = 0
+    for mid in candidates:
+        if _is_cooled_down(f"ovh:{mid}"):
+            continue
+        tried += 1
+        msg, code = _call_openai_compat(
+            OVH_CHAT_URL,
+            mid,
+            messages,
+            headers={"Content-Type": "application/json"},
+            tools=tools,
+            timeout=11,
+            extra_body={"max_tokens": 2048},
         )
+        if msg:
+            return msg
+        if code == 429:
+            _mark_cooldown(f"ovh:{mid}", 60)
+        elif code in (400, 404):
+            _mark_cooldown(f"ovh:{mid}", 1800)
+        if tried >= 2:
+            break
+    return None
+
+
+def _flatten_messages_prompt(messages: list[dict]) -> str:
+    parts = []
+    for m in messages[-8:]:
+        role = (m.get("role") or "user").upper()
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+        if content:
+            parts.append(f"{role}: {str(content)[:1500]}")
+    return "\n".join(parts) + "\nASSISTANT:"
+
+
+def _call_aihorde_text(messages: list[dict]) -> Optional[str]:
+    if _is_cooled_down("aihorde"):
+        return None
+    try:
+        prompt = _flatten_messages_prompt(messages)
+        r = _HTTP.post(
+            f"{AIHORDE_API_URL}/generate/text/async",
+            headers={"apikey": "0000000000", "Client-Agent": "KizoraAI:1.0"},
+            json={
+                "prompt": prompt[-3000:],
+                "params": {"max_context_length": 4096, "max_length": 420, "temperature": 0.65},
+            },
+            timeout=6,
+        )
+        if r.status_code not in (200, 202):
+            _mark_cooldown("aihorde", 60)
+            return None
+        jid = r.json().get("id")
+        if not jid:
+            return None
+        for _ in range(7):
+            time.sleep(0.9)
+            st = _HTTP.get(f"{AIHORDE_API_URL}/generate/text/status/{jid}", timeout=5)
+            if st.status_code == 200:
+                data = st.json()
+                if data.get("done"):
+                    gens = data.get("generations") or []
+                    if gens and gens[0].get("text"):
+                        return gens[0]["text"].strip()
+                    break
+    except Exception:
+        _mark_cooldown("aihorde", 60)
+    return None
+
+
+def _call_devtoolbox_text(messages: list[dict]) -> Optional[str]:
+    if _is_cooled_down("devtoolbox"):
+        return None
+    try:
+        prompt = _flatten_messages_prompt(messages)
+        r = _HTTP.post(DEVTOOLBOX_AI_URL, json={"prompt": prompt[-3500:]}, timeout=8)
         if r.status_code == 200:
-            ct = r.headers.get("content-type", "")
-            if "application/json" in ct:
-                data = r.json()
-                choices = data.get("choices") or []
-                if choices:
-                    return (choices[0].get("message", {}).get("content") or "").strip() or None
-            txt = r.text.strip()
+            txt = (r.json().get("response") or "").strip()
             if txt:
                 return txt
-    except Exception as e:
-        print(f"[ai_router] Pollinations text failed: {e}")
+        _mark_cooldown("devtoolbox", 60)
+    except Exception:
+        _mark_cooldown("devtoolbox", 60)
+    return None
+
+
+def _call_pollinations_text(messages: list[dict], model: str = "openai") -> Optional[str]:
+    msg = _call_pollinations_openai(messages, model=model, tools=None)
+    if msg and msg.get("content"):
+        return msg["content"].strip()
+    if model != "openai-fast":
+        msg2 = _call_pollinations_openai(messages, model="openai-fast", tools=None)
+        if msg2 and msg2.get("content"):
+            return msg2["content"].strip()
     return None
 
 
@@ -407,7 +614,7 @@ def call_llm_message(
     has_image: bool = False,
     tools: list[dict] = None,
 ) -> tuple[dict, str]:
-    """Route rapidly across active AI engines, skipping dead keys immediately."""
+    """Route rapidly across active + keyless free AI engines, skipping dead/throttled ones immediately."""
     if has_image:
         model_key = "auto:vision"
     spec = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])
@@ -456,13 +663,26 @@ def call_llm_message(
         if msg:
             return msg, display_label
 
+    # Keyless OpenAI-compatible free pool: Pollinations (openai-fast / openai) + OVH AI Endpoints
     if not has_image:
-        out = _call_pollinations_text(messages, model=spec["pollinations"])
-        if out:
-            return {"role": "assistant", "content": out}, display_label
+        for p_model in ("openai-fast", spec["pollinations"]):
+            msg = _call_pollinations_openai(messages, model=p_model, tools=tools)
+            if msg:
+                return msg, display_label
+        msg = _call_ovh_anonymous(messages, model_key=model_key, tools=tools)
+        if msg:
+            return msg, display_label
+        dev_txt = _call_devtoolbox_text(messages)
+        if dev_txt:
+            return {"role": "assistant", "content": dev_txt}, display_label
+        horde_txt = _call_aihorde_text(messages)
+        if horde_txt:
+            return {"role": "assistant", "content": horde_txt}, display_label
 
-    # For vision when no OpenRouter key is configured, try Pollinations vision directly
     if has_image:
+        msg = _call_ovh_anonymous(messages, model_key="auto:vision", tools=None)
+        if msg:
+            return msg, display_label
         out = _call_pollinations_text(messages, model="openai")
         if out:
             return {"role": "assistant", "content": out}, display_label
@@ -479,6 +699,23 @@ def call_free_llm(
     return (msg.get("content") or "").strip(), label
 
 
+_STAGE_LABELS = {
+    "web_search": "🔍 Searching live web...",
+    "fetch_webpage": "🌐 Reading webpage...",
+    "manage_memory": "🧠 Updating context memory...",
+    "save_memory": "🧠 Saving memory...",
+    "manage_settings": "⚙️ Adapting Kizora settings...",
+    "manage_reminders": "⏰ Managing reminders...",
+    "create_reminder": "⏰ Scheduling reminder...",
+    "get_auth_links": "🔗 Generating secure Auth Links...",
+    "wallet_action": "💎 Checking TON & Stars...",
+    "wallet_info": "💎 Checking TON wallet...",
+    "generate_image": "🎨 Creating AI image...",
+    "open_hub_widget": "✨ Opening live hub...",
+    "app_action": "⚡ Running connected app action...",
+}
+
+
 def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int) -> dict:
     try:
         if tool_name == "web_search":
@@ -488,28 +725,125 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int) -> dict:
         if tool_name == "fetch_webpage":
             return fetch_webpage_text(str(args.get("url", "")))
 
-        if tool_name == "save_memory":
+        if tool_name in ("save_memory", "manage_memory"):
+            action = str(args.get("action", "save")).strip().lower()
             fact = str(args.get("fact", "")).strip()
             cat = str(args.get("category", "fact")).strip()
+            from services.memory_service import add_memory, clear_memories, list_memories
+            if action == "list":
+                return {"memories": [{"category": m.get("category"), "content": m.get("content")} for m in list_memories(uid, limit=15)]}
+            if action == "clear":
+                removed = clear_memories(uid)
+                return {"cleared": removed}
             if is_private_mode(uid):
                 return {"saved": False, "reason": "Private mode is active."}
-            from services.memory_service import add_memory
-            mid = add_memory(uid, fact, category=cat, chat_id=chat_id)
-            return {"saved": bool(mid), "id": mid, "fact": fact}
+            if not fact:
+                return {"saved": False, "reason": "Empty memory."}
+            mid = add_memory(uid, fact, category=("style" if action == "adapt_style" else cat), chat_id=chat_id)
+            return {"saved": bool(mid), "id": mid, "fact": fact, "adapted": action == "adapt_style"}
 
-        if tool_name == "create_reminder":
-            from services.scheduler_service import schedule_from_text
+        if tool_name == "manage_settings":
+            from models.db import (
+                sync_set_user_model,
+                sync_set_user_persona,
+                sync_set_private_mode,
+                sync_update_user,
+            )
+            changed: dict = {}
+            if args.get("ai_model") in MODEL_CATALOG:
+                sync_set_user_model(uid, args["ai_model"])
+                changed["ai_model"] = MODEL_CATALOG[args["ai_model"]]["label"]
+            if args.get("persona") in PERSONAS:
+                sync_set_user_persona(uid, args["persona"])
+                changed["persona"] = args["persona"]
+            if "private_mode" in args and args["private_mode"] is not None:
+                pm = bool(args["private_mode"])
+                sync_set_private_mode(uid, pm)
+                changed["private_mode"] = pm
+            if args.get("language"):
+                lang_code = str(args["language"])[:8].lower()
+                sync_update_user(uid, {"lang": lang_code})
+                changed["language"] = lang_code
+            return {"status": "updated", "changed": changed}
+
+        if tool_name in ("create_reminder", "manage_reminders"):
+            from services.scheduler_service import cancel_user_schedule, list_user_schedules, schedule_from_text
+            action = str(args.get("action", "create")).strip().lower()
+            if action == "list":
+                return {"reminders": list_user_schedules(uid)[:12]}
+            if action == "delete":
+                ok = cancel_user_schedule(uid, str(args.get("reminder_id", "")))
+                return {"deleted": ok}
             when = str(args.get("when", "in 10m"))
             task = str(args.get("task", "Reminder"))
             return schedule_from_text(uid, chat_id or uid, when, task)
+
+        if tool_name == "get_auth_links":
+            from models.db import sync_get_tg_account
+            from services.auth_links import build_auth_url
+            from services.integrations import list_connected_apps
+
+            prov = str(args.get("provider", "all")).strip().lower()
+            apps = list_connected_apps(uid)
+            acct = sync_get_tg_account(uid) or {}
+            links = {}
+            ui_buttons = []
+            for p, title, cb_style in (
+                ("github", "🔗 Connect GitHub", "primary"),
+                ("google", "📧 Connect Google", "primary"),
+                ("notion", "📝 Connect Notion", None),
+                ("webhook", "🔌 Connect Webhook", None),
+            ):
+                if prov in ("all", "", p, "gmail", "calendar") and (prov != "gmail" or p == "google") and (prov != "calendar" or p == "google"):
+                    u = build_auth_url(uid, p)
+                    links[p] = u
+                    ui_buttons.append({"text": title, "url": u, **({"style": cb_style} if cb_style else {})})
+            if prov in ("all", "telegram", "business"):
+                ui_buttons.append({"text": "💼 Telegram Business Guide", "callback_data": "kizora_start_connect", "style": "success"})
+            return {
+                "auth_links": links,
+                "connected_apps": apps,
+                "telegram_business_active": bool(acct.get("business_conn_id")),
+                "_ui_buttons": ui_buttons,
+            }
+
+        if tool_name in ("wallet_info", "wallet_action"):
+            from services.wallet_service import (
+                STAR_PRODUCTS,
+                get_wallet_summary,
+                sign_transfer_intent,
+                switch_wallet_network,
+            )
+            action = str(args.get("action", "info")).strip().lower()
+            if action == "switch_network":
+                net = str(args.get("network", "testnet")).lower()
+                w = switch_wallet_network(uid, net)
+                return {"switched": w, "_ui_buttons": [{"text": "💎 Open Wallet", "callback_data": "kizora_wallet", "style": "primary"}]}
+            if action == "prepare_send":
+                to_addr = str(args.get("to_address", "")).strip()
+                amt = float(args.get("amount_ton", 0.0) or 0.0)
+                res = sign_transfer_intent(uid, to_addr, amt)
+                btns = []
+                if res.get("deeplink"):
+                    btns.append({"text": f"💎 Send {amt} TON", "url": res["deeplink"], "style": "primary"})
+                res["_ui_buttons"] = btns
+                return res
+            if action == "stars_plans":
+                btns = [
+                    {"text": f"⭐ {info['title']} ({info['stars']} XTR)", "callback_data": f"buy_{pid}", "style": "primary" if pid == "plan_pro" else None}
+                    for pid, info in STAR_PRODUCTS.items()
+                ]
+                return {"plans": STAR_PRODUCTS, "_ui_buttons": btns}
+            w = get_wallet_summary(uid)
+            w["_ui_buttons"] = [{"text": "📋 Copy TON Address", "copy_text": w["address"], "style": "primary"}]
+            return w
 
         if tool_name == "generate_image":
             prompt = str(args.get("prompt", "")).strip()
             return generate_image_free(prompt)
 
-        if tool_name == "wallet_info":
-            from services.wallet_service import get_wallet_summary
-            return get_wallet_summary(uid)
+        if tool_name == "open_hub_widget":
+            return {"widget_requested": True}
 
         if tool_name == "app_action":
             from services.integrations import execute_app_action
@@ -540,6 +874,13 @@ def run_agent_turn(
     private_mode_override: Optional[bool] = None,
 ) -> dict:
     """Run a fast Kizora AI turn with context memory, proactive live web search, and native tools."""
+    def _emit_status(stage: str):
+        if on_status:
+            try:
+                on_status(stage)
+            except Exception:
+                pass
+
     priv = is_private_mode(uid) if private_mode_override is None else bool(private_mode_override)
     if not priv:
         extract_and_save_memories(uid, query, chat_id=chat_id)
@@ -553,11 +894,13 @@ def run_agent_turn(
     live_search_block = ""
     tools_used: list[str] = []
     if enable_tools and not image_data and _needs_auto_web_search(query):
+        _emit_status("🔍 Searching live web...")
         hits = web_search_free(query, max_results=5)
         if hits:
             tools_used.append("web_search")
             live_search_block = "LIVE WEB SEARCH RESULTS (use & cite these):\n" + json.dumps(hits, ensure_ascii=False)[:2800]
 
+    model_label = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])["label"]
     persona_base = PERSONAS.get(persona, PERSONAS["default"])
     system_prompt = _BASE_SYSTEM_TEMPLATE.format(
         persona_base=persona_base,
@@ -565,6 +908,7 @@ def run_agent_turn(
         username=username or "None",
         uid=uid or 0,
         private_state="ON" if priv else "OFF",
+        model_label=model_label,
         memory_block=memory_block,
         live_search_block=live_search_block,
         tool_instructions=_TOOL_INSTRUCTIONS if (enable_tools and not image_data) else "",
@@ -585,8 +929,9 @@ def run_agent_turn(
     else:
         messages.append({"role": "user", "content": query})
 
-    generated_images = []
-    model_label = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])["label"]
+    generated_images: list[str] = []
+    ui_buttons: list[dict] = []
+    trigger_widget = False
     active_tools = _OPENAI_TOOLS if (enable_tools and not image_data) else None
 
     for step in range(3):
@@ -609,6 +954,7 @@ def run_agent_turn(
             for tc in native_calls[:3]:
                 fn = tc.get("function") or {}
                 t_name = fn.get("name", "")
+                _emit_status(_STAGE_LABELS.get(t_name, "⚡ Processing action..."))
                 try:
                     t_args = json.loads(fn.get("arguments") or "{}")
                 except Exception:
@@ -618,12 +964,17 @@ def run_agent_turn(
                 t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id)
                 if t_name == "generate_image" and t_res.get("image_url"):
                     generated_images.append(t_res["image_url"])
+                if t_res.get("widget_requested"):
+                    trigger_widget = True
+                for b in t_res.pop("_ui_buttons", None) or []:
+                    ui_buttons.append(b)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{step}"),
                     "name": t_name,
                     "content": json.dumps(t_res, ensure_ascii=False)[:3200],
                 })
+            _emit_status("✨ Writing your answer...")
             continue
 
         match = _TOOL_CALL_RE.search(reply) if (enable_tools and not image_data) else None
@@ -634,6 +985,8 @@ def run_agent_turn(
                 "provider": model_label,
                 "tools_used": tools_used,
                 "images": generated_images,
+                "ui_buttons": ui_buttons,
+                "trigger_widget": trigger_widget,
                 "private_mode": priv,
             }
 
@@ -648,20 +1001,28 @@ def run_agent_turn(
                 "provider": model_label,
                 "tools_used": tools_used,
                 "images": generated_images,
+                "ui_buttons": ui_buttons,
+                "trigger_widget": trigger_widget,
                 "private_mode": priv,
             }
 
+        _emit_status(_STAGE_LABELS.get(tool_name, "⚡ Processing action..."))
         if tool_name not in tools_used:
             tools_used.append(tool_name)
         tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id)
         if tool_name == "generate_image" and tool_res.get("image_url"):
             generated_images.append(tool_res["image_url"])
+        if tool_res.get("widget_requested"):
+            trigger_widget = True
+        for b in tool_res.pop("_ui_buttons", None) or []:
+            ui_buttons.append(b)
 
         messages.append({"role": "assistant", "content": reply})
         messages.append({
             "role": "user",
             "content": f"[TOOL_RESULT {tool_name}]: {json.dumps(tool_res, ensure_ascii=False)[:3200]}\nWrite the final Telegram Rich HTML reply.",
         })
+        _emit_status("✨ Writing your answer...")
 
     final_reply, model_label = call_free_llm(messages, model_key=model_key, has_image=False)
     return {
@@ -670,5 +1031,7 @@ def run_agent_turn(
         "provider": model_label,
         "tools_used": tools_used,
         "images": generated_images,
+        "ui_buttons": ui_buttons,
+        "trigger_widget": trigger_widget,
         "private_mode": priv,
     }
