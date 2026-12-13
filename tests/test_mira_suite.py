@@ -1,0 +1,323 @@
+"""Comprehensive unit and API tests for Kizora x Mira features."""
+
+import hashlib
+import hmac
+import importlib
+import json
+import os
+import sys
+import urllib.parse
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import pytest
+from bson import ObjectId
+from fastapi.testclient import TestClient
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import config
+import models.db as db_mod
+
+
+class _FakeInsertResult:
+    def __init__(self, inserted_id):
+        self.inserted_id = inserted_id
+
+
+class _FakeDeleteResult:
+    def __init__(self, count):
+        self.deleted_count = count
+
+
+class _FakeCursor(list):
+    def sort(self, key, direction=1):
+        return self
+
+    def limit(self, n):
+        return _FakeCursor(self[:n])
+
+
+class _FakeCollection:
+    def __init__(self):
+        self.docs = []
+
+    def _match(self, doc, query):
+        for k, v in query.items():
+            if isinstance(v, dict):
+                val = doc.get(k)
+                if "$lte" in v and not (val is not None and val <= v["$lte"]):
+                    return False
+                if "$ne" in v and val == v["$ne"]:
+                    return False
+                if "$exists" in v and ((k in doc) != bool(v["$exists"])):
+                    return False
+            elif doc.get(k) != v:
+                return False
+        return True
+
+    def find_one(self, query=None, projection=None):
+        query = query or {}
+        for d in self.docs:
+            if self._match(d, query):
+                return dict(d)
+        return None
+
+    def find(self, query=None, projection=None, sort=None, limit=0):
+        query = query or {}
+        matched = [dict(d) for d in self.docs if self._match(d, query)]
+        if sort:
+            field, direction = sort[0]
+            matched.sort(key=lambda x: str(x.get(field, "")), reverse=(direction < 0))
+        if limit:
+            matched = matched[:limit]
+        return _FakeCursor(matched)
+
+    def insert_one(self, doc):
+        d = dict(doc)
+        d.setdefault("_id", ObjectId())
+        self.docs.append(d)
+        return _FakeInsertResult(d["_id"])
+
+    def insert_many(self, docs):
+        for d in docs:
+            self.insert_one(d)
+
+    def update_one(self, query, update, upsert=False):
+        target = None
+        for d in self.docs:
+            if self._match(d, query):
+                target = d
+                break
+        if target is None:
+            if not upsert:
+                return
+            target = {"_id": ObjectId(), **query}
+            self.docs.append(target)
+
+        if "$set" in update:
+            for k, v in update["$set"].items():
+                target[k] = v
+        if "$inc" in update:
+            for k, v in update["$inc"].items():
+                if "." in k:
+                    top, sub = k.split(".", 1)
+                    target.setdefault(top, {})
+                    target[top][sub] = target[top].get(sub, 0) + v
+                else:
+                    target[k] = target.get(k, 0) + v
+        if "$push" in update:
+            for k, spec in update["$push"].items():
+                arr = target.setdefault(k, [])
+                if isinstance(spec, dict) and "$each" in spec:
+                    arr.extend(spec["$each"])
+                    sl = spec.get("$slice")
+                    if isinstance(sl, int) and sl < 0:
+                        target[k] = arr[sl:]
+
+    def delete_one(self, query):
+        for i, d in enumerate(self.docs):
+            if self._match(d, query):
+                self.docs.pop(i)
+                return _FakeDeleteResult(1)
+        return _FakeDeleteResult(0)
+
+    def delete_many(self, query):
+        before = len(self.docs)
+        self.docs = [d for d in self.docs if not self._match(d, query)]
+        return _FakeDeleteResult(before - len(self.docs))
+
+    def count_documents(self, query=None):
+        return len(self.find(query or {}))
+
+
+class _FakeDB:
+    def __init__(self):
+        self.config = _FakeCollection()
+        self.users = _FakeCollection()
+        self.memories = _FakeCollection()
+        self.group_messages = _FakeCollection()
+        self.reminders = _FakeCollection()
+        self.integrations = _FakeCollection()
+        self.tg_accounts = _FakeCollection()
+        self.ton_wallets = _FakeCollection()
+        self.payments = _FakeCollection()
+        self.user_logs = _FakeCollection()
+        self.chatbot_settings = _FakeCollection()
+        self.ads = _FakeCollection()
+
+
+@pytest.fixture(autouse=True)
+def fake_mongo(monkeypatch):
+    fake = _FakeDB()
+    monkeypatch.setattr(db_mod, "get_sync_db", lambda: fake)
+    db_mod.sync_ensure_config()
+    return fake
+
+
+def test_crypto_roundtrip():
+    from services.crypto_utils import decrypt_secret, encrypt_secret
+
+    token = encrypt_secret("telethon-secret-session-xyz")
+    assert token != "telethon-secret-session-xyz"
+    assert decrypt_secret(token) == "telethon-secret-session-xyz"
+    assert decrypt_secret("corrupted-token") == ""
+
+
+def test_tg_ui_premium_emojis_and_sanitize():
+    from services.tg_ui import pe, sanitize_telegram_html, set_premium_emojis_enabled, strip_tg_emoji
+
+    set_premium_emojis_enabled(True)
+    tag = pe("sparkle")
+    assert "<tg-emoji" in tag and "✨" in tag
+    assert strip_tg_emoji(tag) == "✨"
+
+    set_premium_emojis_enabled(False)
+    assert pe("sparkle") == "✨"
+    set_premium_emojis_enabled(True)
+
+    cleaned = sanitize_telegram_html("<h1>Title</h1><ul><li>Item 1</li></ul><br/><b>Ok</b>")
+    assert "<h1>" not in cleaned and "<li>" not in cleaned
+    assert "• Item 1" in cleaned and "<b>Ok</b>" in cleaned
+
+
+def test_memory_and_private_mode():
+    from services.memory_service import (
+        build_memory_context,
+        clear_memories,
+        extract_and_save_memories,
+        is_private_mode,
+        list_memories,
+        set_private_mode,
+    )
+
+    uid = 42001
+    assert not is_private_mode(uid)
+    saved = extract_and_save_memories(uid, "My name is Arjun and I prefer concise Python code.", chat_id=uid)
+    assert len(saved) >= 1
+    assert len(list_memories(uid)) >= 1
+    ctx = build_memory_context(uid, "Python code", chat_id=uid)
+    assert "Persistent User/Group Memory" in ctx
+
+    set_private_mode(uid, True)
+    assert is_private_mode(uid)
+    before = len(list_memories(uid))
+    assert extract_and_save_memories(uid, "I live in Mumbai and remember that my pin is 9999", chat_id=uid) == []
+    assert len(list_memories(uid)) == before
+    assert "PRIVATE MODE ACTIVE" in build_memory_context(uid, "Mumbai", chat_id=uid)
+    assert clear_memories(uid) >= 1
+
+
+def test_scheduler_parsing_and_storage():
+    from services.scheduler_service import cancel_user_schedule, list_user_schedules, parse_when_expression, schedule_from_text
+
+    now = datetime(2026, 12, 13, 10, 0, tzinfo=timezone.utc)
+    dt1, cron1 = parse_when_expression("in 15m", now=now)
+    assert int((dt1 - now).total_seconds()) == 900
+    assert cron1 == ""
+
+    dt2, cron2 = parse_when_expression("daily 08:30", now=now)
+    assert cron2 == "daily 08:30"
+    assert dt2 > now
+
+    res = schedule_from_text(101, 101, "in 20m", "Check deploy")
+    assert res["status"] == "scheduled"
+    items = list_user_schedules(101)
+    assert len(items) == 1 and items[0]["text"] == "Check deploy"
+    assert cancel_user_schedule(101, res["id"]) is True
+    assert list_user_schedules(101) == []
+
+
+def test_wallet_and_stars_fulfillment():
+    from services.wallet_service import create_or_get_wallet, fulfill_star_payment, sign_transfer_intent
+
+    uid = 7777
+    w = create_or_get_wallet(uid, network="testnet")
+    assert w["address"] and len(w["address"]) > 30
+
+    blocked = sign_transfer_intent(uid, w["address"], 10.0)
+    assert blocked["status"] == "blocked"
+
+    ok = sign_transfer_intent(uid, w["address"], 0.5)
+    assert ok["status"] == "signed_intent"
+    assert ok["deeplink"].startswith("ton://transfer/")
+
+    paid = fulfill_star_payment(uid, "plan_pro", 150, "charge_abc")
+    assert paid["status"] == "fulfilled"
+    assert paid["plan"] == "pro"
+    assert db_mod.sync_get_user(uid)["plan"] == "pro"
+    assert db_mod.sync_get_credits(uid) == 100
+
+
+def test_agent_tool_call_loop():
+    from services.ai_router import run_agent_turn
+
+    responses = iter([
+        ('<tool_call>{"tool": "create_reminder", "args": {"when": "in 10m", "task": "Standup"}}</tool_call>', "groq/test"),
+        ("<b>Scheduled!</b> I will remind you in 10 minutes.", "groq/test"),
+    ])
+
+    with patch("services.ai_router.call_free_llm", side_effect=lambda *a, **kw: next(responses)):
+        res = run_agent_turn("Remind me in 10m for Standup", uid=9001, chat_id=9001)
+
+    assert res["status"] == "success"
+    assert "create_reminder" in res["tools_used"]
+    assert "Scheduled!" in res["response"]
+
+
+def test_fastapi_miniapp_and_hmac_verification():
+    c_gpt = importlib.import_module("c-gpt")
+
+    bot_token = "123456:TEST_TOKEN"
+    user_payload = json.dumps({"id": 555123, "first_name": "Arjun"})
+    params = {"auth_date": "1700000000", "query_id": "AAH", "user": user_payload}
+    dcs = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    params["hash"] = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
+    init_data = urllib.parse.urlencode(params)
+
+    verified = c_gpt.verify_telegram_init_data(init_data, bot_token)
+    assert verified and verified["id"] == 555123
+    assert c_gpt.verify_telegram_init_data(init_data + "tamper", bot_token) is None
+
+    client = TestClient(c_gpt.app)
+    r_home = client.get("/home")
+    assert r_home.status_code == 200
+    assert r_home.json()["name"] == "Kizora Mira API"
+
+    r_app = client.get("/app")
+    assert r_app.status_code == 200
+    assert "Kizora Mira" in r_app.text
+
+    with patch("services.wallet_service.get_ton_balance", return_value={"ok": True, "ton": 1.25}):
+        r_state = client.get("/api/miniapp/state", headers={"X-Dev-Uid": "555123"})
+        assert r_state.status_code == 200
+        data = r_state.json()
+        assert data["uid"] == 555123
+        assert "wallet" in data and "apps" in data
+
+
+def test_vercel_entrypoint_webhook_and_cron():
+    vercel_app = importlib.import_module("app")
+    client = TestClient(vercel_app.app)
+
+    r_root = client.get("/")
+    assert r_root.status_code == 200
+    assert r_root.json()["status"] == "online"
+
+    r_ping = client.get("/ping")
+    assert r_ping.status_code == 200
+    assert r_ping.json()["status"] == "alive"
+
+    with patch("bot.bot.process_new_updates") as mock_proc:
+        r_wh = client.post("/api/telegram/webhook", json={"update_id": 1001})
+        assert r_wh.status_code == 200
+        assert r_wh.json()["ok"] is True
+        assert mock_proc.called
+
+    with patch("services.scheduler_service.mira_scheduler.run_due_once", return_value=2):
+        r_cron = client.get("/api/cron/tick")
+        assert r_cron.status_code == 200
+        assert r_cron.json()["processed"] == 2

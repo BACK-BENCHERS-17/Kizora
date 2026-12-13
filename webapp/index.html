@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Kizora Mira — Telegram Agent</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #070b14;
+      --card: rgba(17, 25, 42, 0.78);
+      --border: rgba(120, 165, 255, 0.16);
+      --text: #eef4ff;
+      --muted: #8ea3c7;
+      --accent: #38bdf8;
+      --accent2: #a855f7;
+      --success: #34d399;
+      --danger: #fb7185;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 14px 14px 86px;
+      overflow-x: hidden;
+      position: relative;
+    }
+    .aurora {
+      position: fixed; inset: -40%; z-index: -1; pointer-events: none;
+      background: radial-gradient(circle at 25% 25%, rgba(56, 189, 248, 0.18), transparent 40%),
+                  radial-gradient(circle at 75% 30%, rgba(168, 85, 247, 0.18), transparent 42%),
+                  radial-gradient(circle at 50% 85%, rgba(52, 211, 153, 0.12), transparent 40%);
+      animation: drift 14s ease-in-out infinite alternate;
+    }
+    @keyframes drift {
+      0% { transform: translate(0, 0) scale(1); }
+      100% { transform: translate(3%, -3%) scale(1.06); }
+    }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes pulseDot {
+      0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+      40% { transform: scale(1); opacity: 1; }
+    }
+    .header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 14px; border-radius: 18px;
+      background: var(--card); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); margin-bottom: 12px;
+      animation: fadeSlide .35s ease;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo {
+      width: 38px; height: 38px; border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      display: grid; place-items: center; font-weight: 800; font-size: 18px;
+      box-shadow: 0 6px 20px rgba(56, 189, 248, 0.28);
+    }
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+    .brand p { font-size: 11px; color: var(--muted); }
+    .pill {
+      padding: 6px 11px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--text);
+      cursor: pointer; transition: .2s;
+    }
+    .pill.active-priv { background: rgba(251, 113, 133, 0.18); border-color: var(--danger); color: #fecdd3; }
+    .panel { display: none; animation: fadeSlide .25s ease; }
+    .panel.active { display: block; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+      padding: 14px; margin-bottom: 12px; backdrop-filter: blur(14px);
+    }
+    .card h2 { font-size: 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    select, input, textarea {
+      width: 100%; background: rgba(6, 10, 20, 0.72); color: var(--text);
+      border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px;
+      font-size: 13px; outline: none; margin-bottom: 8px;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    .btn {
+      border: none; border-radius: 12px; padding: 10px 14px; font-size: 13px; font-weight: 600;
+      cursor: pointer; color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent2));
+      transition: transform .15s, opacity .15s;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-ghost { background: rgba(255,255,255,0.07); border: 1px solid var(--border); color: var(--text); }
+    .btn-danger { background: rgba(251, 113, 133, 0.2); border: 1px solid rgba(251,113,133,0.4); color: #fecdd3; }
+    .chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 8px; }
+    .chip {
+      white-space: nowrap; font-size: 11px; padding: 6px 10px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.28);
+      color: #bae6fd; cursor: pointer;
+    }
+    .chat-box { max-height: 44vh; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+    .bubble {
+      padding: 10px 12px; border-radius: 14px; font-size: 13px; line-height: 1.45;
+      max-width: 90%; animation: fadeSlide .2s ease; word-wrap: break-word;
+    }
+    .bubble.user { align-self: flex-end; background: linear-gradient(135deg, #2563eb, #7c3aed); }
+    .bubble.ai { align-self: flex-start; background: rgba(255,255,255,0.06); border: 1px solid var(--border); }
+    .dots span {
+      display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+      margin-right: 4px; animation: pulseDot 1.2s infinite;
+    }
+    .dots span:nth-child(2) { animation-delay: .2s; }
+    .dots span:nth-child(3) { animation-delay: .4s; }
+    .item {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 10px; border-radius: 12px; background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.06); margin-bottom: 6px; font-size: 12px;
+    }
+    .badge { font-size: 10px; padding: 3px 8px; border-radius: 999px; background: rgba(52, 211, 153, 0.16); color: var(--success); }
+    .badge.off { background: rgba(148, 163, 184, 0.16); color: var(--muted); }
+    .nav {
+      position: fixed; left: 10px; right: 10px; bottom: 10px;
+      background: rgba(11, 17, 30, 0.92); border: 1px solid var(--border);
+      backdrop-filter: blur(18px); border-radius: 18px;
+      display: grid; grid-template-columns: repeat(4, 1fr); padding: 6px;
+    }
+    .nav button {
+      background: none; border: none; color: var(--muted); padding: 8px 4px;
+      border-radius: 12px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .nav button.active { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="aurora"></div>
+
+  <div class="header">
+    <div class="brand">
+      <div class="logo">M</div>
+      <div>
+        <h1>Kizora Mira</h1>
+        <p id="userMeta">Free Multi-Model Agent</p>
+      </div>
+    </div>
+    <button id="privBtn" class="pill" onclick="togglePrivate()">Private: OFF</button>
+  </div>
+
+  <!-- TAB 1: AI -->
+  <div id="tab-ai" class="panel active">
+    <div class="card">
+      <h2>
+        <span>Neural Chat</span>
+        <select id="modelSelect" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onchange="setModel(this.value)">
+          <option value="auto:smart">Auto Smart (Free)</option>
+          <option value="auto:fast">Auto Fast (Instant)</option>
+          <option value="auto:code">Auto Code</option>
+        </select>
+      </h2>
+      <div class="chips">
+        <div class="chip" onclick="quickPrompt('Search the web for today top AI news')">🌐 Web Search</div>
+        <div class="chip" onclick="quickPrompt('Remind me in 15m to review my messages')">⏰ Set Reminder</div>
+        <div class="chip" onclick="quickPrompt('Generate an image of a cyberpunk Tokyo skyline at night')">🎨 Free AI Art</div>
+        <div class="chip" onclick="quickPrompt('Check my TON wallet balance')">💎 Wallet</div>
+      </div>
+      <div id="chatBox" class="chat-box">
+        <div class="bubble ai">✨ <b>Welcome to Kizora Mira!</b><br/>Ask anything, search the live web, schedule tasks, or run your connected apps.</div>
+      </div>
+      <div class="row" style="flex-wrap:nowrap;">
+        <input id="chatInput" placeholder="Ask Mira anything..." style="margin:0;" onkeydown="if(event.key==='Enter')sendChat()" />
+        <button class="btn" onclick="sendChat()">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 2: MEMORY & TASKS -->
+  <div id="tab-tasks" class="panel">
+    <div class="card">
+      <h2><span>Persistent Memory</span><button class="btn-ghost pill" onclick="clearMemories()">Clear All</button></h2>
+      <div class="row" style="flex-wrap:nowrap;">
+        <input id="memInput" placeholder="Add memory (e.g. Prefer concise replies)" style="margin:0;" />
+        <button class="btn" onclick="addMemory()">Save</button>
+      </div>
+      <div id="memList" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2><span>Reminders & Daily Briefings</span></h2>
+      <input id="remWhen" placeholder="When (e.g. in 15m, tomorrow 09:00, daily 08:30)" />
+      <div class="row" style="flex-wrap:nowrap;">
+        <input id="remTask" placeholder="Task or briefing topic" style="margin:0;" />
+        <button class="btn" onclick="addReminder()">Schedule</button>
+      </div>
+      <div id="remList" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2><span>Chat & Channel Scraper</span></h2>
+      <div class="row" style="flex-wrap:nowrap;">
+        <input id="scrapeTarget" placeholder="@channel or group username" style="margin:0;" />
+        <button class="btn" onclick="runScrape()">Summarize</button>
+      </div>
+      <div id="scrapeResult" style="margin-top:8px;font-size:12px;color:var(--muted);"></div>
+    </div>
+  </div>
+
+  <!-- TAB 3: ACCOUNT & APPS -->
+  <div id="tab-apps" class="panel">
+    <div class="card">
+      <h2><span>Telegram Account Connect</span><span id="tgStatusBadge" class="badge off">Disconnected</span></h2>
+      <p style="font-size:12px;color:var(--muted);margin-bottom:8px;">Connect via MTProto (for chat scraping & personal automation) or Telegram Business.</p>
+      <div id="tgConnectForm">
+        <input id="tgApiId" placeholder="API_ID (from my.telegram.org, optional if configured)" />
+        <input id="tgApiHash" placeholder="API_HASH (optional if configured)" />
+        <div class="row" style="flex-wrap:nowrap;">
+          <input id="tgPhone" placeholder="+919876543210" style="margin:0;" />
+          <button class="btn" onclick="tgStartLogin()">Send OTP</button>
+        </div>
+        <div id="tgOtpBox" style="display:none;margin-top:8px;">
+          <input id="tgCode" placeholder="Telegram OTP code" />
+          <input id="tgPass" type="password" placeholder="2FA Password (only if enabled)" />
+          <button class="btn" onclick="tgCompleteLogin()">Verify & Connect</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button class="btn-ghost pill" onclick="toggleAutoReply()">Toggle Auto-Reply</button>
+        <button class="btn-danger pill" onclick="tgDisconnect()">Disconnect</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>External Free App Connectors</span></h2>
+      <div id="appsList"></div>
+      <select id="appProvider">
+        <option value="github">GitHub (Personal Access Token)</option>
+        <option value="notion">Notion (Integration Secret)</option>
+        <option value="gmail">Gmail (Email + App Password)</option>
+        <option value="calendar">Google Calendar (Private .ics URL)</option>
+        <option value="webhook">Custom Webhook (n8n / Zapier / Discord)</option>
+      </select>
+      <input id="appCred1" placeholder="Token / Email / ICS URL / Webhook URL" />
+      <input id="appCred2" placeholder="Optional: Gmail App Password or Notion Database ID" />
+      <button class="btn" style="width:100%;" onclick="connectApp()">Connect App</button>
+    </div>
+  </div>
+
+  <!-- TAB 4: WALLET & STARS -->
+  <div id="tab-wallet" class="panel">
+    <div class="card">
+      <h2><span>TON Wallet</span><span id="tonNetBadge" class="badge">testnet</span></h2>
+      <div class="mono" id="tonAddress" style="margin-bottom:8px;">Loading...</div>
+      <div style="font-size:24px;font-weight:800;margin-bottom:10px;"><span id="tonBal">0.0</span> TON</div>
+      <div class="row">
+        <button class="btn-ghost pill" onclick="switchTonNet('testnet')">Testnet</button>
+        <button class="btn-ghost pill" onclick="switchTonNet('mainnet')">Mainnet</button>
+        <button class="btn-ghost pill" onclick="loadState()">Refresh</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>Telegram Stars Upgrades</span></h2>
+      <p style="font-size:12px;color:var(--muted);margin-bottom:8px;">Use <code>/stars</code> in bot chat to pay natively with Telegram Stars (XTR) for Pro/Ultra plans or extra credits.</p>
+      <div class="item"><span>⭐ Basic Plan (30d) + 25 Credits</span><span class="badge">50 Stars</span></div>
+      <div class="item"><span>🚀 Pro Plan (30d) + 100 Credits</span><span class="badge">150 Stars</span></div>
+      <div class="item"><span>💎 Ultra Plan (30d) + 300 Credits</span><span class="badge">350 Stars</span></div>
+    </div>
+  </div>
+
+  <nav class="nav">
+    <button class="active" onclick="switchTab('ai', this)">✨ AI</button>
+    <button onclick="switchTab('tasks', this)">🧠 Tasks</button>
+    <button onclick="switchTab('apps', this)">🔌 Apps</button>
+    <button onclick="switchTab('wallet', this)">💎 Wallet</button>
+  </nav>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) { tg.ready(); tg.expand(); }
+
+    const initData = (tg && tg.initData) || "";
+    const urlUid = new URLSearchParams(location.search).get("uid") || "0";
+    let state = { private_mode: false, model: "auto:smart" };
+
+    async function api(path, method = "GET", body = null) {
+      const headers = { "Content-Type": "application/json", "X-Telegram-Init-Data": initData, "X-Dev-Uid": urlUid };
+      const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+      return await res.json();
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+      document.querySelectorAll(".nav button").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + id).classList.add("active");
+      btn.classList.add("active");
+    }
+
+    function quickPrompt(txt) {
+      document.getElementById("chatInput").value = txt;
+      sendChat();
+    }
+
+    async function sendChat() {
+      const inp = document.getElementById("chatInput");
+      const q = inp.value.trim();
+      if (!q) return;
+      inp.value = "";
+      const box = document.getElementById("chatBox");
+      box.innerHTML += `<div class="bubble user">${escapeHtml(q)}</div>`;
+      const loader = document.createElement("div");
+      loader.className = "bubble ai";
+      loader.innerHTML = `<div class="dots"><span></span><span></span><span></span></div>`;
+      box.appendChild(loader);
+      box.scrollTop = box.scrollHeight;
+
+      const res = await api("/api/miniapp/chat", "POST", { query: q, model: state.model });
+      loader.innerHTML = res.response || res.detail || "No response";
+      if (res.images && res.images.length) {
+        loader.innerHTML += `<br/><img src="${res.images[0]}" style="max-width:100%;border-radius:10px;margin-top:6px;"/>`;
+      }
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function togglePrivate() {
+      const res = await api("/api/miniapp/private", "POST", { enabled: !state.private_mode });
+      state.private_mode = !!res.private_mode;
+      renderHeader();
+    }
+
+    async function setModel(m) {
+      state.model = m;
+      await api("/api/miniapp/model", "POST", { model: m });
+    }
+
+    function renderHeader() {
+      const btn = document.getElementById("privBtn");
+      btn.textContent = state.private_mode ? "Private: ON" : "Private: OFF";
+      btn.className = state.private_mode ? "pill active-priv" : "pill";
+    }
+
+    async function loadState() {
+      const s = await api("/api/miniapp/state");
+      if (s.error || s.detail) return;
+      state.private_mode = !!s.private_mode;
+      state.model = s.model || "auto:smart";
+      document.getElementById("modelSelect").value = state.model;
+      document.getElementById("userMeta").textContent = `${s.plan.toUpperCase()} • ${s.credits || 0} credits`;
+      renderHeader();
+
+      // Memories
+      const mList = document.getElementById("memList");
+      mList.innerHTML = (s.memories || []).map(m =>
+        `<div class="item"><span>[${m.category}] ${escapeHtml(m.content)}</span><button class="btn-danger pill" onclick="delMem('${m.id}')">✕</button></div>`
+      ).join("") || `<div style="font-size:12px;color:var(--muted);">No saved memories yet.</div>`;
+
+      // Reminders
+      const rList = document.getElementById("remList");
+      rList.innerHTML = (s.reminders || []).map(r =>
+        `<div class="item"><span>⏰ ${escapeHtml(r.text)}<br/><small style="color:var(--muted)">${r.run_at}</small></span><button class="btn-danger pill" onclick="delRem('${r.id}')">✕</button></div>`
+      ).join("") || `<div style="font-size:12px;color:var(--muted);">No active schedules.</div>`;
+
+      // Telegram account
+      const tgInfo = s.telegram || {};
+      const badge = document.getElementById("tgStatusBadge");
+      badge.textContent = tgInfo.connected ? `@${tgInfo.username || "Connected"}` : "Disconnected";
+      badge.className = tgInfo.connected ? "badge" : "badge off";
+
+      // Apps
+      document.getElementById("appsList").innerHTML = (s.apps || []).map(a =>
+        `<div class="item"><span>🔌 <b>${a.provider.toUpperCase()}</b></span><span class="badge ${a.connected ? "" : "off"}">${a.connected ? "Connected" : "Not set"}</span></div>`
+      ).join("");
+
+      // Wallet
+      const w = s.wallet || {};
+      document.getElementById("tonAddress").textContent = w.address || "—";
+      document.getElementById("tonBal").textContent = w.balance_ton ?? "0.0";
+      document.getElementById("tonNetBadge").textContent = w.network || "testnet";
+    }
+
+    async function addMemory() {
+      const v = document.getElementById("memInput").value.trim();
+      if (!v) return;
+      document.getElementById("memInput").value = "";
+      await api("/api/miniapp/memory", "POST", { content: v });
+      loadState();
+    }
+    async function delMem(id) { await api(`/api/miniapp/memory/${id}`, "DELETE"); loadState(); }
+    async function clearMemories() { await api("/api/miniapp/memory", "DELETE"); loadState(); }
+
+    async function addReminder() {
+      const when = document.getElementById("remWhen").value.trim();
+      const task = document.getElementById("remTask").value.trim();
+      if (!when || !task) return;
+      document.getElementById("remTask").value = "";
+      await api("/api/miniapp/reminders", "POST", { when, task });
+      loadState();
+    }
+    async function delRem(id) { await api(`/api/miniapp/reminders/${id}`, "DELETE"); loadState(); }
+
+    async function runScrape() {
+      const target = document.getElementById("scrapeTarget").value.trim();
+      if (!target) return;
+      const box = document.getElementById("scrapeResult");
+      box.textContent = "Scraping & summarizing...";
+      const res = await api("/api/miniapp/scrape", "POST", { target, limit: 40 });
+      box.innerHTML = res.summary || res.message || "Done.";
+    }
+
+    async function tgStartLogin() {
+      const phone = document.getElementById("tgPhone").value.trim();
+      const api_id = parseInt(document.getElementById("tgApiId").value.trim() || "0", 10);
+      const api_hash = document.getElementById("tgApiHash").value.trim();
+      const res = await api("/api/miniapp/tg/start", "POST", { phone, api_id, api_hash });
+      if (res.status === "code_sent") {
+        document.getElementById("tgOtpBox").style.display = "block";
+      } else {
+        alert(res.message || "Error");
+      }
+    }
+    async function tgCompleteLogin() {
+      const code = document.getElementById("tgCode").value.trim();
+      const password = document.getElementById("tgPass").value;
+      const res = await api("/api/miniapp/tg/verify", "POST", { code, password });
+      alert(res.status === "connected" ? "Account connected!" : (res.message || res.status));
+      loadState();
+    }
+    async function tgDisconnect() { await api("/api/miniapp/tg/disconnect", "POST"); loadState(); }
+    async function toggleAutoReply() { await api("/api/miniapp/tg/autoreply", "POST"); loadState(); }
+
+    async function connectApp() {
+      const provider = document.getElementById("appProvider").value;
+      const c1 = document.getElementById("appCred1").value.trim();
+      const c2 = document.getElementById("appCred2").value.trim();
+      let credentials = {};
+      if (provider === "github") credentials = { token: c1 };
+      else if (provider === "notion") credentials = { token: c1, database_id: c2 };
+      else if (provider === "gmail") credentials = { email: c1, app_password: c2 };
+      else if (provider === "calendar") credentials = { ics_url: c1 };
+      else if (provider === "webhook") credentials = { url: c1 };
+      const res = await api("/api/miniapp/apps", "POST", { provider, credentials });
+      alert(res.status === "connected" ? `${provider} connected!` : (res.message || "Error"));
+      loadState();
+    }
+
+    async function switchTonNet(network) {
+      await api("/api/miniapp/wallet/network", "POST", { network });
+      loadState();
+    }
+
+    function escapeHtml(s) {
+      return (s || "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+    }
+
+    loadState();
+  </script>
+</body>
+</html>

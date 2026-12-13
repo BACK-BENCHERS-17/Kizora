@@ -1,0 +1,23 @@
+[project]
+name = "kizora-mira"
+version = "2.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.117.0",
+    "uvicorn[standard]",
+    "beautifulsoup4",
+    "colorama",
+    "pyTelegramBotAPI",
+    "requests",
+    "httpx",
+    "motor",
+    "pymongo",
+    "pyyaml",
+    "telethon",
+    "cryptography",
+    "apscheduler",
+    "python-dotenv",
+]
+
+[tool.vercel]
+entrypoint = "app:app"

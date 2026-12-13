@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.session
+*.session-journal
+
+# Vercel & IDE
+.vercel/
+.vscode/
+.idea/

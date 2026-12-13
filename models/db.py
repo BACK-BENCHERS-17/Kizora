@@ -14,6 +14,7 @@
 """
 
 import os
+import time
 from datetime import datetime, timezone
 
 import config
@@ -23,13 +24,22 @@ DB_NAME   = config.MONGO_DB
 
 _sync_client = None
 _sync_db     = None
+_cfg_cache: dict[str, tuple[float, object]] = {}
+_CFG_TTL = 10.0
+
 
 def get_sync_db():
     global _sync_client, _sync_db
     if _sync_db is None:
         from pymongo import MongoClient
-        _sync_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
-        _sync_db     = _sync_client[DB_NAME]
+        _sync_client = MongoClient(
+            MONGO_URI,
+            serverSelectionTimeoutMS=4000,
+            connectTimeoutMS=4000,
+            socketTimeoutMS=6000,
+            maxPoolSize=15,
+        )
+        _sync_db = _sync_client[DB_NAME]
     return _sync_db
 
 _async_client = None
@@ -39,8 +49,14 @@ def get_async_db():
     global _async_client, _async_db
     if _async_db is None:
         from motor.motor_asyncio import AsyncIOMotorClient
-        _async_client = AsyncIOMotorClient(MONGO_URI)
-        _async_db     = _async_client[DB_NAME]
+        _async_client = AsyncIOMotorClient(
+            MONGO_URI,
+            serverSelectionTimeoutMS=4000,
+            connectTimeoutMS=4000,
+            socketTimeoutMS=6000,
+            maxPoolSize=15,
+        )
+        _async_db = _async_client[DB_NAME]
     return _async_db
 
 ULTRA_PRO_LIMIT = 999999
@@ -105,10 +121,17 @@ def sync_ensure_config():
         db.config.insert_many(new_docs)
 
 def sync_get_config(key: str):
+    now = time.monotonic()
+    cached = _cfg_cache.get(key)
+    if cached and (now - cached[0]) < _CFG_TTL:
+        return cached[1]
     doc = get_sync_db().config.find_one({"key": key})
-    return doc["value"] if doc else DEFAULT_CONFIG.get(key)
+    val = doc["value"] if doc else DEFAULT_CONFIG.get(key)
+    _cfg_cache[key] = (now, val)
+    return val
 
 def sync_set_config(key: str, value):
+    _cfg_cache[key] = (time.monotonic(), value)
     get_sync_db().config.update_one({"key": key}, {"$set": {"value": value}}, upsert=True)
 
 def sync_get_all_config() -> dict:
@@ -441,3 +464,374 @@ def sync_add_chat_history(uid: int, role: str, content: str, limit: int = 10):
 def sync_clear_chat_history(uid: int):
     db = get_sync_db()
     db.users.update_one({"uid": uid}, {"$set": {"chat_history": []}})
+
+
+# ───────────────── Mira Features: Private Mode, Models, Credits ─────────────────
+
+def sync_get_private_mode(uid: int) -> bool:
+    user = sync_get_user(uid)
+    return bool(user.get("private_mode", False))
+
+
+def sync_set_private_mode(uid: int, enabled: bool):
+    sync_update_user(uid, {"private_mode": bool(enabled)})
+
+
+def sync_get_user_model(uid: int) -> str:
+    user = sync_get_user(uid)
+    return user.get("ai_model", "auto:smart")
+
+
+def sync_set_user_model(uid: int, model_key: str):
+    sync_update_user(uid, {"ai_model": model_key})
+
+
+def sync_get_credits(uid: int) -> int:
+    user = sync_get_user(uid)
+    return int(user.get("credits", 0))
+
+
+def sync_add_credits(uid: int, amount: int):
+    get_sync_db().users.update_one({"uid": uid}, {"$inc": {"credits": int(amount)}}, upsert=True)
+
+
+def sync_use_credit(uid: int, amount: int = 1) -> bool:
+    user = sync_get_user(uid)
+    if int(user.get("credits", 0)) < amount:
+        return False
+    get_sync_db().users.update_one({"uid": uid}, {"$inc": {"credits": -int(amount)}})
+    return True
+
+
+# ───────────────── Persistent Cross-Context Memory ─────────────────
+
+def sync_add_memory(uid: int, content: str, category: str = "fact", chat_id: int = 0) -> str:
+    content = (content or "").strip()
+    if not content:
+        return ""
+    db = get_sync_db()
+    existing = db.memories.find_one({"uid": uid, "chat_id": int(chat_id), "content": content})
+    if existing:
+        return str(existing["_id"])
+    res = db.memories.insert_one({
+        "uid": int(uid),
+        "chat_id": int(chat_id),
+        "category": category,
+        "content": content,
+        "created": datetime.now(timezone.utc),
+    })
+    return str(res.inserted_id)
+
+
+def sync_get_memories(uid: int, chat_id: int = None, limit: int = 25) -> list[dict]:
+    db = get_sync_db()
+    query = {"uid": int(uid)}
+    if chat_id is not None:
+        query["chat_id"] = int(chat_id)
+    docs = list(db.memories.find(query, sort=[("created", -1)], limit=limit))
+    for d in docs:
+        d["id"] = str(d.pop("_id"))
+        if isinstance(d.get("created"), datetime):
+            d["created"] = d["created"].isoformat()
+    return docs
+
+
+def sync_search_memories(uid: int, query: str, chat_id: int = None, limit: int = 8) -> list[dict]:
+    memories = sync_get_memories(uid, chat_id=chat_id, limit=60)
+    if not query or not memories:
+        return memories[:limit]
+    terms = [w for w in query.lower().split() if len(w) > 2]
+    if not terms:
+        return memories[:limit]
+    scored = []
+    for m in memories:
+        text = m.get("content", "").lower()
+        score = sum(1 for t in terms if t in text)
+        if score > 0:
+            scored.append((score, m))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [m for _, m in scored[:limit]] or memories[: min(3, limit)]
+
+
+def sync_delete_memory(uid: int, memory_id: str) -> bool:
+    from bson import ObjectId
+    try:
+        res = get_sync_db().memories.delete_one({"_id": ObjectId(memory_id), "uid": int(uid)})
+        return res.deleted_count > 0
+    except Exception:
+        return False
+
+
+def sync_clear_memories(uid: int) -> int:
+    res = get_sync_db().memories.delete_many({"uid": int(uid)})
+    return int(res.deleted_count)
+
+
+# ───────────────── Group Chat Message Buffer (for Summarization) ─────────────────
+
+def sync_log_group_message(chat_id: int, uid: int, sender_name: str, text: str):
+    if not text:
+        return
+    db = get_sync_db()
+    db.group_messages.insert_one({
+        "chat_id": int(chat_id),
+        "uid": int(uid),
+        "sender": sender_name or "User",
+        "text": text[:2000],
+        "ts": datetime.now(timezone.utc),
+    })
+
+
+def sync_get_group_messages(chat_id: int, limit: int = 80) -> list[dict]:
+    db = get_sync_db()
+    docs = list(db.group_messages.find({"chat_id": int(chat_id)}, sort=[("ts", -1)], limit=limit))
+    docs.reverse()
+    for d in docs:
+        d.pop("_id", None)
+        if isinstance(d.get("ts"), datetime):
+            d["ts"] = d["ts"].isoformat()
+    return docs
+
+
+# ───────────────── Reminders & Scheduled Posts ─────────────────
+
+def sync_create_reminder(
+    uid: int,
+    chat_id: int,
+    text: str,
+    run_at_iso: str,
+    kind: str = "reminder",
+    cron_expr: str = "",
+    target_chat: str = "",
+) -> str:
+    res = get_sync_db().reminders.insert_one({
+        "uid": int(uid),
+        "chat_id": int(chat_id),
+        "text": text,
+        "run_at": run_at_iso,
+        "kind": kind,
+        "cron_expr": cron_expr,
+        "target_chat": target_chat,
+        "done": False,
+        "created": datetime.now(timezone.utc),
+    })
+    return str(res.inserted_id)
+
+
+def sync_list_reminders(uid: int, include_done: bool = False) -> list[dict]:
+    query = {"uid": int(uid)}
+    if not include_done:
+        query["done"] = False
+    docs = list(get_sync_db().reminders.find(query, sort=[("run_at", 1)], limit=50))
+    for d in docs:
+        d["id"] = str(d.pop("_id"))
+        if isinstance(d.get("created"), datetime):
+            d["created"] = d["created"].isoformat()
+    return docs
+
+
+def sync_get_due_reminders(now_iso: str) -> list[dict]:
+    docs = list(get_sync_db().reminders.find({"done": False, "run_at": {"$lte": now_iso}}))
+    for d in docs:
+        d["id"] = str(d.pop("_id"))
+    return docs
+
+
+def sync_mark_reminder_done(reminder_id: str, next_run_iso: str = None):
+    from bson import ObjectId
+    try:
+        if next_run_iso:
+            get_sync_db().reminders.update_one(
+                {"_id": ObjectId(reminder_id)},
+                {"$set": {"run_at": next_run_iso}},
+            )
+        else:
+            get_sync_db().reminders.update_one(
+                {"_id": ObjectId(reminder_id)},
+                {"$set": {"done": True}},
+            )
+    except Exception:
+        pass
+
+
+def sync_delete_reminder(uid: int, reminder_id: str) -> bool:
+    from bson import ObjectId
+    try:
+        res = get_sync_db().reminders.delete_one({"_id": ObjectId(reminder_id), "uid": int(uid)})
+        return res.deleted_count > 0
+    except Exception:
+        return False
+
+
+# ───────────────── External App Integrations ─────────────────
+
+def sync_save_integration(uid: int, provider: str, encrypted_payload: str, label: str = ""):
+    get_sync_db().integrations.update_one(
+        {"uid": int(uid), "provider": provider.lower()},
+        {
+            "$set": {
+                "uid": int(uid),
+                "provider": provider.lower(),
+                "payload": encrypted_payload,
+                "label": label,
+                "updated": datetime.now(timezone.utc),
+            }
+        },
+        upsert=True,
+    )
+
+
+def sync_get_integration(uid: int, provider: str) -> dict | None:
+    doc = get_sync_db().integrations.find_one({"uid": int(uid), "provider": provider.lower()})
+    if doc:
+        doc["id"] = str(doc.pop("_id"))
+    return doc
+
+
+def sync_list_integrations(uid: int) -> list[dict]:
+    docs = list(get_sync_db().integrations.find({"uid": int(uid)}))
+    out = []
+    for d in docs:
+        out.append({
+            "provider": d.get("provider"),
+            "label": d.get("label", ""),
+            "connected": bool(d.get("payload")),
+            "updated": d.get("updated").isoformat() if isinstance(d.get("updated"), datetime) else "",
+        })
+    return out
+
+
+def sync_delete_integration(uid: int, provider: str) -> bool:
+    res = get_sync_db().integrations.delete_one({"uid": int(uid), "provider": provider.lower()})
+    return res.deleted_count > 0
+
+
+# ───────────────── Telegram Account Connect (MTProto Userbot & Business) ─────────────────
+
+def sync_save_tg_account(
+    uid: int,
+    encrypted_session: str = "",
+    phone: str = "",
+    username: str = "",
+    auto_reply: bool = False,
+    business_conn_id: str = "",
+):
+    update_doc = {
+        "uid": int(uid),
+        "updated": datetime.now(timezone.utc),
+    }
+    if encrypted_session:
+        update_doc["session"] = encrypted_session
+    if phone:
+        update_doc["phone"] = phone
+    if username:
+        update_doc["username"] = username
+    if business_conn_id:
+        update_doc["business_conn_id"] = business_conn_id
+    update_doc["auto_reply"] = bool(auto_reply)
+    get_sync_db().tg_accounts.update_one({"uid": int(uid)}, {"$set": update_doc}, upsert=True)
+
+
+def sync_get_tg_account(uid: int) -> dict | None:
+    doc = get_sync_db().tg_accounts.find_one({"uid": int(uid)})
+    if doc:
+        doc["id"] = str(doc.pop("_id"))
+        if isinstance(doc.get("updated"), datetime):
+            doc["updated"] = doc["updated"].isoformat()
+    return doc
+
+
+def sync_update_tg_account(uid: int, updates: dict):
+    updates["updated"] = datetime.now(timezone.utc)
+    get_sync_db().tg_accounts.update_one({"uid": int(uid)}, {"$set": updates}, upsert=True)
+
+
+def sync_delete_tg_account(uid: int) -> bool:
+    res = get_sync_db().tg_accounts.delete_one({"uid": int(uid)})
+    return res.deleted_count > 0
+
+
+def sync_list_active_userbots() -> list[dict]:
+    docs = list(get_sync_db().tg_accounts.find({"session": {"$exists": True, "$ne": ""}}))
+    for d in docs:
+        d["id"] = str(d.pop("_id"))
+    return docs
+
+
+# ───────────────── TON Wallet & Telegram Stars Payments ─────────────────
+
+def sync_save_ton_wallet(
+    uid: int,
+    address: str,
+    encrypted_secret: str,
+    network: str = "testnet",
+    max_tx_ton: float = 2.0,
+):
+    get_sync_db().ton_wallets.update_one(
+        {"uid": int(uid)},
+        {
+            "$set": {
+                "uid": int(uid),
+                "address": address,
+                "secret": encrypted_secret,
+                "network": network,
+                "max_tx_ton": float(max_tx_ton),
+                "updated": datetime.now(timezone.utc),
+            }
+        },
+        upsert=True,
+    )
+
+
+def sync_get_ton_wallet(uid: int) -> dict | None:
+    doc = get_sync_db().ton_wallets.find_one({"uid": int(uid)})
+    if doc:
+        doc["id"] = str(doc.pop("_id"))
+        if isinstance(doc.get("updated"), datetime):
+            doc["updated"] = doc["updated"].isoformat()
+    return doc
+
+
+def sync_update_ton_wallet(uid: int, updates: dict):
+    updates["updated"] = datetime.now(timezone.utc)
+    get_sync_db().ton_wallets.update_one({"uid": int(uid)}, {"$set": updates}, upsert=True)
+
+
+def sync_log_payment(uid: int, payload: str, stars: int, charge_id: str):
+    get_sync_db().payments.insert_one({
+        "uid": int(uid),
+        "payload": payload,
+        "stars": int(stars),
+        "charge_id": charge_id,
+        "ts": datetime.now(timezone.utc),
+    })
+
+
+# ───────────────── Serverless-Safe Pending Interactive Actions ─────────────────
+
+def sync_set_pending(uid: int, action: str, data: dict = None):
+    get_sync_db().pending_actions.update_one(
+        {"uid": int(uid)},
+        {"$set": {"uid": int(uid), "action": action, "data": data or {}, "ts": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+
+
+def sync_peek_pending(uid: int) -> dict | None:
+    doc = get_sync_db().pending_actions.find_one({"uid": int(uid)})
+    if not doc:
+        return None
+    out = {"action": doc.get("action", "")}
+    out.update(doc.get("data") or {})
+    return out
+
+
+def sync_pop_pending(uid: int) -> dict | None:
+    db = get_sync_db()
+    doc = db.pending_actions.find_one({"uid": int(uid)})
+    if not doc:
+        return None
+    db.pending_actions.delete_one({"uid": int(uid)})
+    out = {"action": doc.get("action", "")}
+    out.update(doc.get("data") or {})
+    return out

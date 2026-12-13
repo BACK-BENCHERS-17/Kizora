@@ -1,10 +1,14 @@
 fastapi
 uvicorn[standard]
-seleniumbase
 beautifulsoup4
 colorama
 pyTelegramBotAPI
 requests
+httpx
 motor
 pymongo
 pyyaml
+telethon
+cryptography
+apscheduler
+python-dotenv

@@ -20,7 +20,7 @@ import json
 import base64
 import requests
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, LabeledPrice
 
 import config
 
@@ -39,11 +39,14 @@ from models.db import (
     sync_increment_count, sync_get_usage_stats,
     sync_set_user_plan, sync_get_all_users_stats,
     sync_get_user_persona, sync_set_user_persona,
+    sync_get_user_model, sync_set_user_model, sync_get_credits,
     sync_get_game_state, sync_set_game_state,
     sync_ban_user, sync_unban_user, sync_restrict_user, sync_unrestrict_user,
     sync_is_banned, sync_is_restricted,
     sync_log_user_action, sync_get_user_history,
-    sync_get_chat_history, sync_add_chat_history,
+    sync_get_chat_history, sync_add_chat_history, sync_clear_chat_history,
+    sync_log_group_message, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
+    sync_set_pending, sync_peek_pending, sync_pop_pending,
     sync_get_fsub_channels, sync_add_fsub_channel, sync_remove_fsub_channel,
     sync_fsub_enabled, sync_set_fsub_enabled,
     sync_get_welcome_video, sync_set_welcome_video,
@@ -52,6 +55,22 @@ from models.db import (
     _month_key, _day_key, VALID_PLANS,
 )
 from lang import t, tf, LANGUAGES, SUPPORTED
+from services.ai_router import FREE_MODEL_CATALOG, generate_image_free, run_agent_turn
+from services.integrations import connect_app, disconnect_app, execute_app_action, list_connected_apps
+from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
+from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
+from services.tg_ui import (
+    AnimatedThinkingCard, edit_rich, pe, premium_emojis_enabled,
+    react_message, send_rich, set_premium_emojis_enabled,
+)
+from services.userbot_bridge import (
+    complete_code_login, disconnect_account, fetch_chat_messages_for_summary,
+    get_account_status, import_session_string, start_phone_login, userbot_manager,
+)
+from services.wallet_service import (
+    STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
+    sign_transfer_intent, switch_wallet_network,
+)
 
 DL_DIRECT_PLATFORMS = ["instagram.com","tiktok.com","pinterest.com","pin.it"]
 DL_LINK_ONLY_PLATFORMS = [
@@ -75,7 +94,7 @@ MAX_DIRECT_MB   = 45
 AUDIO_EXTS      = ("mp3","m4a","opus","ogg","flac","wav")
 MIN_VIDEO_HEIGHT = 240
 
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode=None)
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode=None, threaded=not config.IS_VERCEL)
 
 PLAN_BADGE = {
     "free":      " Free",
@@ -198,48 +217,77 @@ def fsub_markup(not_joined: list) -> InlineKeyboardMarkup:
     kb.row(InlineKeyboardButton("Verified", callback_data="fsub_verify"))
     return kb
 
-def api_chat(prompt: str, uid: int, first_name: str = "", username: str = "", history: list = None, model: str = "fast") -> dict:
+def _use_direct_in_process() -> bool:
+    return config.IS_VERCEL or "localhost" in API_BASE or "127.0.0.1" in API_BASE
+
+
+def api_chat(prompt: str, uid: int, first_name: str = "", username: str = "", history: list = None, model: str = None, chat_id: int = 0) -> dict:
+    persona = sync_get_user_persona(uid)
+    chosen_model = model or sync_get_user_model(uid) or "auto:smart"
+    if not chosen_model.startswith("auto:"):
+        chosen_model = "auto:smart"
+
+    if _use_direct_in_process():
+        try:
+            return run_agent_turn(
+                query=prompt,
+                uid=uid,
+                first_name=first_name or "User",
+                username=username or "None",
+                history=history or [],
+                model_key=chosen_model,
+                persona=persona,
+                chat_id=chat_id or uid,
+            )
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
     try:
-        persona = sync_get_user_persona(uid)
-        if model == "fast":
-            params = {
-                "g": prompt,
+        r = requests.post(
+            f"{API_BASE}/api/mira/chat",
+            json={
+                "query": prompt,
                 "uid": uid,
                 "first_name": first_name or "User",
                 "username": username or "None",
-                "persona": persona
-            }
-            if history:
-                params["history"] = json.dumps(history)
-            
-            r = requests.get(
-                f"{API_BASE}/",
-                params=params,
-                headers=_h(),
-                timeout=30,
-            )
-        else:
-            r = requests.get(
-                f"{API_BASE}/",
-                params={"c": prompt, "uid": uid, "first_name": first_name, "persona": persona},
-                headers=_h(),
-                timeout=90,
-            )
-        
-        if r.status_code != 200:
-            return {"status": "error", "message": f"Server error: {r.status_code}"}
-            
-        try:
+                "history": history or [],
+                "model": chosen_model,
+                "persona": persona,
+                "chat_id": chat_id or uid,
+            },
+            headers=_h(),
+            timeout=60,
+        )
+        if r.status_code == 200:
             return r.json()
-        except Exception:
-            return {"status": "error", "message": "Invalid API response format"}
-            
-    except requests.exceptions.Timeout:
-        return {"status": "error", "message": "timeout"}
+    except Exception:
+        pass
+    try:
+        return run_agent_turn(
+            query=prompt,
+            uid=uid,
+            first_name=first_name or "User",
+            username=username or "None",
+            history=history or [],
+            model_key=chosen_model,
+            persona=persona,
+            chat_id=chat_id or uid,
+        )
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
 def api_image(prompt: str, uid: int) -> dict:
+    if _use_direct_in_process():
+        if not sync_check_img_limit(uid):
+            user = sync_get_user(uid)
+            plan = user.get("plan", "free")
+            limit = int(sync_get_config(f"{plan}_img_day") or 2)
+            return {"status": "limit", "type": "img", "limit": limit}
+        res = generate_image_free(prompt)
+        if res.get("status") == "success":
+            sync_increment_count(uid, f"img_{_day_key()}")
+        return res
+
     try:
         r = requests.get(f"{API_BASE}/", params={"i": prompt, "uid": uid},
                          headers=_h(), timeout=120)
@@ -247,7 +295,7 @@ def api_image(prompt: str, uid: int) -> dict:
             return {"status": "error", "message": f"Server error: {r.status_code}"}
         try:
             return r.json()
-        except:
+        except Exception:
             return {"status": "error", "message": "Invalid JSON response"}
     except requests.exceptions.Timeout:
         return {"status": "error", "message": "timeout"}
@@ -703,24 +751,42 @@ def _do_broadcast(origin_msg, text: str):
     except Exception:
         pass
 
+def _webapp_button(uid: int) -> InlineKeyboardButton:
+    base = (config.WEBAPP_URL or "").strip()
+    if base.startswith("https://"):
+        sep = "&" if "?" in base else "?"
+        return InlineKeyboardButton("✨ Open Mira App", web_app=WebAppInfo(url=f"{base}{sep}uid={uid}"))
+    return InlineKeyboardButton("✨ Open Mira App", callback_data="mira_miniapp")
+
+
 def main_menu_markup(uid: int) -> InlineKeyboardMarkup:
     lang = ulang(uid)
+    priv = is_private_mode(uid)
     kb = InlineKeyboardMarkup()
+    kb.row(_webapp_button(uid))
+    kb.row(
+        InlineKeyboardButton("🧠 Memory",     callback_data="mira_memory"),
+        InlineKeyboardButton("⏰ Schedules",  callback_data="mira_schedules"),
+    )
+    kb.row(
+        InlineKeyboardButton("🔌 Account & Apps", callback_data="mira_apps"),
+        InlineKeyboardButton("💎 TON Wallet", callback_data="mira_wallet"),
+    )
+    kb.row(
+        InlineKeyboardButton(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="mira_toggle_private"),
+        InlineKeyboardButton("⭐ Stars Plans", callback_data="mira_stars"),
+    )
+    kb.row(
+        InlineKeyboardButton("🤖 AI Model",   callback_data="mira_models"),
+        InlineKeyboardButton("🎭 Personas",   callback_data="menu_persona"),
+    )
     kb.row(
         InlineKeyboardButton("👤 Profile",    callback_data="menu_status"),
-        InlineKeyboardButton("💎 Plans",      callback_data="menu_sub"),
+        InlineKeyboardButton("📥 Downloader", callback_data="menu_dl"),
     )
     kb.row(
-        InlineKeyboardButton("🎭 Personas",   callback_data="menu_persona"),
-        InlineKeyboardButton("🎮 AI Game",     callback_data="menu_game"),
-    )
-    kb.row(
-        InlineKeyboardButton("🛠 Help",        callback_data="menu_help"),
-        InlineKeyboardButton("📥 Downloader",  callback_data="menu_dl"),
-    )
-    kb.row(
-        InlineKeyboardButton("✨ New Chat",    callback_data="menu_newchat"),
-        InlineKeyboardButton("🌐 Language",    callback_data="menu_lang"),
+        InlineKeyboardButton("✨ New Chat",   callback_data="menu_newchat"),
+        InlineKeyboardButton("🌐 Language",   callback_data="menu_lang"),
     )
     if is_admin(uid):
         kb.row(InlineKeyboardButton("⚡ Admin Panel", callback_data="menu_admin"))
@@ -813,8 +879,201 @@ def handle_callback(call):
         )
         return
 
+    if d == "mira_miniapp":
+        answer()
+        base = (config.WEBAPP_URL or f"{config.API_BASE}/app").strip()
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('sparkle')} <b>Kizora Mira Mini App</b>\n\n"
+            f"Dashboard URL: <code>{base}?uid={uid}</code>\n\n"
+            f"<i>Set <code>WEBAPP_URL=https://your-domain/app</code> in .env to open it directly inside Telegram!</i>",
+            back_markup("menu_back", lang),
+        )
+        return
+
+    if d == "mira_toggle_private":
+        new_val = not is_private_mode(uid)
+        set_private_mode(uid, new_val)
+        answer(f"Private Mode {'ON' if new_val else 'OFF'}")
+        name = call.from_user.first_name or "there"
+        edit_rich(bot, call.message.chat.id, call.message.message_id, _build_welcome(uid, name, lang), main_menu_markup(uid))
+        return
+
+    if d == "mira_models":
+        answer()
+        current = sync_get_user_model(uid)
+        edit_rich(bot, call.message.chat.id, call.message.message_id, _model_text(current), model_select_markup(current))
+        return
+
+    if d.startswith("set_model_"):
+        mkey = d[len("set_model_"):]
+        if mkey in FREE_MODEL_CATALOG:
+            sync_set_user_model(uid, mkey)
+            answer(f"Model: {mkey}")
+            edit_rich(bot, call.message.chat.id, call.message.message_id, _model_text(mkey), model_select_markup(mkey))
+        else:
+            answer("Unknown model")
+        return
+
+    if d == "mira_memory":
+        answer()
+        mems = list_memories(uid, limit=15)
+        priv = is_private_mode(uid)
+        lines = [f"{pe('brain')} <b>Persistent Social Memory</b>\nPrivate Mode: <b>{'ON (Zero Retention)' if priv else 'OFF'}</b>\n"]
+        if mems:
+            for m in mems[:10]:
+                lines.append(f"• <code>[{m.get('category', 'fact')}]</code> {m.get('content', '')}")
+        else:
+            lines.append("<i>No memories saved yet. Chat naturally or use /memory add &lt;fact&gt;.</i>")
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("🗑 Clear Memory", callback_data="mira_memory_clear"),
+            InlineKeyboardButton("Back", callback_data="menu_back"),
+        )
+        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), kb)
+        return
+
+    if d == "mira_memory_clear":
+        cnt = clear_memories(uid)
+        answer(f"Cleared {cnt} memories")
+        edit_rich(bot, call.message.chat.id, call.message.message_id, f"{pe('check')} Cleared <b>{cnt}</b> stored memories.", back_markup("menu_back", lang))
+        return
+
+    if d == "mira_schedules":
+        answer()
+        items = list_user_schedules(uid)
+        lines = [f"{pe('bell')} <b>Active Reminders & Briefings</b>\n"]
+        if items:
+            for it in items[:10]:
+                lines.append(f"• <code>{it.get('run_at', '')[:16]}</code> — {it.get('text', '')}")
+        else:
+            lines.append("<i>No active reminders. Try: <code>/remind in 15m check builds</code></i>")
+        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), back_markup("menu_back", lang))
+        return
+
+    if d == "mira_apps":
+        answer()
+        acct = get_account_status(uid)
+        apps = list_connected_apps(uid)
+        lines = [
+            f"{pe('globe')} <b>Telegram Account & App Connectors</b>\n",
+            f"Personal MTProto: <b>{'Connected (@' + (acct.get('username') or 'active') + ')' if acct.get('connected') else 'Not Connected (/connect)'}</b>",
+            f"Telegram Business: <b>{'Connected' if acct.get('business_connected') else 'Link via TG Business Settings'}</b>",
+            f"Auto-Reply Mode: <b>{'ON' if acct.get('auto_reply') else 'OFF'}</b>\n",
+            "<b>External Free Connectors:</b>",
+        ]
+        for a in apps:
+            mark = "✅" if a["connected"] else "⚪"
+            lines.append(f"{mark} <b>{a['provider'].title()}</b>")
+        lines.append("\n<i>Use /connect for Telegram account or /apps for GitHub, Notion, Gmail, Calendar, Webhooks.</i>")
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("📱 Connect Telegram", callback_data="mira_start_connect"),
+            InlineKeyboardButton("Back", callback_data="menu_back"),
+        )
+        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), kb)
+        return
+
+    if d == "mira_start_connect":
+        answer()
+        _expect(uid, "tg_connect_phone")
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('lock')} <b>Official Telegram Account Connect</b>\n\n"
+            f"Send your phone number with country code (e.g. <code>+919876543210</code>).\n"
+            f"Or use local CLI: <code>python connect_account.py</code>.\n"
+            f"<i>Or connect via Telegram Settings → Telegram Business → Chatbots!</i>\n\nType /cancel to abort.",
+            back_markup("mira_apps", lang),
+        )
+        return
+
+    if d == "mira_wallet":
+        answer()
+        w = get_wallet_summary(uid)
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("🧪 Testnet", callback_data="ton_net_testnet"),
+            InlineKeyboardButton("🌐 Mainnet", callback_data="ton_net_mainnet"),
+        )
+        kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('wallet')} <b>TON Wallet ({w['network'].upper()})</b>\n\n"
+            f"Address:\n<code>{w['address']}</code>\n\n"
+            f"Balance: <b>{w['balance_ton']} TON</b>\n"
+            f"Safety Cap: <code>{w['max_tx_ton']} TON / tx</code>\n\n"
+            f"<i>Use <code>/tonsend &lt;address&gt; &lt;amount&gt;</code> for bounded transfers.</i>",
+            kb,
+        )
+        return
+
+    if d.startswith("ton_net_"):
+        net = d[len("ton_net_"):]
+        switch_wallet_network(uid, net)
+        answer(f"Switched to {net}")
+        w = get_wallet_summary(uid)
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("🧪 Testnet", callback_data="ton_net_testnet"),
+            InlineKeyboardButton("🌐 Mainnet", callback_data="ton_net_mainnet"),
+        )
+        kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('wallet')} <b>TON Wallet ({w['network'].upper()})</b>\n\n"
+            f"Address:\n<code>{w['address']}</code>\n\n"
+            f"Balance: <b>{w['balance_ton']} TON</b>",
+            kb,
+        )
+        return
+
+    if d == "mira_stars":
+        answer()
+        kb = InlineKeyboardMarkup()
+        for pid, prod in STAR_PRODUCTS.items():
+            kb.row(InlineKeyboardButton(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}"))
+        kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            f"{pe('star')} <b>Telegram Stars Upgrades</b>\n\nChoose a plan or credit pack to unlock instant Mira Pro features via Telegram Stars (XTR):",
+            kb,
+        )
+        return
+
+    if d.startswith("star_buy_"):
+        pid = d[len("star_buy_"):]
+        prod = STAR_PRODUCTS.get(pid)
+        if not prod:
+            answer("Unknown item"); return
+        answer("Opening Telegram Stars invoice...")
+        try:
+            bot.send_invoice(
+                chat_id=call.message.chat.id,
+                title=prod["title"],
+                description=f"Instant activation for {prod['title']} in Kizora Mira",
+                invoice_payload=pid,
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=prod["title"], amount=prod["stars"])],
+            )
+        except Exception as e:
+            bot.send_message(call.message.chat.id, f"Stars invoice error: {e}")
+        return
+
     if d in ("model_fast", "model_slow"):
-        answer("Only Groq (Fast) is available right now.")
+        mkey = "auto:fast" if d == "model_fast" else "auto:smart"
+        sync_set_user_model(uid, mkey)
+        answer(f"Model set to {mkey}")
         return
 
     if d == "menu_back":
@@ -1355,12 +1614,27 @@ _pending = {}
 
 def _expect(uid: int, action: str, **kw):
     _pending[uid] = {"action": action, **kw}
+    try:
+        sync_set_pending(uid, action, kw)
+    except Exception:
+        pass
 
 def _get_pending(uid: int) -> dict:
-    return _pending.pop(uid, None)
+    mem = _pending.pop(uid, None)
+    try:
+        db_val = sync_pop_pending(uid)
+        return db_val or mem
+    except Exception:
+        return mem
 
 def _peek_pending(uid: int) -> dict:
-    return _pending.get(uid, None)
+    mem = _pending.get(uid, None)
+    if mem:
+        return mem
+    try:
+        return sync_peek_pending(uid)
+    except Exception:
+        return None
 
 @bot.message_handler(commands=["start","help"])
 def cmd_start(msg):
@@ -1397,20 +1671,25 @@ def cmd_start(msg):
     bot.reply_to(msg, text, reply_markup=main_menu_markup(uid), parse_mode="HTML")
 
 def _build_welcome(uid: int, name: str, lang: str) -> str:
-    plan = sync_get_user(uid).get("plan","free")
+    plan = sync_get_user(uid).get("plan", "free")
     badge = PLAN_BADGE.get(plan, plan).strip()
+    priv = is_private_mode(uid)
+    model_key = sync_get_user_model(uid)
+    credits = sync_get_credits(uid)
     return (
-        f"<b>KIZORA AI</b>\n"
+        f"{pe('sparkle')} <b>KIZORA MIRA AI</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
         f"Welcome, <b>{name}</b>!\n"
-        f"Status: <code>{badge}</code>\n\n"
-        f"I am your all-in-one AI assistant. Send me a message, a link, or a photo to get started.\n\n"
-        f"<b>Try these:</b>\n"
-        f"• 💬 Just chat with me\n"
-        f"• 🖼 /img &lt;prompt&gt; for AI art\n"
-        f"• 👁 Send photo for OCR/Analysis\n"
-        f"• 🔗 Send link to download media\n\n"
-        f"<i>Tap the buttons below to explore!</i>"
+        f"Plan: <code>{badge}</code>  |  Model: <code>{model_key}</code>\n"
+        f"Credits: <code>{credits}</code>  |  Private: <code>{'ON' if priv else 'OFF'}</code>\n\n"
+        f"Your Telegram-native personal AI agent & execution assistant:\n"
+        f"• {pe('brain')} Persistent memory + <code>/private</code> zero-retention\n"
+        f"• {pe('bell')} <code>/remind</code> & daily briefings + <code>/schedulepost</code>\n"
+        f"• {pe('globe')} <code>/connect</code> Telegram account + <code>/summarize</code> chats\n"
+        f"• {pe('bolt')} <code>/apps</code> (GitHub, Notion, Gmail, Calendar, Webhooks)\n"
+        f"• {pe('wallet')} <code>/wallet</code> (TON) & <code>/stars</code> upgrades\n"
+        f"• 🎨 <code>/img</code> free art  |  📥 <code>/dl</code> media downloader\n\n"
+        f"<i>Tap a button below or just chat naturally!</i>"
     )
 
 @bot.message_handler(commands=["swv"])
@@ -1470,26 +1749,431 @@ MODEL_LABELS = {
 }
 
 def umodel(uid: int) -> str:
-    return sync_get_user(uid).get("ai_model", "fast")
+    return sync_get_user_model(uid)
 
-def model_select_markup() -> InlineKeyboardMarkup:
+
+def model_select_markup(current: str = "auto:smart") -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup()
+    for key, info in FREE_MODEL_CATALOG.items():
+        mark = "✅ " if key == current else ""
+        kb.row(InlineKeyboardButton(f"{mark}{info['label']}", callback_data=f"set_model_{key}"))
+    kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
     return kb
 
+
 def _model_text(current: str) -> str:
+    label = FREE_MODEL_CATALOG.get(current, FREE_MODEL_CATALOG["auto:smart"])["label"]
     return (
-        "\n"
-        "     ᴀɪ ᴍᴏᴅᴇʟ ᴇʟᴇᴄᴛᴏʀ\n"
-        "\n\n"
-        " <b>Fast Response (Llama 3.3 70B)</b> — Active\n\n"
-        "<i>GPT-4 model is currently under maintenance.\n"
-        "Only Groq (Fast) is available right now.</i>"
+        f"{pe('robot')} <b>Free Multi-Model Router</b>\n\n"
+        f"Active Route: <b>{label}</b> (<code>{current}</code>)\n\n"
+        "Routes automatically across free Groq, OpenRouter <code>:free</code>, Pollinations, FreeLLMAPI, and Ollama."
     )
+
 
 @bot.message_handler(commands=["model"])
 def cmd_model(msg):
     uid = msg.from_user.id
-    bot.reply_to(msg, _model_text("fast"), parse_mode="HTML")
+    cur = umodel(uid)
+    send_rich(bot, msg.chat.id, _model_text(cur), reply_to=msg.message_id, reply_markup=model_select_markup(cur))
+
+
+# ───────────────── Mira Feature Commands ─────────────────
+
+@bot.message_handler(commands=["mira", "miniapp", "app"])
+def cmd_mira(msg):
+    uid = msg.from_user.id
+    kb = InlineKeyboardMarkup()
+    kb.row(_webapp_button(uid))
+    base = (config.WEBAPP_URL or f"{config.API_BASE}/app").strip()
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('sparkle')} <b>Kizora Mira Dashboard</b>\n\nLaunch the interactive Mini App below or open:\n<code>{base}?uid={uid}</code>",
+        reply_to=msg.message_id,
+        reply_markup=kb,
+    )
+
+
+@bot.message_handler(commands=["private"])
+def cmd_private(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    if arg in ("on", "1", "true"):
+        set_private_mode(uid, True)
+    elif arg in ("off", "0", "false"):
+        set_private_mode(uid, False)
+    else:
+        set_private_mode(uid, not is_private_mode(uid))
+    now = is_private_mode(uid)
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('lock')} <b>Private Mode: {'ON' if now else 'OFF'}</b>\n\n"
+        + ("Zero-retention active: chats and memories are NOT saved." if now else "Persistent cross-context memory is active."),
+        reply_to=msg.message_id,
+    )
+
+
+@bot.message_handler(commands=["emojis"])
+def cmd_emojis(msg):
+    arg = ((msg.text or "").split(maxsplit=1)[1:2] or [""])[0].strip().lower()
+    if arg in ("on", "1"):
+        set_premium_emojis_enabled(True)
+    elif arg in ("off", "0"):
+        set_premium_emojis_enabled(False)
+    else:
+        set_premium_emojis_enabled(not premium_emojis_enabled())
+    state = "ON" if premium_emojis_enabled() else "OFF"
+    send_rich(bot, msg.chat.id, f"{pe('sparkle')} <b>Telegram Premium Emojis: {state}</b>", reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["memory"])
+def cmd_memory(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=2)
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    if sub == "clear":
+        cnt = clear_memories(uid)
+        send_rich(bot, msg.chat.id, f"{pe('check')} Cleared <b>{cnt}</b> memories.", reply_to=msg.message_id)
+        return
+    if sub == "add" and len(parts) > 2:
+        mid = add_memory(uid, parts[2], category="manual", chat_id=msg.chat.id)
+        if not mid:
+            send_rich(bot, msg.chat.id, f"{pe('lock')} Private Mode is ON — turn it off with <code>/private off</code> to save memories.", reply_to=msg.message_id)
+        else:
+            send_rich(bot, msg.chat.id, f"{pe('brain')} Saved memory: <i>{parts[2]}</i>", reply_to=msg.message_id)
+        return
+    mems = list_memories(uid, limit=15)
+    lines = [f"{pe('brain')} <b>Your Persistent Memories</b>\n"]
+    for m in mems[:12]:
+        lines.append(f"• <code>[{m.get('category', 'fact')}]</code> {m.get('content', '')}")
+    if not mems:
+        lines.append("<i>Empty. Use <code>/memory add I prefer Python</code> or chat naturally.</i>")
+    send_rich(bot, msg.chat.id, "\n".join(lines), reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["remind"])
+def cmd_remind(msg):
+    uid = msg.from_user.id
+    raw = (msg.text or "").split(maxsplit=1)
+    if len(raw) < 2:
+        send_rich(
+            bot,
+            msg.chat.id,
+            f"{pe('bell')} <b>Usage:</b>\n"
+            f"<code>/remind in 15m | Check server logs</code>\n"
+            f"<code>/remind daily 08:30 | Morning briefing</code>",
+            reply_to=msg.message_id,
+        )
+        return
+    body = raw[1].strip()
+    if "|" in body:
+        when, task = [x.strip() for x in body.split("|", 1)]
+    else:
+        tokens = body.split()
+        if len(tokens) >= 3 and tokens[0].lower() in ("in", "daily", "tomorrow"):
+            when = " ".join(tokens[:2])
+            task = " ".join(tokens[2:])
+        else:
+            when, task = "in 10m", body
+    res = schedule_from_text(uid, msg.chat.id, when, task)
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('bell')} <b>Reminder Scheduled</b>\nTask: {res['task']}\nWhen: <code>{res['run_at'][:19]} UTC</code> ({res['recurring']})",
+        reply_to=msg.message_id,
+    )
+
+
+@bot.message_handler(commands=["schedules"])
+def cmd_schedules(msg):
+    uid = msg.from_user.id
+    items = list_user_schedules(uid)
+    lines = [f"{pe('bell')} <b>Active Schedules</b>\n"]
+    for it in items[:15]:
+        lines.append(f"• <code>{it['id'][:8]}</code> [{it.get('recurring') or it.get('run_at', '')[:16]}] {it.get('text', '')}")
+    if not items:
+        lines.append("<i>No active schedules.</i>")
+    send_rich(bot, msg.chat.id, "\n".join(lines), reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["schedulepost"])
+def cmd_schedulepost(msg):
+    uid = msg.from_user.id
+    raw = (msg.text or "").split(maxsplit=1)
+    if len(raw) < 2 or raw[1].count("|") < 2:
+        send_rich(
+            bot,
+            msg.chat.id,
+            f"{pe('rocket')} <b>Usage:</b>\n<code>/schedulepost @mychannel | in 1h | Good morning everyone!</code>",
+            reply_to=msg.message_id,
+        )
+        return
+    target_chat, when, text = [x.strip() for x in raw[1].split("|", 2)]
+    res = schedule_from_text(uid, msg.chat.id, when, text, kind="scheduled_post", target_chat=target_chat)
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('rocket')} <b>Post Scheduled</b>\nTarget: <code>{target_chat}</code>\nWhen: <code>{res['run_at'][:19]} UTC</code>",
+        reply_to=msg.message_id,
+    )
+
+
+@bot.message_handler(commands=["summarize", "scrape"])
+def cmd_summarize(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split()
+    target = parts[1] if len(parts) > 1 else "current"
+    limit = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 50
+    card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
+    card.start("Scraping & analyzing chat history...")
+    msgs = fetch_chat_messages_for_summary(uid, msg.chat.id, target, limit=limit)
+    if not msgs:
+        card.stream_finish("No messages available yet. Connect your Telegram account via <code>/connect</code> or chat in this group first.")
+        return
+    transcript = "\n".join(f"{m.get('sender', 'User')}: {m.get('text', '')}" for m in msgs[-50:])
+    res = run_agent_turn(
+        f"Summarize these {len(msgs)} Telegram messages into Key Topics, Decisions, and Action Items:\n\n{transcript}",
+        uid=uid,
+        model_key="auto:fast",
+        enable_tools=False,
+        chat_id=msg.chat.id,
+    )
+    card.stream_finish(res.get("response", ""), footer_html=f"<i>Scraped {len(msgs)} messages</i>")
+
+
+@bot.message_handler(commands=["connect"])
+def cmd_connect(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=2)
+    if len(parts) >= 3 and parts[1].lower() == "session":
+        res = import_session_string(uid, parts[2])
+        send_rich(bot, msg.chat.id, f"{pe('check')} <b>Account Connect:</b> {res.get('status')} {res.get('message', '')}", reply_to=msg.message_id)
+        return
+    _expect(uid, "tg_connect_phone")
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('lock')} <b>Connect Your Telegram Account</b>\n\n"
+        f"1. Reply with your phone number (e.g. <code>+919876543210</code>) to connect MTProto for chat scraping & personal automation.\n"
+        f"2. Or run <code>python connect_account.py</code> locally.\n"
+        f"3. Or open <b>Telegram Settings → Telegram Business → Chatbots</b> and select this bot!\n\n"
+        f"Type /cancel to abort.",
+        reply_to=msg.message_id,
+    )
+
+
+@bot.message_handler(commands=["disconnect"])
+def cmd_disconnect(msg):
+    uid = msg.from_user.id
+    userbot_manager.stop_for_user(uid)
+    disconnect_account(uid)
+    send_rich(bot, msg.chat.id, f"{pe('check')} Telegram MTProto session disconnected.", reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["automode"])
+def cmd_automode(msg):
+    uid = msg.from_user.id
+    acct = sync_get_tg_account(uid)
+    if not acct or not acct.get("session"):
+        send_rich(bot, msg.chat.id, "Connect your Telegram account first with <code>/connect</code>.", reply_to=msg.message_id)
+        return
+    arg = ((msg.text or "").split(maxsplit=1)[1:2] or [""])[0].strip().lower()
+    new_val = True if arg == "on" else (False if arg == "off" else not bool(acct.get("auto_reply", False)))
+    sync_update_tg_account(uid, {"auto_reply": new_val})
+    if new_val:
+        userbot_manager.start_for_user(uid)
+    else:
+        userbot_manager.stop_for_user(uid)
+    send_rich(bot, msg.chat.id, f"{pe('robot')} <b>Personal Auto-Reply Mode: {'ON' if new_val else 'OFF'}</b>", reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["apps"])
+def cmd_apps(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split(maxsplit=3)
+    if len(parts) >= 3 and parts[1].lower() == "disconnect":
+        ok = disconnect_app(uid, parts[2])
+        send_rich(bot, msg.chat.id, f"Disconnected {parts[2]}: <b>{ok}</b>", reply_to=msg.message_id)
+        return
+    if len(parts) >= 3 and parts[1].lower() == "connect":
+        # /apps connect github <token>
+        prov = parts[2].lower()
+        cred_raw = parts[3].strip() if len(parts) > 3 else ""
+        if not cred_raw:
+            send_rich(bot, msg.chat.id, f"Usage: <code>/apps connect {prov} &lt;token_or_url&gt;</code>", reply_to=msg.message_id)
+            return
+        if prov == "github":
+            creds = {"token": cred_raw}
+        elif prov == "notion":
+            creds = {"token": cred_raw}
+        elif prov == "calendar":
+            creds = {"ics_url": cred_raw}
+        elif prov == "webhook":
+            creds = {"url": cred_raw}
+        elif prov == "gmail" and "|" in cred_raw:
+            em, pw = [x.strip() for x in cred_raw.split("|", 1)]
+            creds = {"email": em, "app_password": pw}
+        else:
+            send_rich(bot, msg.chat.id, "For Gmail use: <code>/apps connect gmail email@gmail.com | app_password</code>", reply_to=msg.message_id)
+            return
+        res = connect_app(uid, prov, creds)
+        send_rich(bot, msg.chat.id, f"{pe('check')} <b>{prov.title()}</b> connected!", reply_to=msg.message_id)
+        return
+
+    apps = list_connected_apps(uid)
+    lines = [f"{pe('bolt')} <b>Connected Apps</b>\n"]
+    for a in apps:
+        lines.append(f"{'✅' if a['connected'] else '⚪'} <b>{a['provider'].title()}</b>")
+    lines.append(
+        "\n<b>Quick Connect:</b>\n"
+        "• <code>/apps connect github YOUR_PAT</code>\n"
+        "• <code>/apps connect notion YOUR_SECRET</code>\n"
+        "• <code>/apps connect gmail you@gmail.com | app_pw</code>\n"
+        "• <code>/apps connect calendar YOUR_ICS_URL</code>\n"
+        "• <code>/apps connect webhook YOUR_URL</code>"
+    )
+    send_rich(bot, msg.chat.id, "\n".join(lines), reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["wallet", "ton"])
+def cmd_wallet(msg):
+    uid = msg.from_user.id
+    w = get_wallet_summary(uid)
+    kb = InlineKeyboardMarkup()
+    kb.row(
+        InlineKeyboardButton("🧪 Testnet", callback_data="ton_net_testnet"),
+        InlineKeyboardButton("🌐 Mainnet", callback_data="ton_net_mainnet"),
+    )
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('wallet')} <b>TON Wallet ({w['network'].upper()})</b>\n\n"
+        f"Address:\n<code>{w['address']}</code>\n\n"
+        f"Balance: <b>{w['balance_ton']} TON</b>\n"
+        f"Safety Limit: <code>{w['max_tx_ton']} TON / tx</code>\n\n"
+        f"Send intent: <code>/tonsend &lt;address&gt; &lt;amount&gt;</code>",
+        reply_to=msg.message_id,
+        reply_markup=kb,
+    )
+
+
+@bot.message_handler(commands=["tonsend"])
+def cmd_tonsend(msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").split()
+    if len(parts) < 3:
+        send_rich(bot, msg.chat.id, "Usage: <code>/tonsend &lt;ton_address&gt; &lt;amount&gt;</code>", reply_to=msg.message_id)
+        return
+    try:
+        amt = float(parts[2])
+    except ValueError:
+        send_rich(bot, msg.chat.id, "Invalid TON amount.", reply_to=msg.message_id)
+        return
+    res = sign_transfer_intent(uid, parts[1], amt)
+    if res.get("status") == "signed_intent":
+        kb = InlineKeyboardMarkup()
+        kb.row(InlineKeyboardButton("💎 Open in Tonkeeper", url=res["deeplink"]))
+        send_rich(
+            bot,
+            msg.chat.id,
+            f"{pe('wallet')} <b>Signed Transfer Intent Ready</b>\n"
+            f"To: <code>{res['to']}</code>\n"
+            f"Amount: <b>{res['amount_ton']} TON</b> ({res['network']})\n"
+            f"Sig: <code>{res['signature_prefix']}...</code>",
+            reply_to=msg.message_id,
+            reply_markup=kb,
+        )
+    else:
+        send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', 'Transfer blocked.')}", reply_to=msg.message_id)
+
+
+@bot.message_handler(commands=["stars"])
+def cmd_stars(msg):
+    kb = InlineKeyboardMarkup()
+    for pid, prod in STAR_PRODUCTS.items():
+        kb.row(InlineKeyboardButton(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}"))
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('star')} <b>Telegram Stars Store</b>\n\nSelect a plan or credit pack below to pay directly with Telegram Stars:",
+        reply_to=msg.message_id,
+        reply_markup=kb,
+    )
+
+
+@bot.pre_checkout_query_handler(func=lambda q: True)
+def handle_pre_checkout(pre_checkout_query):
+    bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+
+
+@bot.message_handler(content_types=["successful_payment"])
+def handle_successful_payment(msg):
+    uid = msg.from_user.id
+    sp = msg.successful_payment
+    res = fulfill_star_payment(
+        uid=uid,
+        payload=sp.invoice_payload,
+        total_stars=sp.total_amount,
+        charge_id=sp.telegram_payment_charge_id,
+    )
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('star')} <b>Payment Confirmed!</b>\n\n"
+        f"Item: <b>{res.get('title', sp.invoice_payload)}</b>\n"
+        f"Credits Added: <b>{res.get('credits_added', 0)}</b>",
+        reply_to=msg.message_id,
+    )
+
+
+# ───────────────── Official Telegram Business Handlers ─────────────────
+
+if hasattr(bot, "business_connection_handler"):
+    @bot.business_connection_handler(func=lambda c: True)
+    def handle_business_connection(conn):
+        try:
+            uid = conn.user.id
+            sync_save_tg_account(
+                uid,
+                username=getattr(conn.user, "username", "") or "",
+                business_conn_id=conn.id if conn.is_enabled else "",
+            )
+            bot.send_message(
+                uid,
+                f"{pe('check')} <b>Telegram Business {'Connected' if conn.is_enabled else 'Disconnected'}!</b>\n"
+                f"Mira can now handle your Business DMs automatically.",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            print(f"[business] Connection handler error: {e}")
+
+
+if hasattr(bot, "business_message_handler"):
+    @bot.business_message_handler(func=lambda m: True)
+    def handle_business_message(msg):
+        try:
+            conn_id = getattr(msg, "business_connection_id", None)
+            if not conn_id or not msg.text:
+                return
+            sender = msg.from_user
+            if getattr(sender, "is_bot", False):
+                return
+            res = run_agent_turn(
+                query=msg.text,
+                uid=sender.id,
+                first_name=sender.first_name or "Customer",
+                username=sender.username or "None",
+                model_key="auto:fast",
+                persona="professional",
+                chat_id=msg.chat.id,
+            )
+            reply_html = res.get("response", "")
+            if reply_html:
+                send_rich(bot, msg.chat.id, reply_html, business_connection_id=conn_id)
+        except Exception as e:
+            print(f"[business] Message handler error: {e}")
 
 @bot.message_handler(commands=["sub"])
 def cmd_sub(msg):
@@ -1735,15 +2419,30 @@ def cmd_admin(msg):
 @bot.message_handler(commands=["cancel"])
 def cmd_cancel(msg):
     uid = msg.from_user.id
-    if uid in _pending:
-        _pending.pop(uid)
+    if _get_pending(uid):
         bot.reply_to(msg, "<b>Action cancelled.</b>", parse_mode="HTML")
     else:
         bot.reply_to(msg, "No active action to cancel.")
 
 def api_vision(prompt: str, uid: int, image_b64: str, first_name: str = "", username: str = "", history: list = None) -> dict:
+    persona = sync_get_user_persona(uid)
+    if _use_direct_in_process():
+        try:
+            return run_agent_turn(
+                query=prompt or "Analyze this image.",
+                uid=uid,
+                first_name=first_name,
+                username=username,
+                history=history or [],
+                model_key="auto:vision",
+                image_data=image_b64,
+                persona=persona,
+                chat_id=uid,
+                enable_tools=False,
+            )
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
     try:
-        persona = sync_get_user_persona(uid)
         r = requests.post(
             f"{API_BASE}/vision",
             json={
@@ -1848,6 +2547,52 @@ def handle_text(msg):
                 reply_markup=fsub_markup(not_joined), parse_mode="HTML"); return
 
     pending = _peek_pending(uid)
+
+    # User-level interactive pending flows (Telegram Account Connect)
+    if pending and pending.get("action") in ("tg_connect_phone", "tg_connect_code", "tg_connect_2fa"):
+        action = pending["action"]
+        _get_pending(uid)
+        if content_type != "text" or not prompt:
+            send_rich(bot, msg.chat.id, "Please send text or /cancel to abort.", reply_to=msg.message_id)
+            return
+        if action == "tg_connect_phone":
+            res = start_phone_login(uid, prompt)
+            if res.get("status") == "code_sent":
+                _expect(uid, "tg_connect_code")
+                send_rich(
+                    bot,
+                    msg.chat.id,
+                    f"{pe('lock')} <b>OTP Sent!</b>\nEnter the login code you received in Telegram.\n<i>Tip: Put spaces between digits (e.g. <code>1 2 3 4 5</code>) so Telegram doesn't invalidate it!</i>",
+                    reply_to=msg.message_id,
+                )
+            else:
+                send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', 'Failed to send code.')}", reply_to=msg.message_id)
+            return
+        if action == "tg_connect_code":
+            cleaned_code = re.sub(r"\s+", "", prompt)
+            res = complete_code_login(uid, code=cleaned_code)
+            if res.get("status") == "2fa_required":
+                _expect(uid, "tg_connect_2fa")
+                send_rich(bot, msg.chat.id, f"{pe('lock')} Enter your Telegram 2FA password (or /cancel):", reply_to=msg.message_id)
+            elif res.get("status") == "connected":
+                send_rich(bot, msg.chat.id, f"{pe('check')} <b>Account Connected!</b> (@{res.get('username') or uid})\nTry <code>/summarize @channel</code> or <code>/automode on</code>.", reply_to=msg.message_id)
+            else:
+                send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', 'Verification failed.')}", reply_to=msg.message_id)
+            return
+        if action == "tg_connect_2fa":
+            res = complete_code_login(uid, password=prompt)
+            if res.get("status") == "connected":
+                send_rich(bot, msg.chat.id, f"{pe('check')} <b>Account Connected!</b> (@{res.get('username') or uid})", reply_to=msg.message_id)
+            else:
+                send_rich(bot, msg.chat.id, f"⚠️ {res.get('message', '2FA verification failed.')}", reply_to=msg.message_id)
+            return
+
+    # Log group messages for /summarize even without MTProto userbot
+    if not is_pm and content_type == "text" and prompt:
+        try:
+            sync_log_group_message(msg.chat.id, uid, msg.from_user.first_name or "User", prompt)
+        except Exception:
+            pass
     
     # Check if this is a reply to an image
     reply_photo = None
@@ -1876,19 +2621,20 @@ def handle_text(msg):
                 # If prompt is empty, use a default one or OCR request
                 vision_prompt = prompt or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
                 
-                # Fetch history
-                history = sync_get_chat_history(uid)
+                # Fetch history (respect Private Mode)
+                priv_vis = is_private_mode(uid)
+                history = [] if priv_vis else sync_get_chat_history(uid)
                 
                 result = api_vision(vision_prompt, uid, image_b64, first_name=first_name, username=username, history=history)
                 
                 if result.get("status") == "success":
                     response = result.get("response", "")
                     
-                    # Save exchange to chat history
-                    sync_add_chat_history(uid, "user", f"[Image] {vision_prompt}")
-                    sync_add_chat_history(uid, "assistant", response)
+                    if not priv_vis:
+                        sync_add_chat_history(uid, "user", f"[Image] {vision_prompt}")
+                        sync_add_chat_history(uid, "assistant", response)
                     
-                    send_chunked(msg.chat.id, response, reply_to=msg.message_id, uid=uid, parse_mode="HTML")
+                    send_rich(bot, msg.chat.id, response, reply_to=msg.message_id)
                     sync_set_last_msg(uid)
                 else:
                     bot.reply_to(msg, f"<b>Vision Error:</b> {result.get('message','unknown')}", parse_mode="HTML")
@@ -1910,7 +2656,7 @@ def handle_text(msg):
             ad_type = prompt.lower()
             if ad_type not in ("photo","video","audio","text"):
                 bot.reply_to(msg, " Invalid type. Send: photo / video / audio / text"); return
-            _pending.pop(uid, None)
+            _get_pending(uid)
             _expect(uid, "ads_add_step2", ad_type=ad_type)
             if ad_type == "text":
                 bot.reply_to(msg,
@@ -1948,7 +2694,7 @@ def handle_text(msg):
                 file_id = msg.audio.file_id
                 caption = msg.caption or ""
 
-            _pending.pop(uid, None)
+            _get_pending(uid)
             _expect(uid, "ads_add_step3", ad_type=ad_type, file_id=file_id, caption=caption)
             bot.reply_to(msg,
                 " <b>Add New Ad</b> — Step 3/3\n\n"
@@ -1975,7 +2721,7 @@ def handle_text(msg):
                         if btn_text and btn_url:
                             buttons.append({"text": btn_text, "url": btn_url})
 
-            _pending.pop(uid, None)
+            _get_pending(uid)
             sync_set_ad(ad_type, file_id, caption, buttons)
             btn_count = len(buttons)
             bot.reply_to(msg,
@@ -1986,7 +2732,7 @@ def handle_text(msg):
                 parse_mode="HTML", reply_markup=back_markup("adm_ads"))
             return
 
-        _pending.pop(uid, None)
+        _get_pending(uid)
 
         if action == "broadcast":
             if content_type != "text":
@@ -2141,54 +2887,83 @@ def handle_text(msg):
 
     first_name = msg.from_user.first_name or "User"
     username   = msg.from_user.username or "None"
-    
-    # Fetch chat history for context
-    history = sync_get_chat_history(uid)
-    
-    result     = api_chat(prompt, uid, first_name=first_name, username=username, history=history, model=ai_model)
+    priv       = is_private_mode(uid)
 
-    if ai_model == "fast" and "response" in result and "status" not in result:
+    react_message(bot, msg.chat.id, msg.message_id, "⚡")
+    card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
+    card.start("Routing via Free Multi-Model AI...")
+
+    history = [] if priv else sync_get_chat_history(uid)
+    chosen_model = sync_get_user_model(uid)
+    result = api_chat(prompt, uid, first_name=first_name, username=username, history=history, model=chosen_model, chat_id=msg.chat.id)
+
+    if "response" in result and "status" not in result:
         result = {"status": "success", "response": result["response"]}
 
     if result.get("status") == "success":
-        response = result.get("response","")
+        response = result.get("response", "")
         if not response:
-            bot.reply_to(msg, t("ai.no_response",lang)); return
-        
-        # Save exchange to chat history
-        sync_add_chat_history(uid, "user", prompt)
-        sync_add_chat_history(uid, "assistant", response)
-        
-        # Check for URLs in response and add Mini Web buttons
+            card.stream_finish(t("ai.no_response", lang))
+            return
+
+        if not priv:
+            sync_add_chat_history(uid, "user", prompt)
+            sync_add_chat_history(uid, "assistant", response)
+
         kb = None
         urls = re.findall(r"https?://\S+", response)
         if urls:
             kb = InlineKeyboardMarkup()
-            for u in urls[:3]: # Limit to 3 buttons
-                kb.row(InlineKeyboardButton("🔗 Open Link", web_app=WebAppInfo(url=u)))
+            for u in urls[:3]:
+                if u.startswith("https://"):
+                    kb.row(InlineKeyboardButton("🔗 Open Link", web_app=WebAppInfo(url=u)))
 
         sync_set_last_msg(uid)
         mk = _month_key()
         sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
-        send_chunked(msg.chat.id, response, reply_to=msg.message_id, uid=uid, parse_mode="HTML")
-        if kb:
+
+        prov = result.get("provider", "")
+        tools_used = result.get("tools_used") or []
+        meta_parts = []
+        if prov and prov != "none":
+            meta_parts.append(f"<code>{prov}</code>")
+        if tools_used:
+            meta_parts.append(f"tools: <code>{', '.join(tools_used)}</code>")
+        if priv:
+            meta_parts.append("🔒 <i>Private</i>")
+        footer = " • ".join(meta_parts)
+
+        card.stream_finish(response, footer_html=footer, reply_markup=kb)
+        react_message(bot, msg.chat.id, msg.message_id, "🔥")
+
+        for img_url in (result.get("images") or [])[:2]:
             try:
-                bot.send_message(msg.chat.id, "<b>🔗 Quick Links:</b>", reply_markup=kb, parse_mode="HTML")
-            except Exception: pass
+                bot.send_photo(msg.chat.id, img_url, caption=f"{pe('sparkle')} Generated by Kizora Mira", parse_mode="HTML")
+            except Exception:
+                pass
     else:
-        err = result.get("message","unknown")
-        bot.reply_to(msg, t("error.timeout",lang) if err=="timeout"
-                     else tf("error.api_error",lang,message=err))
+        err = result.get("message", "unknown")
+        card.stream_finish(t("error.timeout", lang) if err == "timeout" else tf("error.api_error", lang, message=err))
 
 
 if __name__ == "__main__":
     sync_ensure_config()
     print("")
-    print("                   ᴋɪᴢᴏʀᴀ")
+    print("                   ᴋɪᴢᴏʀᴀ  x  ᴍɪʀᴀ")
     print("")
-    print("[+] Bot running...")
+    mira_scheduler.start(bot)
+    userbot_manager.boot_all()
+    print("[+] Bot running (with Business, Stars, Scheduler & Userbot)...")
     try:
         bot.delete_webhook(drop_pending_updates=True)
     except Exception:
         pass
-    bot.infinity_polling(timeout=60, long_polling_timeout=30, skip_pending=True)
+    bot.infinity_polling(
+        timeout=60,
+        long_polling_timeout=30,
+        skip_pending=True,
+        allowed_updates=[
+            "message", "edited_message", "callback_query", "inline_query",
+            "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
+        ],
+    )

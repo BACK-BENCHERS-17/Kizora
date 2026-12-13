@@ -1,0 +1,86 @@
+"""Persistent cross-context social memory and zero-retention Private Mode."""
+
+import re
+from models.db import (
+    sync_get_private_mode,
+    sync_set_private_mode,
+    sync_add_memory,
+    sync_get_memories,
+    sync_search_memories,
+    sync_delete_memory,
+    sync_clear_memories,
+)
+
+_MEMORY_PATTERNS = [
+    (re.compile(r"\b(?:my name is|call me|i am|i'm)\s+([A-Za-z][A-Za-z0-9 _-]{1,40})", re.I), "identity"),
+    (re.compile(r"\b(?:i live in|i am from|my city is)\s+([A-Za-z0-9 ,_-]{2,50})", re.I), "profile"),
+    (re.compile(r"\b(?:i prefer|my favorite|i love|i like|i hate|i dislike)\s+([^.!?\n]{3,80})", re.I), "preference"),
+    (re.compile(r"\b(?:remember that|note that|don't forget|keep in mind)\s+([^.!?\n]{4,140})", re.I), "note"),
+    (re.compile(r"\b(?:my timezone is|i work as|my job is|my role is)\s+([^.!?\n]{2,80})", re.I), "profile"),
+]
+
+
+def is_private_mode(uid: int) -> bool:
+    return sync_get_private_mode(uid)
+
+
+def set_private_mode(uid: int, enabled: bool) -> bool:
+    sync_set_private_mode(uid, enabled)
+    return enabled
+
+
+def add_memory(uid: int, content: str, category: str = "fact", chat_id: int = 0) -> str:
+    if is_private_mode(uid):
+        return ""
+    return sync_add_memory(uid, content, category=category, chat_id=chat_id)
+
+
+def list_memories(uid: int, chat_id: int = None, limit: int = 25) -> list[dict]:
+    return sync_get_memories(uid, chat_id=chat_id, limit=limit)
+
+
+def delete_memory(uid: int, memory_id: str) -> bool:
+    return sync_delete_memory(uid, memory_id)
+
+
+def clear_memories(uid: int) -> int:
+    return sync_clear_memories(uid)
+
+
+def extract_and_save_memories(uid: int, text: str, chat_id: int = 0) -> list[str]:
+    """Heuristic fast extraction of user facts/preferences (zero token cost)."""
+    if not text or is_private_mode(uid):
+        return []
+    saved = []
+    for pattern, category in _MEMORY_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            snippet = m.group(0).strip().rstrip(".,!")
+            if 5 <= len(snippet) <= 160:
+                mid = sync_add_memory(uid, snippet, category=category, chat_id=chat_id)
+                if mid:
+                    saved.append(snippet)
+    return saved
+
+
+def build_memory_context(uid: int, query: str, chat_id: int = 0) -> str:
+    """Format relevant persistent memories for injection into the system prompt."""
+    if is_private_mode(uid):
+        return "[PRIVATE MODE ACTIVE: Do not store or reference long-term personal memory.]"
+
+    personal = sync_search_memories(uid, query, chat_id=None, limit=6)
+    group_mems = sync_search_memories(uid, query, chat_id=chat_id, limit=4) if chat_id and chat_id != uid else []
+
+    seen = set()
+    lines = []
+    for m in personal + group_mems:
+        mid = m.get("id")
+        if mid in seen:
+            continue
+        seen.add(mid)
+        cat = m.get("category", "fact")
+        lines.append(f"- [{cat}] {m.get('content', '')}")
+
+    if not lines:
+        return ""
+    return "Persistent User/Group Memory:\n" + "\n".join(lines[:8])
