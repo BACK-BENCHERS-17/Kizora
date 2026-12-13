@@ -174,31 +174,100 @@ def react_message(bot, chat_id: int, message_id: int, emoji: str = "⚡"):
     _BG_UI_POOL.submit(_fire)
 
 
-def send_rich_draft(chat_id: int, draft_id: int, html_text: str, can_stop: bool = True) -> bool:
+def send_typing(chat_id: int, action: str = "typing", message_thread_id: int = None):
+    payload: dict = {"chat_id": chat_id, "action": action}
+    if message_thread_id:
+        payload["message_thread_id"] = int(message_thread_id)
+    _BG_UI_POOL.submit(_api_call, "sendChatAction", payload)
+
+
+def create_topic(chat_id: int, name: str, icon_key: str = "sparkle") -> dict:
+    """Create a Telegram Forum Topic (supergroup or Bot API private threaded mode)."""
+    payload: dict = {"chat_id": chat_id, "name": (name or "New Topic")[:128]}
+    emoji_id = AI_EMOJIS.get(icon_key, ("", ""))[0]
+    if emoji_id and premium_emojis_enabled():
+        payload["icon_custom_emoji_id"] = emoji_id
+    res = _api_call("createForumTopic", payload)
+    if not res.get("ok") and "icon_custom_emoji_id" in payload:
+        payload.pop("icon_custom_emoji_id", None)
+        res = _api_call("createForumTopic", payload)
+    if res.get("ok") and isinstance(res.get("result"), dict):
+        return {
+            "ok": True,
+            "message_thread_id": res["result"].get("message_thread_id"),
+            "name": res["result"].get("name", payload["name"]),
+        }
+    return {"ok": False, "error": res.get("description", "Topics require threaded mode or forum supergroup.")}
+
+
+def edit_topic(chat_id: int, message_thread_id: int, name: str = None, icon_key: str = None) -> dict:
+    payload: dict = {"chat_id": chat_id, "message_thread_id": int(message_thread_id)}
+    if name:
+        payload["name"] = name[:128]
+    if icon_key and icon_key in AI_EMOJIS and premium_emojis_enabled():
+        payload["icon_custom_emoji_id"] = AI_EMOJIS[icon_key][0]
+    res = _api_call("editForumTopic", payload)
+    return {"ok": bool(res.get("ok")), "error": res.get("description", "")}
+
+
+_QUESTION_THEMES = (
+    (re.compile(r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|\b(?:domain|dns|website|site|webpage|url|link)\b)", re.I),
+     {"reaction": "🌐", "icon_key": "globe", "stage": "Inspecting domain, DNS & live site...", "done_reaction": "✨"}),
+    (re.compile(r"\b(table|compare|comparison|breakdown|matrix|rows|columns|summary|summarize|overview)\b", re.I),
+     {"reaction": "📊", "icon_key": "search", "stage": "Analyzing data & building table...", "done_reaction": "✨"}),
+    (re.compile(r"\b(code|python|js|typescript|html|css|sql|bug|error|fix|debug|script|function|api|fastapi|react)\b", re.I),
+     {"reaction": "⚡", "icon_key": "code", "stage": "Analyzing code & crafting solution...", "done_reaction": "🔥"}),
+    (re.compile(r"\b(draw|image|photo|picture|art|logo|render|wallpaper|generate image|sketch)\b", re.I),
+     {"reaction": "🎨", "icon_key": "art", "stage": "Composing high-res artwork...", "done_reaction": "🎉"}),
+    (re.compile(r"\b(youtube|youtu\.be|instagram|tiktok|terabox|download|reel|shorts|video)\b", re.I),
+     {"reaction": "🎬", "icon_key": "rocket", "stage": "Fetching media stream...", "done_reaction": "🔥"}),
+    (re.compile(r"\b(remind|schedule|alarm|daily|tomorrow|briefing|timer)\b", re.I),
+     {"reaction": "⏰", "icon_key": "bell", "stage": "Scheduling timeline...", "done_reaction": "👍"}),
+    (re.compile(r"\b(ton|wallet|stars|xtr|balance|crypto|btc|eth|coin|price)\b", re.I),
+     {"reaction": "💎", "icon_key": "wallet", "stage": "Checking live market & wallet...", "done_reaction": "🔥"}),
+    (re.compile(r"\b(search|news|latest|today|weather|forecast|trending|update|current|2026|2027)\b", re.I),
+     {"reaction": "🔍", "icon_key": "search", "stage": "Searching the live web...", "done_reaction": "✨"}),
+)
+
+
+def pick_question_theme(query: str) -> dict:
+    """Dynamically pick reaction emoji, AIActions icon, and animated stage text per question."""
+    q = (query or "").strip()
+    for pattern, theme in _QUESTION_THEMES:
+        if pattern.search(q):
+            return dict(theme)
+    return {"reaction": "✨", "icon_key": "think", "stage": "Thinking...", "done_reaction": "👍"}
+
+
+def send_rich_draft(
+    chat_id: int,
+    draft_id: int,
+    html_text: str,
+    can_stop: bool = True,
+    message_thread_id: int = None,
+) -> bool:
     global _CUSTOM_EMOJI_SUPPORTED
     if not chat_id or int(chat_id) < 0:
         return False
-    res = _api_call("sendRichMessageDraft", {
+    payload: dict = {
         "chat_id": chat_id,
         "draft_id": max(1, int(draft_id)),
         "rich_message": {"html": sanitize_rich_html(html_text)[:32000]},
         "can_stop": bool(can_stop),
         "keep_on_stop": True,
-    })
+    }
+    if message_thread_id:
+        payload["message_thread_id"] = int(message_thread_id)
+    res = _api_call("sendRichMessageDraft", payload)
     if not res.get("ok") and any(k in res.get("description", "").lower() for k in ("custom emoji", "document_invalid", "tg-emoji", "emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
-        res = _api_call("sendRichMessageDraft", {
-            "chat_id": chat_id,
-            "draft_id": max(1, int(draft_id)),
-            "rich_message": {"html": strip_tg_emoji(sanitize_rich_html(html_text))[:32000]},
-            "can_stop": bool(can_stop),
-            "keep_on_stop": True,
-        })
+        payload["rich_message"] = {"html": strip_tg_emoji(sanitize_rich_html(html_text))[:32000]}
+        res = _api_call("sendRichMessageDraft", payload)
     return bool(res.get("ok"))
 
 
-def send_message_draft(chat_id: int, draft_id: int, text: str) -> bool:
-    return send_rich_draft(chat_id, draft_id, text, can_stop=True)
+def send_message_draft(chat_id: int, draft_id: int, text: str, message_thread_id: int = None) -> bool:
+    return send_rich_draft(chat_id, draft_id, text, can_stop=True, message_thread_id=message_thread_id)
 
 
 class _DictMsg:
@@ -214,8 +283,9 @@ def send_rich(
     reply_to: int = None,
     reply_markup=None,
     business_connection_id: str = None,
+    message_thread_id: int = None,
 ):
-    """Send Bot API 10.x Rich Message with one-shot custom-emoji capability caching."""
+    """Send Bot API 10.x Rich Message with one-shot custom-emoji capability caching & topic support."""
     global _CUSTOM_EMOJI_SUPPORTED
     rich_html = sanitize_rich_html(text)
     if _CUSTOM_EMOJI_SUPPORTED is False:
@@ -225,6 +295,8 @@ def send_rich(
         "chat_id": chat_id,
         "rich_message": {"html": rich_html[:32000]},
     }
+    if message_thread_id:
+        payload["message_thread_id"] = int(message_thread_id)
     if reply_to:
         payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
     if business_connection_id:
@@ -260,6 +332,8 @@ def send_rich(
 
     classic = strip_tg_emoji(to_classic_html(rich_html))[:4096]
     kwargs: dict = {"parse_mode": "HTML", "disable_web_page_preview": True}
+    if message_thread_id:
+        kwargs["message_thread_id"] = int(message_thread_id)
     if reply_to:
         kwargs["reply_to_message_id"] = reply_to
     if reply_markup is not None and not isinstance(reply_markup, dict):
@@ -332,6 +406,7 @@ def send_widget(
     caption: str = "",
     reply_markup=None,
     fallback_rich_html: str = "",
+    message_thread_id: int = None,
 ):
     if int(chat_id) > 0:
         payload: dict = {
@@ -340,6 +415,8 @@ def send_widget(
             "height": max(50, min(600, int(height))),
             "allow_queries": True,
         }
+        if message_thread_id:
+            payload["message_thread_id"] = int(message_thread_id)
         if caption:
             payload["caption"] = strip_tg_emoji(caption)[:1024]
             payload["parse_mode"] = "HTML"
@@ -350,7 +427,13 @@ def send_widget(
         if res.get("ok"):
             return _DictMsg(res.get("result", {}))
 
-    return send_rich(bot, chat_id, fallback_rich_html or caption or "Kizora AI", reply_markup=reply_markup)
+    return send_rich(
+        bot,
+        chat_id,
+        fallback_rich_html or caption or "Kizora AI",
+        reply_markup=reply_markup,
+        message_thread_id=message_thread_id,
+    )
 
 
 def _dict_to_telebot_markup(mk_dict: dict | None):
@@ -405,13 +488,22 @@ body{{background:transparent;color:#f5f5f7;padding:2px}}
 </div></div></body></html>"""
 
 
-def buttons_from_tool_specs(specs: list[dict] | None):
+def feedback_row() -> list[dict]:
+    return [
+        btn("👍", callback_data="kizora_fb_up"),
+        btn("👎", callback_data="kizora_fb_down"),
+    ]
+
+
+def feedback_markup() -> dict:
+    return rows_markup([feedback_row()])
+
+
+def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = True):
     """Build a compact 2-per-row Rich InlineKeyboardMarkup from agent tool button specs."""
-    if not specs:
-        return None
     clean: list[dict] = []
     seen: set[str] = set()
-    for sp in specs[:6]:
+    for sp in (specs or [])[:6]:
         txt = str(sp.get("text") or "").strip()
         if not txt or txt in seen:
             continue
@@ -425,20 +517,30 @@ def buttons_from_tool_specs(specs: list[dict] | None):
                 copy_text=sp.get("copy_text"),
             )
         )
-    if not clean:
-        return None
-    rows = [clean[i : i + 2] for i in range(0, len(clean), 2)]
-    return rows_markup(rows)
+    rows = [clean[i : i + 2] for i in range(0, len(clean), 2)] if clean else []
+    if include_feedback:
+        rows.append(feedback_row())
+    return rows_markup(rows) if rows else None
 
 
 class AnimatedThinkingCard:
-    """Zero-latency Bot API 10.x live self-updating draft + instant Rich finalizer."""
+    """Zero-latency Bot API 10.x live self-updating draft + progressive text stream + topic support."""
 
-    def __init__(self, bot, chat_id: int, reply_to: int = None, business_connection_id: str = None):
+    def __init__(
+        self,
+        bot,
+        chat_id: int,
+        reply_to: int = None,
+        business_connection_id: str = None,
+        message_thread_id: int = None,
+        icon_key: str = "think",
+    ):
         self.bot = bot
         self.chat_id = chat_id
         self.reply_to = reply_to
         self.business_connection_id = business_connection_id
+        self.message_thread_id = message_thread_id
+        self.icon_key = icon_key or "think"
         self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
         self._stages: list[str] = []
         self._last_update = 0.0
@@ -450,34 +552,50 @@ class AnimatedThinkingCard:
             send_rich_draft,
             self.chat_id,
             self.draft_id,
-            f"<tg-thinking>{html_body}</tg-thinking>",
+            html_body,
             True,
+            self.message_thread_id,
         )
 
-    def start(self, label: str = "Thinking..."):
+    def start(self, label: str = "Thinking...", icon_key: str = None):
+        if icon_key:
+            self.icon_key = icon_key
         self._stages = [label]
         self._last_update = time.time()
-        self._push_draft(f"{pe('think')} <b>Kizora AI</b> — {label}")
+        self._push_draft(f"<tg-thinking>{pe(self.icon_key)} <b>Kizora AI</b> — {label}</tg-thinking>")
 
-    def update(self, stage_label: str):
+    def update(self, stage_label: str, icon_key: str = None):
+        if icon_key:
+            self.icon_key = icon_key
         stage = (stage_label or "").strip()
         if not stage:
             return
         if not self._stages or self._stages[-1] != stage:
             self._stages.append(stage)
         now = time.time()
-        if now - self._last_update < 0.25:
+        if now - self._last_update < 0.2:
             return
         self._last_update = now
         trail = "\n".join(
             f"{'▸' if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
             for idx, s in enumerate(self._stages[-4:])
         )
-        self._push_draft(f"{pe('think')} <b>Kizora AI</b>\n{trail}")
+        self._push_draft(f"<tg-thinking>{pe(self.icon_key)} <b>Kizora AI</b>\n{trail}</tg-thinking>")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
         rich = sanitize_rich_html(final_html)
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
+        if not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 140:
+            plain_preview = re.sub(r"<[^>]+>", "", rich).strip()
+            if len(plain_preview) > 90:
+                cut = max(45, len(plain_preview) // 2)
+                send_rich_draft(
+                    self.chat_id,
+                    self.draft_id,
+                    f"{pe(self.icon_key)} {plain_preview[:cut]} ▌",
+                    can_stop=True,
+                    message_thread_id=self.message_thread_id,
+                )
         send_rich(
             self.bot,
             self.chat_id,
@@ -485,4 +603,5 @@ class AnimatedThinkingCard:
             reply_to=self.reply_to,
             reply_markup=reply_markup,
             business_connection_id=self.business_connection_id,
+            message_thread_id=self.message_thread_id,
         )

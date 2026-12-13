@@ -361,6 +361,7 @@ def test_telegram_start_webhook_end_to_end():
         "update_id": 777001,
         "message": {
             "message_id": 12,
+            "message_thread_id": 42,
             "date": 1700000000,
             "chat": {"id": 8063392786, "type": "private", "first_name": "Test"},
             "from": {"id": 8063392786, "is_bot": False, "first_name": "Test", "username": "tester"},
@@ -379,9 +380,11 @@ def test_telegram_start_webhook_end_to_end():
     assert any(m == "sendRichMessage" for m, _ in rich_calls)
     sent_payload = [p for m, p in rich_calls if m == "sendRichMessage"][0]
     html_body = sent_payload["rich_message"]["html"]
-    assert "Kizora AI" in html_body
+    assert "Test" in html_body
     assert "Mira" not in html_body
-    assert sent_payload["reply_markup"]["inline_keyboard"][0][0]["style"] == "primary"
+    assert sent_payload.get("message_thread_id") == 42
+    assert sent_payload["reply_markup"]["inline_keyboard"][0][0]["text"] == "👍"
+    assert sent_payload["reply_markup"]["inline_keyboard"][0][1]["text"] == "👎"
 
 
 def test_rich_widget_and_live_web_search_formatting():
@@ -405,9 +408,14 @@ def test_rich_widget_and_live_web_search_formatting():
     assert hits[0]["url"] == "https://example.com"
 
 
-def test_autonomous_tools_settings_auth_and_live_status():
+def test_autonomous_tools_topics_and_live_theme():
     from services.ai_router import run_agent_turn
-    from services.tg_ui import buttons_from_tool_specs
+    from services.tg_ui import buttons_from_tool_specs, pick_question_theme
+
+    theme_web = pick_question_theme("Create a table of my site iflex.eu.cc or iflexvault.pto")
+    assert theme_web["icon_key"] == "globe" and theme_web["reaction"] == "🌐"
+    theme_code = pick_question_theme("Fix this python bug in my api")
+    assert theme_code["icon_key"] == "code" and theme_code["reaction"] == "⚡"
 
     statuses = []
     fake_msgs = iter([
@@ -427,34 +435,49 @@ def test_autonomous_tools_settings_auth_and_live_status():
                     "id": "tc_2",
                     "type": "function",
                     "function": {
-                        "name": "get_auth_links",
-                        "arguments": '{"provider": "github"}',
+                        "name": "manage_topic",
+                        "arguments": '{"action": "create", "name": "Site Research", "icon_key": "globe"}',
                     },
                 },
             ],
         },
         {
             "role": "assistant",
-            "content": "<b>Switched to Kizora Flash!</b> Tap below to link GitHub.",
+            "content": "<b>Switched to Kizora Flash!</b> Topic created.",
         },
     ])
 
-    with patch("services.ai_router.call_llm_message", side_effect=lambda *a, **kw: (next(fake_msgs), "Kizora Flash")):
+    with patch("services.tg_ui._api_call", return_value={"ok": True, "result": {"message_thread_id": 99, "name": "Site Research"}}), \
+         patch("services.ai_router.call_llm_message", side_effect=lambda *a, **kw: (next(fake_msgs), "Kizora Flash")):
         res = run_agent_turn(
-            "Switch to fast sarcastic mode and give me GitHub connect link",
+            "Switch to fast sarcastic mode and make a Site Research topic",
             uid=8801,
             chat_id=8801,
             on_status=statuses.append,
+            message_thread_id=77,
         )
 
     assert res["status"] == "success"
     assert "manage_settings" in res["tools_used"]
-    assert "get_auth_links" in res["tools_used"]
+    assert "manage_topic" in res["tools_used"]
     assert len(statuses) >= 2
     assert db_mod.sync_get_user_model(8801) == "auto:fast"
     assert db_mod.sync_get_user_persona(8801) == "sarcastic"
-    kb = buttons_from_tool_specs(res.get("ui_buttons"))
-    assert kb and "/auth/github" in kb["inline_keyboard"][0][0]["url"]
+    kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=True)
+    assert kb and kb["inline_keyboard"][-1][0]["text"] == "👍"
+
+
+def test_domain_dns_and_redirect_inspection():
+    from services.ai_router import _extract_domains_from_query, fetch_webpage_text
+
+    hosts = _extract_domains_from_query("Create a table of with mine web iflex.eu.cc or iflexvault.pto")
+    assert hosts == ["iflex.eu.cc", "iflexvault.pto"]
+
+    import socket as _sock
+    with patch("services.ai_router.socket.getaddrinfo", side_effect=_sock.gaierror("NXDOMAIN")):
+        bad = fetch_webpage_text("iflexvault.pto")
+    assert bad["dns_resolved"] is False
+    assert "no DNS entry" in bad["error"]
 
 
 def test_keyless_pool_fallback_skips_cooled_models():

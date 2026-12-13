@@ -3,6 +3,7 @@
 import json
 import random
 import re
+import socket
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -92,9 +93,9 @@ FREE_MODEL_CATALOG = MODEL_CATALOG
 
 PERSONAS = {
     "default": (
-        "You are Kizora AI, a sharp, iOS-sleek personal AI assistant inside Telegram. "
-        "You answer clearly, search the live web accurately, read links, manage memory, schedule reminders, "
-        "connect apps via secure Auth Links, generate images, and check TON wallets."
+        "You are Kizora AI, a crisp, natural, iOS-sleek personal AI assistant inside Telegram. "
+        "Everything happens conversationally through chat and topics: answer clearly, inspect websites & DNS, "
+        "search the live web, build structured tables, manage memory, organize topics, schedule reminders, generate images, and check TON."
     ),
     "sarcastic": "You are Kizora AI with a witty, sarcastic edge while remaining accurate and helpful.",
     "anime": "You are Kizora AI, a lively anime-style assistant ('Nya~', 'Senpai') who still executes tasks accurately.",
@@ -113,26 +114,26 @@ Private Mode: {private_state}. Active Model Tier: {model_label}.
 {tool_instructions}
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
-- Kizora works cleanly without slash commands: understand every request from natural text (search, links, reminders, memory, model/persona switching, private mode, auth links, TON wallet, Stars, images, interactive widget).
+- Pure chat-first assistant (no app connectors, no command walls): understand everything from natural text (live web search, domain/DNS/site inspection, tables, memory, model/persona switching, private mode, Telegram topics/threads, reminders, TON, Stars, images).
+- When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp Rich HTML <table>; clearly call out unresolved DNS hostnames or redirects.
 - Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.) and call manage_settings or manage_memory(action='adapt_style') whenever the user asks you to change how you respond or remember a preference.
 
 OUTPUT FORMAT (Telegram Rich HTML):
 - Reply ONLY in clean Telegram Rich HTML.
-- Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table><tr><th><td>, <a href="URL">, <footer>.
+- Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <footer>.
 - NEVER use Markdown (**, ##, ```).
 - Cite live web sources using clean <a href="URL">source</a> links."""
 
 _TOOL_INSTRUCTIONS = """TOOLS (call natively from natural conversation whenever useful):
 - web_search(query): Live web & news search
-- fetch_webpage(url): Read and summarize any webpage URL
+- fetch_webpage(url): Inspect domain DNS, redirects, title, meta & full webpage text
 - manage_memory(action, fact, category): Save/list/clear memory or adapt style ('save', 'list', 'clear', 'adapt_style')
 - manage_settings(ai_model, persona, private_mode, language): Self-switch active model ('auto:smart'/'auto:fast'/'auto:code'), persona ('default'/'sarcastic'/'anime'/'professional'/'toxic'), private mode, or language
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
-- get_auth_links(provider): Generate one-tap HTTPS Auth Links for GitHub, Google, Notion, Webhook + Telegram Business guide
+- manage_topic(action, name, icon_key): Create or rename a Telegram Topic/Thread ('create', 'rename')
 - wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare bounded transfer, or show Stars plans
 - generate_image(prompt): Create an AI image
-- open_hub_widget(): Display the interactive Kizora Hub widget card
-- app_action(provider, action, params): Execute GitHub / Notion / Gmail / Calendar / Webhook actions"""
+- open_hub_widget(): Display the interactive Kizora Hub widget card"""
 
 _OPENAI_TOOLS = [
     {
@@ -151,7 +152,7 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_webpage",
-            "description": "Read the content of a specific webpage URL.",
+            "description": "Inspect a website URL or domain (DNS check, redirect target, title, meta, page content).",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
@@ -211,13 +212,16 @@ _OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "get_auth_links",
-            "description": "Generate signed HTTPS Auth Links to connect GitHub, Google, Notion, Webhook, or Telegram Business without passwords.",
+            "name": "manage_topic",
+            "description": "Create or rename a Telegram Topic/Thread in threaded private chats or forum supergroups.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "provider": {"type": "string", "description": "github, google, notion, webhook, telegram, or all"},
+                    "action": {"type": "string", "enum": ["create", "rename"]},
+                    "name": {"type": "string"},
+                    "icon_key": {"type": "string", "enum": ["sparkle", "search", "code", "globe", "art", "wallet", "bell"]},
                 },
+                "required": ["action", "name"],
             },
         },
     },
@@ -256,22 +260,6 @@ _OPENAI_TOOLS = [
             "name": "open_hub_widget",
             "description": "Display the interactive Kizora AI Hub card/widget when user asks for status, menu, dashboard, or widget.",
             "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "app_action",
-            "description": "Execute an action on a connected app (github, notion, gmail, calendar, webhook).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "provider": {"type": "string"},
-                    "action": {"type": "string"},
-                    "params": {"type": "object"},
-                },
-                "required": ["provider", "action"],
-            },
         },
     },
 ]
@@ -408,26 +396,98 @@ def web_search_free(query: str, max_results: int = 6) -> list[dict]:
     return merged[:max_results]
 
 
+_BARE_DOMAIN_RE = re.compile(
+    r"\b((?:[a-z0-9-]+\.)+[a-z]{2,12}(?:\.[a-z]{2,6})?)\b",
+    re.I,
+)
+_IGNORE_DOMAINS = {"e.g", "i.e", "v1.0", "bot.py", "c-gpt.py"}
+
+
+def _extract_domains_from_query(query: str) -> list[str]:
+    found: list[str] = []
+    for m in _BARE_DOMAIN_RE.finditer(query or ""):
+        host = m.group(1).lower().strip(".")
+        if host in _IGNORE_DOMAINS or host.endswith((".py", ".js", ".ts", ".json", ".md", ".txt", ".png", ".jpg")):
+            continue
+        if host not in found:
+            found.append(host)
+    return found[:4]
+
+
 def fetch_webpage_text(url: str) -> dict:
-    url = (url or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return {"error": "Valid http/https URL required"}
-    headers = {"User-Agent": "Mozilla/5.0 KizoraAI/2.0"}
+    raw = (url or "").strip()
+    if not raw:
+        return {"error": "URL or domain required"}
+    target = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+    parsed = urllib.parse.urlparse(target)
+    host = (parsed.hostname or "").lower()
+    if not host or "." not in host:
+        return {"error": "Valid http/https URL or domain required"}
+
     try:
-        r = _HTTP.get(f"https://r.jina.ai/{url}", headers=headers, timeout=10)
-        if r.status_code == 200 and r.text.strip():
-            return {"url": url, "content": r.text.strip()[:4000]}
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        ip_addr = infos[0][4][0] if infos else ""
     except Exception:
-        pass
+        out: dict = {
+            "input": raw,
+            "host": host,
+            "dns_resolved": False,
+            "error": "Hostname does not resolve (no DNS entry).",
+        }
+        if "." in host:
+            base_label, tld = host.rsplit(".", 1)
+            if tld in ("pto", "con", "ogr", "nte"):
+                alt_tld = {"pto": "pro", "con": "com", "ogr": "org", "nte": "net"}[tld]
+                alt_host = f"{base_label}.{alt_tld}"
+                try:
+                    socket.getaddrinfo(alt_host, 443, type=socket.SOCK_STREAM)
+                    out["likely_live_domain"] = alt_host
+                except Exception:
+                    pass
+        return out
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    info: dict = {"input": raw, "host": host, "dns_resolved": True, "ip": ip_addr}
+    for scheme_url in (target, target.replace("https://", "http://", 1)):
+        try:
+            r2 = _HTTP.get(scheme_url, headers=headers, timeout=7)
+            final_url = str(r2.url)
+            final_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+            soup = BeautifulSoup(r2.text, "html.parser")
+            title = soup.title.get_text(" ", strip=True)[:160] if soup.title else ""
+            desc_tag = soup.find("meta", attrs={"name": re.compile("^description$", re.I)}) or soup.find("meta", attrs={"property": "og:description"})
+            meta_desc = (desc_tag.get("content") or "").strip()[:240] if desc_tag else ""
+            h1_tag = soup.find("h1")
+            h1 = h1_tag.get_text(" ", strip=True)[:140] if h1_tag else ""
+            for tag in soup(["script", "style", "noscript"]):
+                tag.decompose()
+            txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+            info.update({
+                "url": final_url,
+                "final_host": final_host,
+                "redirected": final_host != host,
+                "status_code": r2.status_code,
+                "title": title,
+                "meta_description": meta_desc,
+                "h1": h1,
+                "content": txt[:3200],
+            })
+            return info
+        except Exception:
+            continue
+
     try:
-        r2 = _HTTP.get(url, headers=headers, timeout=8)
-        soup = BeautifulSoup(r2.text, "html.parser")
-        for tag in soup(["script", "style", "noscript"]):
-            tag.decompose()
-        txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-        return {"url": url, "content": txt[:4000]}
+        r = _HTTP.get(f"https://r.jina.ai/{target}", headers=headers, timeout=8)
+        if r.status_code == 200 and r.text.strip():
+            info["url"] = target
+            info["content"] = r.text.strip()[:3500]
+            return info
     except Exception as e:
-        return {"error": str(e)}
+        info["error"] = str(e)
+    return info
 
 
 def generate_image_free(prompt: str, width: int = 1024, height: int = 1024) -> dict:
@@ -701,22 +761,21 @@ def call_free_llm(
 
 _STAGE_LABELS = {
     "web_search": "🔍 Searching live web...",
-    "fetch_webpage": "🌐 Reading webpage...",
-    "manage_memory": "🧠 Updating context memory...",
+    "fetch_webpage": "🌐 Inspecting domain & site...",
+    "manage_memory": "🧠 Updating memory...",
     "save_memory": "🧠 Saving memory...",
     "manage_settings": "⚙️ Adapting Kizora settings...",
     "manage_reminders": "⏰ Managing reminders...",
     "create_reminder": "⏰ Scheduling reminder...",
-    "get_auth_links": "🔗 Generating secure Auth Links...",
+    "manage_topic": "🗂 Managing chat topic...",
     "wallet_action": "💎 Checking TON & Stars...",
     "wallet_info": "💎 Checking TON wallet...",
-    "generate_image": "🎨 Creating AI image...",
+    "generate_image": "🎨 Composing artwork...",
     "open_hub_widget": "✨ Opening live hub...",
-    "app_action": "⚡ Running connected app action...",
 }
 
 
-def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int) -> dict:
+def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None) -> dict:
     try:
         if tool_name == "web_search":
             q = str(args.get("query", "")).strip()
@@ -778,34 +837,14 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int) -> dict:
             task = str(args.get("task", "Reminder"))
             return schedule_from_text(uid, chat_id or uid, when, task)
 
-        if tool_name == "get_auth_links":
-            from models.db import sync_get_tg_account
-            from services.auth_links import build_auth_url
-            from services.integrations import list_connected_apps
-
-            prov = str(args.get("provider", "all")).strip().lower()
-            apps = list_connected_apps(uid)
-            acct = sync_get_tg_account(uid) or {}
-            links = {}
-            ui_buttons = []
-            for p, title, cb_style in (
-                ("github", "🔗 Connect GitHub", "primary"),
-                ("google", "📧 Connect Google", "primary"),
-                ("notion", "📝 Connect Notion", None),
-                ("webhook", "🔌 Connect Webhook", None),
-            ):
-                if prov in ("all", "", p, "gmail", "calendar") and (prov != "gmail" or p == "google") and (prov != "calendar" or p == "google"):
-                    u = build_auth_url(uid, p)
-                    links[p] = u
-                    ui_buttons.append({"text": title, "url": u, **({"style": cb_style} if cb_style else {})})
-            if prov in ("all", "telegram", "business"):
-                ui_buttons.append({"text": "💼 Telegram Business Guide", "callback_data": "kizora_start_connect", "style": "success"})
-            return {
-                "auth_links": links,
-                "connected_apps": apps,
-                "telegram_business_active": bool(acct.get("business_conn_id")),
-                "_ui_buttons": ui_buttons,
-            }
+        if tool_name == "manage_topic":
+            from services.tg_ui import create_topic, edit_topic
+            action = str(args.get("action", "create")).strip().lower()
+            name = str(args.get("name", "Kizora Topic")).strip()
+            icon_key = str(args.get("icon_key", "sparkle")).strip()
+            if action == "rename" and message_thread_id:
+                return edit_topic(chat_id or uid, int(message_thread_id), name=name, icon_key=icon_key)
+            return create_topic(chat_id or uid, name=name, icon_key=icon_key)
 
         if tool_name in ("wallet_info", "wallet_action"):
             from services.wallet_service import (
@@ -845,15 +884,6 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int) -> dict:
         if tool_name == "open_hub_widget":
             return {"widget_requested": True}
 
-        if tool_name == "app_action":
-            from services.integrations import execute_app_action
-            return execute_app_action(
-                uid,
-                str(args.get("provider", "")),
-                str(args.get("action", "")),
-                args.get("params") or {},
-            )
-
         return {"error": f"Unknown tool: {tool_name}"}
     except Exception as e:
         return {"error": str(e)}
@@ -872,8 +902,9 @@ def run_agent_turn(
     enable_tools: bool = True,
     on_status: Optional[Callable[[str], None]] = None,
     private_mode_override: Optional[bool] = None,
+    message_thread_id: int = None,
 ) -> dict:
-    """Run a fast Kizora AI turn with context memory, proactive live web search, and native tools."""
+    """Run a fast Kizora AI turn with context memory, proactive domain/web search, topics & native tools."""
     def _emit_status(stage: str):
         if on_status:
             try:
@@ -891,14 +922,30 @@ def run_agent_turn(
         else build_memory_context(uid, query, chat_id=chat_id)
     )
 
-    live_search_block = ""
+    live_blocks: list[str] = []
     tools_used: list[str] = []
+    domains = _extract_domains_from_query(query) if (enable_tools and not image_data) else []
+    if domains:
+        _emit_status("🌐 Checking domain DNS & live pages...")
+        futs = [_SEARCH_POOL.submit(fetch_webpage_text, d) for d in domains]
+        inspected = []
+        for f in futs:
+            try:
+                inspected.append(f.result(timeout=8))
+            except Exception:
+                pass
+        if inspected:
+            tools_used.append("fetch_webpage")
+            live_blocks.append("LIVE DOMAIN / WEBSITE INSPECTION (exact DNS & page data):\n" + json.dumps(inspected, ensure_ascii=False)[:3200])
+
     if enable_tools and not image_data and _needs_auto_web_search(query):
         _emit_status("🔍 Searching live web...")
         hits = web_search_free(query, max_results=5)
         if hits:
             tools_used.append("web_search")
-            live_search_block = "LIVE WEB SEARCH RESULTS (use & cite these):\n" + json.dumps(hits, ensure_ascii=False)[:2800]
+            live_blocks.append("LIVE WEB SEARCH RESULTS (use & cite these):\n" + json.dumps(hits, ensure_ascii=False)[:2400])
+
+    live_search_block = "\n\n".join(live_blocks)
 
     model_label = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])["label"]
     persona_base = PERSONAS.get(persona, PERSONAS["default"])
@@ -961,7 +1008,7 @@ def run_agent_turn(
                     t_args = {}
                 if t_name not in tools_used:
                     tools_used.append(t_name)
-                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id)
+                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
                 if t_name == "generate_image" and t_res.get("image_url"):
                     generated_images.append(t_res["image_url"])
                 if t_res.get("widget_requested"):
@@ -1009,7 +1056,7 @@ def run_agent_turn(
         _emit_status(_STAGE_LABELS.get(tool_name, "⚡ Processing action..."))
         if tool_name not in tools_used:
             tools_used.append(tool_name)
-        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id)
+        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
         if tool_name == "generate_image" and tool_res.get("image_url"):
             generated_images.append(tool_res["image_url"])
         if tool_res.get("widget_requested"):

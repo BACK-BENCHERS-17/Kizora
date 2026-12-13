@@ -456,18 +456,29 @@ def sync_delete_ad(ad_id: str):
     except Exception as e:
         print(f"[!] Ad delete error: {e}")
 
-def sync_get_chat_history(uid: int, limit: int = 10) -> list:
-    db = get_sync_db()
-    user = db.users.find_one({"uid": uid}, {"chat_history": 1})
-    return user.get("chat_history", []) if user else []
+def _hist_field(thread_id: int = 0) -> str:
+    return f"thread_histories.{int(thread_id)}" if thread_id else "chat_history"
 
-def sync_add_chat_history(uid: int, role: str, content: str, limit: int = 10):
+
+def sync_get_chat_history(uid: int, limit: int = 10, thread_id: int = 0) -> list:
     db = get_sync_db()
+    field = _hist_field(thread_id)
+    user = db.users.find_one({"uid": uid}, {field: 1})
+    if not user:
+        return []
+    if thread_id:
+        return (user.get("thread_histories") or {}).get(str(int(thread_id)), [])[-limit:]
+    return user.get("chat_history", [])[-limit:]
+
+
+def sync_add_chat_history(uid: int, role: str, content: str, limit: int = 10, thread_id: int = 0):
+    db = get_sync_db()
+    field = _hist_field(thread_id)
     db.users.update_one(
         {"uid": uid},
         {
             "$push": {
-                "chat_history": {
+                field: {
                     "$each": [{"role": role, "content": content}],
                     "$slice": -limit
                 }
@@ -476,9 +487,11 @@ def sync_add_chat_history(uid: int, role: str, content: str, limit: int = 10):
         upsert=True
     )
 
-def sync_clear_chat_history(uid: int):
+
+def sync_clear_chat_history(uid: int, thread_id: int = 0):
     db = get_sync_db()
-    db.users.update_one({"uid": uid}, {"$set": {"chat_history": []}})
+    field = _hist_field(thread_id)
+    db.users.update_one({"uid": uid}, {"$set": {field: []}})
 
 
 # ───────────────── Mira Features: Private Mode, Models, Credits ─────────────────
@@ -852,9 +865,13 @@ def sync_pop_pending(uid: int) -> dict | None:
     return out
 
 
-def sync_get_user_bundle(uid: int) -> dict:
+def sync_get_user_bundle(uid: int, thread_id: int = 0) -> dict:
     """Single-query fast user bundle for serverless low-latency turns."""
     u = sync_get_user(uid)
+    if thread_id:
+        hist = (u.get("thread_histories") or {}).get(str(int(thread_id)), [])
+    else:
+        hist = u.get("chat_history", [])
     return {
         "user": u,
         "plan": u.get("plan", "free"),
@@ -863,7 +880,7 @@ def sync_get_user_bundle(uid: int) -> dict:
         "ai_model": u.get("ai_model", "auto:smart"),
         "private_mode": bool(u.get("private_mode", False)),
         "credits": int(u.get("credits", 0)),
-        "chat_history": u.get("chat_history", []),
+        "chat_history": hist,
         "banned": bool(u.get("banned", False)),
         "restricted": bool(u.get("restricted", False)),
         "counts": u.get("counts", {}),
