@@ -1297,6 +1297,104 @@ def test_pm_counting_across_reconnects_crm_storage_and_identity_isolation():
     assert 8352 in seen_p_ids
 
 
+def test_group_and_supergroup_handling(monkeypatch):
+    import telebot
+    from unittest.mock import MagicMock, patch
+    import models.db as db_mod
+    import services.tg_ui as tg_ui
+    import bot
+
+    fake_db = _FakeDB()
+    monkeypatch.setattr(db_mod, "get_sync_db", lambda: fake_db)
+    monkeypatch.setattr(bot.bot, "threaded", False, raising=False)
+
+    # Seed user DM history & DM pending admin state so we verify group isolation
+    db_mod.sync_add_chat_history(8063, "user", "My private DM secret", thread_id=0)
+    db_mod.sync_set_pending(8063, "broadcast")
+
+    # _get_bot_identity never permanently caches id=0 on transient failure
+    bot._BOT_ME_CACHE.clear()
+    with patch.object(bot.bot, "get_me", side_effect=RuntimeError("timeout")), \
+         patch.object(bot.config, "BOT_TOKEN", "9111598464:DUMMY"):
+        bid, buname = bot._get_bot_identity()
+        assert bid == 9111598464 and buname == "kizoraai"
+        assert not bot._BOT_ME_CACHE  # transient error did not poison cache
+
+    bot._BOT_ME_CACHE.update({"id": 9111598464, "username": "kizoraai"})
+
+    tg_calls = []
+    captured_turns = []
+
+    def fake_tg_post(url, json=None, **kw):
+        method = str(url).rsplit("/", 1)[-1]
+        tg_calls.append((method, dict(json or {})))
+        m = MagicMock()
+        # Simulate Telegram rejecting stale topic id=999 once so thread fallback is also verified
+        if isinstance(json, dict) and json.get("message_thread_id") == 999:
+            m.status_code = 400
+            m.json.return_value = {"ok": False, "error_code": 400, "description": "Bad Request: message thread not found"}
+        else:
+            m.status_code = 200
+            m.json.return_value = {"ok": True, "result": {"message_id": 555, "chat": {"id": (json or {}).get("chat_id")}}}
+        return m
+
+    def fake_turn(**kw):
+        captured_turns.append(kw)
+        return {"status": "success", "response": "<p>Group reply OK</p>"}
+
+    user_dev = {"id": 8063, "is_bot": False, "first_name": "Dev", "username": "d3vsx"}
+    anon_user = {"id": 1087968824, "is_bot": True, "first_name": "Group", "username": "GroupAnonymousBot"}
+    bot_reply = {"message_id": 500, "date": 1797266999, "chat": {"id": -1001234567890, "type": "supergroup"}, "from": {"id": 0, "is_bot": True, "first_name": "Kizora", "username": "KizoraAi"}, "text": "Prev Kizora msg"}
+
+    updates = [
+        {"update_id": 7001, "message": {"message_id": 1, "date": 1797267001, "chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "from": user_dev, "text": "@KizoraAi summarize"}},
+        {"update_id": 7002, "message": {"message_id": 2, "date": 1797267002, "chat": {"id": -555666, "title": "OldGrp", "type": "group"}, "from": user_dev, "text": "kizora hello"}},
+        {"update_id": 7003, "message": {"message_id": 3, "date": 1797267003, "chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "from": user_dev, "reply_to_message": bot_reply, "text": "explain this"}},
+        {"update_id": 7004, "message": {"message_id": 4, "date": 1797267004, "chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "from": user_dev, "message_thread_id": 999, "is_topic_message": True, "text": "@KizoraAi topic test"}},
+        {"update_id": 7005, "message": {"message_id": 5, "date": 1797267005, "chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "sender_chat": {"id": -10099999, "title": "Chan", "type": "channel"}, "text": "@KizoraAi channel post"}},
+        {"update_id": 7006, "message": {"message_id": 6, "date": 1797267006, "chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "from": anon_user, "sender_chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "text": "/chatbot on"}},
+        {"update_id": 7007, "message": {"message_id": 7, "date": 1797267007, "chat": {"id": -1001234567890, "title": "MainGrp", "type": "supergroup"}, "from": user_dev, "text": "plain msg after chatbot on"}},
+    ]
+
+    reply_to_msgs = []
+    with patch.object(tg_ui._TG_HTTP, "post", side_effect=fake_tg_post), \
+         patch.object(bot, "run_agent_turn", side_effect=fake_turn), \
+         patch.object(bot.bot, "send_chat_action", return_value=True), \
+         patch.object(bot.bot, "reply_to", side_effect=lambda m, txt, **kw: reply_to_msgs.append(txt)), \
+         patch.object(bot.bot, "get_chat_member", side_effect=RuntimeError("400 user not found")):
+        for idx, p in enumerate(updates):
+            tg_calls.clear()
+            bot.bot.process_new_updates([telebot.types.Update.de_json(p)])
+            if idx != 5:  # All AI messages must send a Telegram reply
+                assert any(m in ("sendRichMessage", "editMessageText") for m, _ in tg_calls), f"No reply for case {idx+1}"
+
+        # Anonymous admin /chatbot on enabled auto-reply cleanly without "Cannot verify admin status"
+        assert db_mod.sync_get_chatbot_enabled(-1001234567890) is True
+        assert any("Enabled" in t for t in reply_to_msgs)
+
+        # Group never leaked private DM secret into run_agent_turn history or polluted DM chat_history
+        for turn in captured_turns:
+            joined = " ".join(str(h.get("content", "")) for h in (turn.get("history") or []))
+            assert "My private DM secret" not in joined
+        assert len(db_mod.sync_get_chat_history(8063, thread_id=0)) == 1
+
+        # my_chat_member welcome when joining a group
+        tg_calls.clear()
+        join_upd = telebot.types.Update.de_json({
+            "update_id": 7008,
+            "my_chat_member": {
+                "chat": {"id": -1007777, "title": "NewGrp", "type": "supergroup"},
+                "from": user_dev,
+                "date": 1797267008,
+                "old_chat_member": {"user": {"id": 9111598464, "is_bot": True, "first_name": "Kizora"}, "status": "left"},
+                "new_chat_member": {"user": {"id": 9111598464, "is_bot": True, "first_name": "Kizora"}, "status": "member"},
+            },
+        })
+        bot.bot.process_new_updates([join_upd])
+        assert any(m == "sendRichMessage" and p.get("chat_id") == -1007777 for m, p in tg_calls)
+
+
+
 
 
 

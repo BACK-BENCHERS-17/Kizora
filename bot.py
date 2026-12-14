@@ -2494,16 +2494,45 @@ if hasattr(bot, "business_connection_handler"):
 _BOT_ME_CACHE: dict = {}
 
 
+def _token_bot_id() -> int:
+    tok = str(getattr(config, "BOT_TOKEN", "") or "").strip()
+    head = tok.split(":", 1)[0]
+    return int(head) if head.isdigit() else 0
+
+
 def _get_bot_identity() -> tuple[int, str]:
-    if not _BOT_ME_CACHE:
+    if not _BOT_ME_CACHE or not _BOT_ME_CACHE.get("id"):
         try:
             me = bot.get_me()
-            _BOT_ME_CACHE["id"] = getattr(me, "id", 0) or 0
-            _BOT_ME_CACHE["username"] = (getattr(me, "username", "") or "kizoraai").lower()
+            bid = getattr(me, "id", 0) or _token_bot_id()
+            buname = (getattr(me, "username", "") or "kizoraai").lower()
+            if bid:
+                _BOT_ME_CACHE["id"] = bid
+                _BOT_ME_CACHE["username"] = buname
+            return bid, buname
         except Exception:
-            _BOT_ME_CACHE["id"] = 0
-            _BOT_ME_CACHE["username"] = "kizoraai"
+            return _token_bot_id(), _BOT_ME_CACHE.get("username", "kizoraai")
     return _BOT_ME_CACHE["id"], _BOT_ME_CACHE["username"]
+
+
+def _effective_sender(msg) -> tuple[int, str, str, bool]:
+    """Safely resolve (uid, first_name, username, is_anon_admin) for DM, Group, Anonymous Admin, and Channel posts."""
+    fu = getattr(msg, "from_user", None)
+    sc = getattr(msg, "sender_chat", None)
+    chat = getattr(msg, "chat", None)
+    chat_id = int(getattr(chat, "id", 0) or 0)
+    fu_id = int(getattr(fu, "id", 0) or 0) if fu is not None else 0
+    if fu is None or (sc is not None and fu_id in (1087968824, 136817688)):
+        sc_id = int(getattr(sc, "id", 0) or 0)
+        uid = sc_id or fu_id or chat_id
+        first_name = (
+            re.sub(r"[<>]+", "", str(getattr(sc, "title", "") or "")).strip()
+            or _safe_display_name(fu, "Admin" if sc_id == chat_id else "Channel")
+        )
+        username = (getattr(sc, "username", None) or (getattr(fu, "username", None) if fu else None) or "None")
+        is_anon_admin = bool(sc is not None and chat_id and sc_id == chat_id)
+        return uid, first_name, username, is_anon_admin
+    return fu_id, _safe_display_name(fu, "User"), (getattr(fu, "username", None) or "None"), False
 
 
 def _strip_kizora_mention(text: str) -> str:
@@ -2577,23 +2606,31 @@ def handle_guest_message(guest_msg: dict):
 
 
 def _is_kizora_addressed(msg, text: str) -> bool:
-    """Return True when Kizora is called by name, @username, or user replies to ANY Kizora message."""
+    """Return True when Kizora is called by name, @username, entity mention, or user replies to ANY Kizora message."""
     bot_id, bot_uname = _get_bot_identity()
     tl = (text or "").lower()
     if re.search(r"\bkizora(?:ai|bot)?\b", tl):
         return True
     if bot_uname and f"@{bot_uname}" in tl:
         return True
+    for ent in ((getattr(msg, "entities", None) or []) + (getattr(msg, "caption_entities", None) or [])):
+        etype = getattr(ent, "type", "")
+        if etype == "text_mention" and bot_id and getattr(getattr(ent, "user", None), "id", None) == bot_id:
+            return True
     rep = getattr(msg, "reply_to_message", None)
     if rep:
-        rep_from = getattr(getattr(rep, "from_user", None), "id", None)
+        rep_user = getattr(rep, "from_user", None)
+        rep_from = getattr(rep_user, "id", None)
+        rep_uname = (getattr(rep_user, "username", None) or "").lower()
         if bot_id and rep_from == bot_id:
             return True
+        if bot_uname and rep_uname and rep_uname == bot_uname:
+            return True
         via_bot = getattr(rep, "via_bot", None)
-        if bot_id and via_bot and getattr(via_bot, "id", None) == bot_id:
+        if via_bot and ((bot_id and getattr(via_bot, "id", None) == bot_id) or (bot_uname and (getattr(via_bot, "username", None) or "").lower() == bot_uname)):
             return True
         biz_bot = getattr(rep, "sender_business_bot", None)
-        if bot_id and biz_bot and getattr(biz_bot, "id", None) == bot_id:
+        if biz_bot and ((bot_id and getattr(biz_bot, "id", None) == bot_id) or (bot_uname and (getattr(biz_bot, "username", None) or "").lower() == bot_uname)):
             return True
         r_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
         chat_id = getattr(getattr(msg, "chat", None), "id", 0)
@@ -2971,16 +3008,17 @@ def cmd_terabox(msg):
 
 @bot.message_handler(commands=["chatbot"])
 def cmd_chatbot(msg):
-    uid     = msg.from_user.id
+    uid, _, _, is_anon_admin = _effective_sender(msg)
     chat_id = msg.chat.id
     is_grp  = msg.chat.type in ("group","supergroup")
     if is_grp:
-        try:
-            member = bot.get_chat_member(chat_id, uid)
-            if member.status not in ("administrator","creator"):
-                bot.reply_to(msg, " Only group admins can toggle chatbot."); return
-        except Exception:
-            bot.reply_to(msg, " Cannot verify admin status."); return
+        if not is_anon_admin and not is_admin(uid):
+            try:
+                member = bot.get_chat_member(chat_id, uid)
+                if member.status not in ("administrator","creator"):
+                    bot.reply_to(msg, " Only group admins can toggle chatbot."); return
+            except Exception:
+                bot.reply_to(msg, " Cannot verify admin status."); return
     else:
         if not is_admin(uid):
             bot.reply_to(msg, " Only bot admins can change global chatbot setting."); return
@@ -3003,9 +3041,10 @@ def cmd_chatbot(msg):
 
 @bot.message_handler(commands=["newchat","clear"])
 def cmd_newchat(msg):
-    uid = msg.from_user.id
+    uid, _, _, _ = _effective_sender(msg)
     thread_id = getattr(msg, "message_thread_id", None) or 0
-    sync_clear_chat_history(uid, thread_id=thread_id)
+    if msg.chat.type == "private":
+        sync_clear_chat_history(uid, thread_id=thread_id)
     send_rich(
         bot,
         msg.chat.id,
@@ -3148,9 +3187,36 @@ def cmd_persona(msg):
         reply_markup=persona_select_markup(),
     )
 
+@bot.my_chat_member_handler()
+def handle_my_chat_member(update):
+    try:
+        chat = getattr(update, "chat", None)
+        new_m = getattr(update, "new_chat_member", None)
+        old_m = getattr(update, "old_chat_member", None)
+        if not chat or getattr(chat, "type", "") not in ("group", "supergroup"):
+            return
+        new_st = getattr(new_m, "status", "")
+        old_st = getattr(old_m, "status", "")
+        if new_st in ("member", "administrator") and old_st in ("left", "kicked", "restricted", ""):
+            import html as _html
+            _, bot_uname = _get_bot_identity()
+            tag = f"@{bot_uname}" if bot_uname else "@KizoraAi"
+            grp_title = _html.escape(getattr(chat, "title", None) or "this group")
+            send_rich(
+                bot,
+                chat.id,
+                f"{pe('sparkle')} <b>Kizora AI is ready in {grp_title}!</b>\n"
+                f"<blockquote>• Mention <code>{tag}</code> or say <b>Kizora ...</b>\n"
+                f"• Reply to any of my messages to continue\n"
+                f"• Admins can enable <code>/chatbot on</code> for auto-reply in this group</blockquote>",
+            )
+    except Exception:
+        pass
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio","sticker"])
 def handle_text(msg):
-    uid    = msg.from_user.id
+    uid, first_name, username, _ = _effective_sender(msg)
     lang   = ulang(uid)
     is_pm  = msg.chat.type == "private"
     content_type = msg.content_type
@@ -3162,7 +3228,7 @@ def handle_text(msg):
         return # Commands are handled by their own handlers
 
     if prompt:
-        sync_log_chat_message(msg.chat.id, uid, _safe_display_name(msg.from_user, "User"), "user", prompt, thread_id=thread_id)
+        sync_log_chat_message(msg.chat.id, uid, first_name, "user", prompt, thread_id=thread_id)
 
     is_addressed = _is_kizora_addressed(msg, prompt)
     if not is_pm and not sync_get_chatbot_enabled(msg.chat.id) and not is_addressed:
@@ -3202,12 +3268,12 @@ def handle_text(msg):
                 "You must join our channels to use this bot.",
                 reply_markup=fsub_markup(not_joined), parse_mode="HTML"); return
 
-    pending = _peek_pending(uid)
+    pending = _peek_pending(uid) if is_pm else None
 
     # Log group messages for /summarize even without MTProto userbot
     if not is_pm and content_type == "text" and prompt:
         try:
-            sync_log_group_message(msg.chat.id, uid, msg.from_user.first_name or "User", prompt)
+            sync_log_group_message(msg.chat.id, uid, first_name, prompt)
         except Exception:
             pass
     
@@ -3233,22 +3299,31 @@ def handle_text(msg):
                 downloaded_file = bot.download_file(file_info.file_path)
                 image_b64 = base64.b64encode(downloaded_file).decode('utf-8')
                 
-                first_name = msg.from_user.first_name or "User"
-                username   = msg.from_user.username or "None"
-                
                 # If prompt is empty, use a default one or OCR request
                 vision_prompt = prompt or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
+                if not is_pm:
+                    vision_prompt = _strip_kizora_mention(vision_prompt) or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
                 
-                # Fetch history (respect Private Mode)
+                # Fetch history (respect Private Mode; groups read group timeline only)
                 priv_vis = is_private_mode(uid)
-                history = [] if priv_vis else sync_get_chat_history(uid, thread_id=thread_id)
+                if priv_vis:
+                    history = []
+                elif not is_pm:
+                    recent_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=16, is_business=False)
+                    history = [
+                        {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
+                        for r in recent_logs[:-1]
+                        if r.get("text")
+                    ] if recent_logs else []
+                else:
+                    history = sync_get_chat_history(uid, thread_id=thread_id)
                 
                 result = api_vision(vision_prompt, uid, image_b64, first_name=first_name, username=username, history=history)
                 
                 if result.get("status") == "success":
                     response = result.get("response", "")
-                    
-                    if not priv_vis:
+                    sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", response, thread_id=thread_id)
+                    if not priv_vis and is_pm:
                         sync_add_chat_history(uid, "user", f"[Image] {vision_prompt}", thread_id=thread_id)
                         sync_add_chat_history(uid, "assistant", response, thread_id=thread_id)
                     
@@ -3258,8 +3333,8 @@ def handle_text(msg):
                     bot.reply_to(msg, f"<b>Vision Error:</b> {result.get('message','unknown')}", parse_mode="HTML")
                 return
             
-            # Case 2: Regular text message (already handled below, but we need to ensure it's not skipped)
-            if content_type != "text":
+            # Case 2: Regular text or caption message
+            if content_type != "text" and not prompt:
                 return
         except Exception as e:
             bot.reply_to(msg, f"<b>Error:</b> {str(e)}", parse_mode="HTML")
@@ -3455,7 +3530,7 @@ def handle_text(msg):
                 bot.reply_to(msg, f"Added <b>{title}</b> (<code>{target}</code>) to FSub list.",
                              parse_mode="HTML", reply_markup=back_markup("adm_fsub")); return
 
-    if content_type not in ("text",):
+    if content_type != "text" and not prompt:
         return
 
     if not prompt: return
@@ -3492,8 +3567,6 @@ def handle_text(msg):
             limit = sync_get_config(f"{plan}_group_month")
             bot.reply_to(msg, tf("error.group_limit", lang, limit=limit)); return
 
-    first_name = _safe_display_name(msg.from_user, "User")
-    username   = msg.from_user.username or "None"
     thread_id  = getattr(msg, "message_thread_id", None) or 0
     bundle     = sync_get_user_bundle(uid, thread_id=thread_id)
     priv       = bundle["private_mode"]
@@ -3512,15 +3585,25 @@ def handle_text(msg):
     if show_thinking:
         card.start(theme["stage"], icon_key=theme["icon_key"])
 
-    history = [] if priv else bundle["chat_history"]
-    if not history and not priv:
+    if priv:
+        history = []
+    elif not is_pm:
         recent_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=16, is_business=False)
-        if recent_logs:
-            history = [
-                {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
-                for r in recent_logs[:-1]
-                if r.get("text")
-            ]
+        history = [
+            {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
+            for r in recent_logs[:-1]
+            if r.get("text")
+        ] if recent_logs else []
+    else:
+        history = bundle["chat_history"]
+        if not history:
+            recent_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=16, is_business=False)
+            if recent_logs:
+                history = [
+                    {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
+                    for r in recent_logs[:-1]
+                    if r.get("text")
+                ]
     chosen_model = bundle["ai_model"]
     if not chosen_model.startswith("auto:"):
         chosen_model = "auto:smart"
@@ -3528,7 +3611,7 @@ def handle_text(msg):
     reply_ctx  = _extract_reply_context(msg)
     clean_prompt = _strip_kizora_mention(prompt) if not is_pm else prompt
     if not clean_prompt:
-        clean_prompt = "help with this message" if reply_ctx else prompt
+        clean_prompt = "help with this message" if reply_ctx else ("hi" if not is_pm else prompt)
     ai_query   = f"{reply_ctx}\n{clean_prompt}".strip() if reply_ctx else clean_prompt
     if emoji_ids:
         ai_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
@@ -3560,7 +3643,7 @@ def handle_text(msg):
             return
 
         sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", response, thread_id=thread_id)
-        if not priv:
+        if not priv and is_pm:
             sync_add_chat_history(uid, "user", prompt, thread_id=thread_id)
             sync_add_chat_history(uid, "assistant", response, thread_id=thread_id)
 
@@ -3612,6 +3695,6 @@ if __name__ == "__main__":
         allowed_updates=[
             "message", "edited_message", "callback_query", "inline_query",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
-            "guest_message",
+            "guest_message", "my_chat_member",
         ],
     )

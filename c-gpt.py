@@ -175,7 +175,7 @@ async def telegram_set_webhook(
         "allowed_updates": [
             "message", "edited_message", "inline_query", "callback_query",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
-            "guest_message",
+            "guest_message", "my_chat_member",
         ],
     }
     if config.WEBHOOK_SECRET:

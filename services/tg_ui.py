@@ -616,6 +616,20 @@ def send_rich(
             return _DictMsg(res_eff.get("result", {}))
         desc = (res_eff.get("description") or "").lower()
 
+    if ("thread" in desc or "topic" in desc) and "message_thread_id" in payload:
+        payload.pop("message_thread_id", None)
+        res_th = _api_call("sendRichMessage", payload)
+        if res_th.get("ok"):
+            return _DictMsg(res_th.get("result", {}))
+        desc = (res_th.get("description") or "").lower()
+
+    if ("reply" in desc or "replied" in desc) and "reply_parameters" in payload:
+        payload.pop("reply_parameters", None)
+        res_rep = _api_call("sendRichMessage", payload)
+        if res_rep.get("ok"):
+            return _DictMsg(res_rep.get("result", {}))
+        desc = (res_rep.get("description") or "").lower()
+
     if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
         if not business_connection_id:
             _CUSTOM_EMOJI_SUPPORTED = False
@@ -626,6 +640,7 @@ def send_rich(
         res2 = _api_call("sendRichMessage", payload)
         if res2.get("ok"):
             return _DictMsg(res2.get("result", {}))
+        desc = (res2.get("description") or "").lower()
 
     if "style" in desc or "button" in desc:
         if mk:
@@ -639,9 +654,9 @@ def send_rich(
 
     classic = strip_tg_emoji(to_classic_html(rich_html))[:4096]
     kwargs: dict = {"parse_mode": "HTML", "disable_web_page_preview": True}
-    if message_thread_id:
+    if message_thread_id and "message_thread_id" in payload:
         kwargs["message_thread_id"] = int(message_thread_id)
-    if reply_to:
+    if reply_to and "reply_parameters" in payload:
         kwargs["reply_to_message_id"] = reply_to
     if reply_markup is not None and not isinstance(reply_markup, dict):
         kwargs["reply_markup"] = reply_markup
@@ -652,10 +667,18 @@ def send_rich(
 
     try:
         return bot.send_message(chat_id, classic, **kwargs)
-    except Exception:
-        kwargs.pop("parse_mode", None)
-        plain = re.sub(r"<[^>]+>", "", classic)
-        return bot.send_message(chat_id, plain[:4096], **kwargs)
+    except Exception as exc:
+        err_s = str(exc).lower()
+        if ("thread" in err_s or "topic" in err_s) and "message_thread_id" in kwargs:
+            kwargs.pop("message_thread_id", None)
+        if ("reply" in err_s or "replied" in err_s) and "reply_to_message_id" in kwargs:
+            kwargs.pop("reply_to_message_id", None)
+        try:
+            return bot.send_message(chat_id, classic, **kwargs)
+        except Exception:
+            kwargs.pop("parse_mode", None)
+            plain = re.sub(r"<[^>]+>", "", classic)
+            return bot.send_message(chat_id, plain[:4096], **kwargs)
 
 
 def send_ephemeral_rich(
