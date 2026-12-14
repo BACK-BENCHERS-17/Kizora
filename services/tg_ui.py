@@ -295,6 +295,8 @@ def edit_topic(chat_id: int, message_thread_id: int, name: str = None, icon_key:
 
 
 _QUESTION_THEMES = (
+    (re.compile(r"(?:@[a-zA-Z0-9_]{4,}|t\.me/|\b(?:profile|derson|person|details|whois|pm|pms|dm|dms|acc|account)\b)", re.I),
+     {"reaction": "🔎", "icon_key": "search", "stage": "Inspecting account & public profile data...", "done_reaction": "✨"}),
     (re.compile(r"\b(chart|analytic|technical|rsi|macd|adx|support|resistance|pivot|bollinger|candlestick|nifty|sensex|gram|toncoin|ton|btc|eth|sol|crypto|stock|market)\b", re.I),
      {"reaction": "📊", "icon_key": "search", "stage": "Analyzing live market data & technicals...", "done_reaction": "✨"}),
     (re.compile(r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|\b(?:domain|dns|website|site|webpage|url|link)\b)", re.I),
@@ -754,11 +756,11 @@ _THINKING_TRIGGER_RE = re.compile(
 
 
 def should_show_thinking(query: str) -> bool:
-    """Show the live thinking process for research, market analysis, charts, domains, code & multi-step prompts."""
+    """Show live thinking progress across PMs, Business PMs, Groups & Topics for every non-command message."""
     q = (query or "").strip()
-    if len(q) >= 100 or len(q.split()) >= 15:
-        return True
-    return bool(_THINKING_TRIGGER_RE.search(q))
+    if not q or q.startswith("/"):
+        return False
+    return True
 
 
 class AnimatedThinkingCard:

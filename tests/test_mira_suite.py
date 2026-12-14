@@ -583,9 +583,10 @@ def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
     from services.pdf_service import create_daily_routine_pdf
     import bot as bot_mod
 
-    # Selective animated thinking: False for casual short chat, True for search/complex
-    assert should_show_thinking("hi") is False
-    assert should_show_thinking("ok cool") is False
+    # Live thinking enabled for every non-command chat message across PM, Business PM & Groups
+    assert should_show_thinking("/start") is False
+    assert should_show_thinking("hi") is True
+    assert should_show_thinking("how many pms in mine acc") is True
     assert should_show_thinking("search gold rate in india today") is True
     assert should_show_thinking("create a table of my site example.com") is True
 
@@ -909,4 +910,13 @@ def test_thinking_in_place_edit_and_market_technicals():
     assert methods[-1] == "editMessageText"
     assert calls[-1][1]["message_id"] == 901
     assert "Technical Read on GRAM" in calls[-1][1]["rich_message"]["html"]
+
+    # Account PM counting & username UID resolution + follow-up profile inspection
+    import models.db as db_mod
+    db_mod.sync_save_tg_account(9901, username="DevTestUser", first_name="Dev", business_conn_id="bconn_9901")
+    db_mod.sync_log_chat_message(7711, 7711, "Alice", "user", "hey", is_business=True, business_conn_id="bconn_9901")
+    assert db_mod.sync_lookup_uid_by_username("@devtestuser") == 9901
+    pm_stats = db_mod.sync_list_account_pms(owner_uid=9901)
+    assert pm_stats["business_connected"] is True
+    assert pm_stats["total_business_pms"] >= 1
 

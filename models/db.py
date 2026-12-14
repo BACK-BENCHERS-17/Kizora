@@ -1014,11 +1014,95 @@ def _contact_matches(needle: str, candidate: str) -> bool:
     return needle in norm or (bool(n_compact) and n_compact in compact)
 
 
+def sync_lookup_uid_by_username(username: str) -> int:
+    """Resolve numeric Telegram UID for a username from known accounts/users in DB."""
+    uname = (username or "").strip().lstrip("@").lower()
+    if not uname:
+        return 0
+    try:
+        db = get_sync_db()
+        for acc in list(db.tg_accounts.find({})):
+            if str(acc.get("username") or "").strip().lstrip("@").lower() == uname:
+                if acc.get("uid"):
+                    return int(acc["uid"])
+        for udoc in list(db.users.find({})):
+            if str(udoc.get("username") or "").strip().lstrip("@").lower() == uname:
+                if udoc.get("uid"):
+                    return int(udoc["uid"])
+    except Exception:
+        pass
+    return 0
+
+
+def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
+    """Return exact count & list of connected Business DMs and tracked bot PM chats for an account."""
+    db = get_sync_db()
+    owner_conn = ""
+    if owner_uid:
+        own_acc = db.tg_accounts.find_one({"uid": int(owner_uid)}) or {}
+        owner_conn = own_acc.get("business_conn_id", "") or ""
+
+    biz_chats: dict[int, dict] = {}
+    pm_chats: dict[int, dict] = {}
+
+    for row in list(db.chat_logs.find({})):
+        cid = int(row.get("chat_id") or 0)
+        if not cid or cid < 0:
+            continue
+        is_biz = bool(row.get("is_business"))
+        row_conn = str(row.get("business_conn_id") or "")
+        sender = str(row.get("sender") or "User").strip()
+        role = str(row.get("role") or "user")
+        txt = str(row.get("text") or "")[:65]
+        ts = str(row.get("ts") or "")
+        if is_biz:
+            if owner_conn and row_conn and row_conn != owner_conn:
+                continue
+            entry = biz_chats.get(cid)
+            best_name = sender if (role == "user" and sender != "Kizora AI") else (entry["name"] if entry else f"Chat {cid}")
+            biz_chats[cid] = {
+                "chat_id": cid,
+                "uid": int(row.get("uid") or cid) if role == "user" else (entry["uid"] if entry else cid),
+                "name": best_name,
+                "is_business": True,
+                "business_conn_id": row_conn or owner_conn,
+                "last_text": txt,
+                "last_ts": ts,
+                "message_count": (entry["message_count"] + 1) if entry else 1,
+            }
+        elif role == "user" and cid != int(owner_uid or 0):
+            entry = pm_chats.get(cid)
+            pm_chats[cid] = {
+                "chat_id": cid,
+                "uid": int(row.get("uid") or cid),
+                "name": sender,
+                "is_business": False,
+                "business_conn_id": "",
+                "last_text": txt,
+                "last_ts": ts,
+                "message_count": (entry["message_count"] + 1) if entry else 1,
+            }
+
+    biz_list = sorted(biz_chats.values(), key=lambda x: x.get("last_ts", ""), reverse=True)
+    pm_list = sorted(pm_chats.values(), key=lambda x: x.get("last_ts", ""), reverse=True)
+    combined = (biz_list + pm_list)[:limit]
+    return {
+        "business_connected": bool(owner_conn),
+        "total_business_pms": len(biz_list),
+        "total_other_pms": len(pm_list),
+        "total_tracked_pms": len(biz_list) + len(pm_list),
+        "contacts": combined,
+        "limitation_note": (
+            "Telegram Bot API exposes Business DMs active after connecting Kizora (not pre-connection personal inbox history)."
+        ),
+    }
+
+
 def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6) -> list[dict]:
-    """Find matching DM / Business PM / Bot PM contacts by display name or username."""
+    """Find matching DM / Business PM / Bot PM contacts by display name or username (or list recent if empty)."""
     needle = _norm_contact_text(name_query).strip().lstrip("@")
     if not needle:
-        return []
+        return sync_list_account_pms(owner_uid=owner_uid, limit=limit).get("contacts", [])
     db = get_sync_db()
     by_chat: dict[tuple[int, bool], dict] = {}
 

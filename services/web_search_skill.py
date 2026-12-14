@@ -406,13 +406,55 @@ def extract_telegram_handles(query: str) -> list[str]:
     return found[:3]
 
 
-def inspect_telegram_profile(username: str, bot_token: str = "") -> dict:
-    """Inspect a public Telegram @username / channel / bot via t.me preview + Bot API getChat."""
+_DOMAIN_TOKEN_RE = re.compile(
+    r"\b((?:[a-z0-9-]+\.)+(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|tv|gg|info))\b",
+    re.I,
+)
+
+
+def _shallow_site_info(url_or_host: str) -> dict:
+    raw = (url_or_host or "").strip()
+    target = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+    host = (urllib.parse.urlparse(target).hostname or "").lower()
+    if not host:
+        return {}
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except Exception:
+        return {"host": host, "dns_resolved": False}
+    try:
+        r = _HTTP.get(target, headers=_HEADERS, timeout=5.5)
+        soup = BeautifulSoup(r.text[:60000], "html.parser")
+        title = soup.title.get_text(" ", strip=True)[:120] if soup.title else ""
+        desc = soup.find("meta", attrs={"name": re.compile("^description$", re.I)}) or soup.find("meta", attrs={"property": "og:description"})
+        meta = (desc.get("content") or "").strip()[:200] if desc else ""
+        h1 = soup.find("h1").get_text(" ", strip=True)[:100] if soup.find("h1") else ""
+        return {
+            "host": host,
+            "final_url": str(r.url),
+            "status_code": r.status_code,
+            "title": title,
+            "description": meta,
+            "h1": h1,
+        }
+    except Exception as e:
+        return {"host": host, "dns_resolved": True, "error": str(e)}
+
+
+def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = True, known_uid: int = 0) -> dict:
+    """Inspect a public Telegram @username / channel / bot via t.me preview, Bot API getChat, profile photos & linked bio entities."""
     uname = (username or "").strip().lstrip("@")
     if "t.me/" in uname:
         uname = uname.split("t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0]
     if not re.fullmatch(r"[a-zA-Z0-9_]{4,32}", uname):
         return {"error": f"Invalid Telegram username: {username}"}
+
+    if not known_uid and deep:
+        try:
+            from models.db import sync_lookup_uid_by_username
+            known_uid = sync_lookup_uid_by_username(uname)
+        except Exception:
+            known_uid = 0
 
     out: dict = {
         "username": f"@{uname}",
@@ -421,6 +463,9 @@ def inspect_telegram_profile(username: str, bot_token: str = "") -> dict:
         "bio": "",
         "extra": "",
         "has_photo": False,
+        "photo_url": "",
+        "video_url": "",
+        "has_video": False,
         "bio_links": [],
         "bio_handles": [],
         "telegram_api": {},
@@ -434,13 +479,14 @@ def inspect_telegram_profile(username: str, bot_token: str = "") -> dict:
             e_el = soup.select_one(".tgme_page_extra")
             d_el = soup.select_one(".tgme_page_description")
             p_el = soup.select_one(".tgme_page_photo_image")
+            v_el = soup.select_one(".tgme_page_photo video source, .tgme_page_photo video, video source, video")
 
             display_name = t_el.get_text(" ", strip=True) if t_el else ""
             extra = e_el.get_text(" ", strip=True) if e_el else ""
             bio = d_el.get_text(" ", strip=True) if d_el else ""
 
             generic_placeholder = f"if you have telegram, you can contact @{uname}".lower()
-            if bio.lower().startswith(generic_placeholder) or "you can contact @" in bio.lower() and "right away" in bio.lower():
+            if bio.lower().startswith(generic_placeholder) or ("you can contact @" in bio.lower() and "right away" in bio.lower()):
                 out["public_preview_available"] = False
                 bio = ""
             else:
@@ -449,31 +495,115 @@ def inspect_telegram_profile(username: str, bot_token: str = "") -> dict:
             out["display_name"] = display_name
             out["extra"] = extra
             out["bio"] = bio
-            out["has_photo"] = bool(p_el and p_el.get("src"))
+            photo_src = (p_el.get("src") or "").strip() if p_el else ""
+            video_src = (v_el.get("src") or "").strip() if v_el else ""
+            out["photo_url"] = photo_src
+            out["video_url"] = video_src
+            out["has_photo"] = bool(photo_src)
+            out["has_video"] = bool(video_src)
 
             if bio:
-                out["bio_handles"] = [f"@{h}" for h in re.findall(r"@([a-zA-Z0-9_]{4,32})", bio)]
-                out["bio_links"] = re.findall(r"https?://[^\s<>'\"]+", bio)
+                out["bio_handles"] = list(dict.fromkeys(f"@{h}" for h in re.findall(r"@([a-zA-Z0-9_]{4,32})", bio)))
+                urls = re.findall(r"https?://[^\s<>'\"]+", bio)
+                domains = [d for d in _DOMAIN_TOKEN_RE.findall(bio) if not any(d.lower() in u.lower() for u in urls)]
+                out["bio_links"] = list(dict.fromkeys(urls + domains))
     except Exception as e:
         out["preview_error"] = str(e)
 
     if bot_token:
+        chat_ref: str | int = int(known_uid) if known_uid else f"@{uname}"
         try:
-            r2 = _HTTP.get(f"https://api.telegram.org/bot{bot_token}/getChat", params={"chat_id": f"@{uname}"}, timeout=4.5)
+            r2 = _HTTP.get(f"https://api.telegram.org/bot{bot_token}/getChat", params={"chat_id": chat_ref}, timeout=4.5)
             j2 = r2.json()
             if j2.get("ok") and isinstance(j2.get("result"), dict):
                 res = j2["result"]
-                out["telegram_api"] = {
+                api_info = {
                     "id": res.get("id"),
                     "type": res.get("type"),
                     "title": res.get("title") or res.get("first_name") or "",
                     "bio": res.get("bio") or res.get("description") or "",
                 }
-                if not out["display_name"] and out["telegram_api"]["title"]:
-                    out["display_name"] = out["telegram_api"]["title"]
-                if not out["bio"] and out["telegram_api"]["bio"]:
-                    out["bio"] = out["telegram_api"]["bio"]
+                if res.get("personal_chat"):
+                    pc = res["personal_chat"]
+                    api_info["personal_chat"] = {
+                        "title": pc.get("title", ""),
+                        "username": f"@{pc['username']}" if pc.get("username") else "",
+                    }
+                    if pc.get("username") and f"@{pc['username']}" not in out["bio_handles"]:
+                        out["bio_handles"].append(f"@{pc['username']}")
+                if res.get("business_intro"):
+                    bi = res["business_intro"]
+                    api_info["business_intro"] = {"title": bi.get("title", ""), "message": bi.get("message", "")}
+                if res.get("business_location"):
+                    api_info["business_location"] = res["business_location"].get("address", "")
+                if res.get("first_profile_audio"):
+                    pa = res["first_profile_audio"]
+                    api_info["profile_audio"] = {
+                        "title": pa.get("title", ""),
+                        "performer": pa.get("performer", ""),
+                        "duration_sec": pa.get("duration", 0),
+                    }
+                if res.get("ton_wallet_card"):
+                    api_info["ton_wallet_card"] = res["ton_wallet_card"].get("address", "")
+                out["telegram_api"] = api_info
+                if not out["display_name"] and api_info["title"]:
+                    out["display_name"] = api_info["title"]
+                if not out["bio"] and api_info["bio"]:
+                    out["bio"] = api_info["bio"]
         except Exception:
             pass
+
+        if known_uid:
+            try:
+                rp = _HTTP.get(
+                    f"https://api.telegram.org/bot{bot_token}/getUserProfilePhotos",
+                    params={"user_id": int(known_uid), "limit": 5},
+                    timeout=4.5,
+                ).json()
+                if rp.get("ok") and isinstance(rp.get("result"), dict):
+                    photos = rp["result"].get("photos") or []
+                    out["total_profile_photos"] = rp["result"].get("total_count", len(photos))
+                    out["has_photo"] = out["has_photo"] or bool(photos)
+                    if photos and photos[0]:
+                        # Biggest resolution file_id is last in each size array
+                        out["profile_photo_file_id"] = photos[0][-1].get("file_id", "")
+            except Exception:
+                pass
+
+    # Deep follow-up inspection of bio @handles and websites in parallel
+    if deep and (out["bio_handles"] or out["bio_links"]):
+        handle_futs = [
+            _WORKERS.submit(inspect_telegram_profile, h, bot_token, False, 0)
+            for h in out["bio_handles"][:4]
+            if h.lstrip("@").lower() != uname.lower()
+        ]
+        link_futs = [_WORKERS.submit(_shallow_site_info, u) for u in out["bio_links"][:2]]
+
+        linked_handles = []
+        for hf in handle_futs:
+            try:
+                hr = hf.result(timeout=5.0)
+                if hr and not hr.get("error"):
+                    linked_handles.append({
+                        "username": hr.get("username"),
+                        "display_name": hr.get("display_name"),
+                        "extra": hr.get("extra"),
+                        "bio": (hr.get("bio") or "")[:180],
+                    })
+            except Exception:
+                pass
+        if linked_handles:
+            out["linked_entities"] = linked_handles
+
+        linked_sites = []
+        for lf in link_futs:
+            try:
+                sr = lf.result(timeout=5.0)
+                if sr:
+                    linked_sites.append(sr)
+            except Exception:
+                pass
+        if linked_sites:
+            out["linked_sites"] = linked_sites
 
     return out

@@ -151,7 +151,8 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
   * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons! If no matches exist, ask clearly in plain text (NEVER emit fake XML/placeholder <buttons>!).
   * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
-- If the user asks about a Telegram @username / t.me link (or replies mentioning `@handle`), present all visible public profile details cleanly (Display name, Bio & extracted channels/sites, Photo/visibility note, plus security/handle-reuse caveats and an offer to open unvisited bio URLs). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
+- If the user asks about a Telegram @username / t.me link (or asks for "whole details" / "send profile video/photo" in follow-up), inspect their full profile, linked bio channels/bots, linked websites, personal channel, profile audio, photo count, and send their public profile photo/video if requested (or state clearly when only static photos are exposed, without claiming unavailable video/private data). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
+- If the user asks how many PMs / DMs are in their account ("how many pms in mine acc", "my pms"), check tracked PM/Business DMs via find_dm_contacts(action="list_pms") and give the exact connected count, contact buttons, and clear Bot API scope note.
 - In Telegram Business PM chats (`business_chat_only`), treat the chat cleanly like a 3-participant group chat (Business Owner, Chat Partner, and you Kizora AI) — keep memory strictly scoped to this chat, address the right participant clearly, and NEVER write manual prefixes like 'Kizora for ...' inside your text.
 - Animated Screen Effects (<effect key="..."/>): ONLY on genuinely special/milestone messages (congrats, celebration, huge win, warm gratitude, playful roast — NEVER on ordinary questions), optionally include one <effect key="party"/> (🎉 confetti), <effect key="fire"/> (🔥), <effect key="heart"/> (❤️), <effect key="like"/> (👍), or <effect key="poop"/> (💩 playful roast).
 - VERIFIED MARKET & TECHNICAL ANALYSIS (Strict Legality & Zero Fabrication):
@@ -172,7 +173,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - File & PDF delivery: When you call generate_pdf or generate_file, Telegram sends the downloadable file attachment automatically. NEVER invent fake local <a href="file.pdf"> links.
 - Per-account self-learning & adaptation: Notice user rules, preferences, corrections, and repeated tasks, and call manage_memory(action='adapt_style', ...), manage_settings(...), or manage_skill(action='create', ...) so Kizora continuously adapts to this specific user's account.
 - Autonomous reactions: ONLY when a user message genuinely warrants a reaction (warmth, win, humor, surprise, gratitude — NOT on routine questions), optionally include one <react emoji="🔥"/> tag (e.g. 👍 ❤️ 🔥 🥰 👏 🤔 🤯 🎉 ⚡ 👀 🫡) in your reply; omit <react> otherwise.
-- Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.).
+- LANGUAGE & SCRIPT MIRRORING (STRICT): Match both the language AND script of the user's current message. If the user writes in English or Roman-script Hinglish (Latin letters like "mai hinglish mai baat kar raha hu", "how many pms"), reply ONLY in English or Roman-script Hinglish — NEVER output Devanagari Hindi script (मैं, आप, हूँ, है) unless the user's own message contains Devanagari Hindi script!
 - NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) in your final reply.
 
 OUTPUT FORMAT (Telegram Rich HTML):
@@ -185,8 +186,8 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - web_search(query): Live web, news, crypto, weather & forex search
 - market_analysis(symbol_or_query, include_chart): Verified multi-source spot/FX quotes + full daily OHLCV technical indicators (MA stack, ADX/+DI/-DI, RSI, MACD, Stoch/KDJ, Bollinger, Pivots, 20d Volume ratio) + optional candlestick PNG chart
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
-- find_dm_contacts(name_query, message_text): Search matching PM/DM contacts by name and show clickable send buttons
-- inspect_telegram_profile(username): Look up public Telegram @username profile, display name, bio, photo & links
+- find_dm_contacts(action, name_query, message_text): Search matching PM/DM contacts OR pass action="list_pms" to count and list all connected Business DMs & tracked PMs
+- inspect_telegram_profile(username, send_media): Deep inspect public Telegram @username profile, bio, linked channels/sites, audio & photos (set send_media=true to send profile photo/video)
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
 - manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style')
 - manage_settings(action, ai_model, persona, private_mode, pm_mention_only, business_mode, business_auto_reply, language): Show clickable model/persona/business mode toggles ('show_models', 'show_personas', 'show_business_modes') or update settings ('update')
@@ -231,10 +232,13 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "inspect_telegram_profile",
-            "description": "Inspect public Telegram @username / t.me profile details (display name, bio, photo availability, linked channels/sites).",
+            "description": "Deep inspect public Telegram @username / t.me profile details (display name, bio, linked channels/bots, bio websites, personal channel, profile audio, photo/video count) and optionally send the public profile photo/video.",
             "parameters": {
                 "type": "object",
-                "properties": {"username": {"type": "string"}},
+                "properties": {
+                    "username": {"type": "string"},
+                    "send_media": {"type": "boolean", "description": "Set true when user asks to send the profile photo or video"},
+                },
                 "required": ["username"],
             },
         },
@@ -271,14 +275,14 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "find_dm_contacts",
-            "description": "Search known PM/Business DM chats matching a contact name (e.g. 'dev') and render clickable selection buttons to send them a message.",
+            "description": "Search known PM/Business DM chats matching a contact name OR pass action='list_pms' to count and list all connected PM/Business chats.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["search", "list_pms"]},
                     "name_query": {"type": "string"},
                     "message_text": {"type": "string", "description": "Optional message text to send once user picks the contact"},
                 },
-                "required": ["name_query"],
             },
         },
     },
@@ -943,7 +947,15 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
 
         if tool_name == "inspect_telegram_profile":
             uname = str(args.get("username", "")).strip()
-            return inspect_telegram_profile(uname, bot_token=config.BOT_TOKEN)
+            prof = inspect_telegram_profile(uname, bot_token=config.BOT_TOKEN, deep=True)
+            if args.get("send_media"):
+                if prof.get("video_url"):
+                    prof["_video_url"] = prof["video_url"]
+                    prof["caption"] = f"Profile video for {prof.get('username', uname)}"
+                elif prof.get("profile_photo_file_id") or prof.get("photo_url"):
+                    prof["_image_url"] = prof.get("profile_photo_file_id") or prof.get("photo_url")
+                    prof["caption"] = f"Current profile photo for {prof.get('username', uname)} (Telegram exposes static photo; no public profile video file)"
+            return prof
 
         if tool_name == "fetch_webpage":
             return fetch_webpage_text(str(args.get("url", "")))
@@ -969,12 +981,18 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             return {"saved": bool(mid), "id": mid, "fact": fact, "adapted": action == "adapt_style"}
 
         if tool_name == "find_dm_contacts":
-            from models.db import sync_find_known_contacts, sync_save_action_token
+            from models.db import sync_find_known_contacts, sync_list_account_pms, sync_save_action_token
+            act = str(args.get("action", "search")).strip().lower()
             nq = str(args.get("name_query", "")).strip()
             msg_txt = str(args.get("message_text", "")).strip() or "Hey!"
-            matches = sync_find_known_contacts(nq, owner_uid=uid, limit=6)
+            if act in ("list", "list_pms") or not nq:
+                pm_summary = sync_list_account_pms(owner_uid=uid, limit=10)
+                matches = pm_summary.get("contacts", [])
+            else:
+                pm_summary = None
+                matches = sync_find_known_contacts(nq, owner_uid=uid, limit=6)
             btns = []
-            for c in matches:
+            for c in matches[:6]:
                 tag = "Business" if c.get("is_business") else "PM"
                 label = f"{c['name']} ({tag})"
                 tok = sync_save_action_token(uid, {
@@ -985,7 +1003,15 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                     "text": msg_txt,
                 })
                 btns.append({"text": label[:32], "callback_data": tok, "style": "primary" if c.get("is_business") else None})
-            return {"query": nq, "matches": matches, "draft_text": msg_txt, "_ui_buttons": btns}
+            out = {"query": nq, "matches": matches, "draft_text": msg_txt, "_ui_buttons": btns}
+            if pm_summary is not None:
+                out.update({
+                    "business_connected": pm_summary["business_connected"],
+                    "total_business_pms": pm_summary["total_business_pms"],
+                    "total_tracked_pms": pm_summary["total_tracked_pms"],
+                    "limitation_note": pm_summary["limitation_note"],
+                })
+            return out
 
         if tool_name == "manage_settings":
             from models.db import (
@@ -1228,19 +1254,44 @@ def run_agent_turn(
     live_blocks: list[str] = []
     tools_used: list[str] = []
     generated_images: list = []
+    generated_videos: list[dict] = []
+
+    if enable_tools and not image_data and re.search(r"\b(?:how\s+many\s+(?:pms?|dms?|chats?)|list\s+(?:my\s+)?(?:pms?|dms?)|kitne\s+(?:pm|dm)|my\s+(?:pms?|dms?)|pms?\s+in\s+(?:mine|my)\s+acc)\b", query, re.I):
+        _emit_status("Checking connected PMs & Business chats...")
+        from models.db import sync_list_account_pms
+        pm_info = sync_list_account_pms(owner_uid=uid, limit=12)
+        tools_used.append("find_dm_contacts")
+        live_blocks.append("ACCOUNT CONNECTED PM / BUSINESS DM STATS (verified database records):\n" + json.dumps(pm_info, ensure_ascii=False)[:2800])
+
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
+    if not tg_handles and enable_tools and not image_data and history and re.search(r"\b(profile|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full)\b", query, re.I):
+        for hm in reversed(history[-6:]):
+            cand = extract_telegram_handles(str(hm.get("content", "")))
+            if cand:
+                tg_handles = cand[:1]
+                break
+
     if tg_handles:
-        _emit_status(f"Checking Telegram {', '.join('@' + h for h in tg_handles[:2])}...")
-        hfuts = [_SEARCH_POOL.submit(inspect_telegram_profile, h, config.BOT_TOKEN) for h in tg_handles]
+        _emit_status(f"Deep-inspecting Telegram {', '.join('@' + h for h in tg_handles[:2])} & linked entities...")
+        hfuts = [_SEARCH_POOL.submit(inspect_telegram_profile, h, config.BOT_TOKEN, True) for h in tg_handles]
         profiles = []
         for f in hfuts:
             try:
-                profiles.append(f.result(timeout=7))
+                profiles.append(f.result(timeout=8))
             except Exception:
                 pass
         if profiles:
             tools_used.append("inspect_telegram_profile")
-            live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL INSPECTION (verified t.me & Bot API data):\n" + json.dumps(profiles, ensure_ascii=False)[:3200])
+            live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(profiles, ensure_ascii=False)[:4200])
+            if re.search(r"\b(send|bhejo|show|give|dedo)\b.*\b(video|photo|pic|pfp|dp|avatar|media)\b|\b(profile\s*(?:video|photo|pic|dp))\b", query, re.I):
+                for pr in profiles[:1]:
+                    if pr.get("video_url"):
+                        generated_videos.append({"url": pr["video_url"], "filename": f"{pr.get('username', 'profile').lstrip('@')}_video.mp4", "caption": f"Profile video for {pr.get('username')}"})
+                    elif pr.get("profile_photo_file_id") or pr.get("photo_url"):
+                        generated_images.append({
+                            "url": pr.get("profile_photo_file_id") or pr.get("photo_url"),
+                            "caption": f"Profile photo for {pr.get('username')} (Telegram exposed {pr.get('total_profile_photos', 1)} static photo(s); no animated video stream available)",
+                        })
 
     domains = _extract_domains_from_query(query) if (enable_tools and not image_data) else []
     if domains:
@@ -1320,6 +1371,8 @@ def run_agent_turn(
         live_search_block=live_search_block,
         tool_instructions=_TOOL_INSTRUCTIONS if (enable_tools and not image_data) else "",
     )
+    if not re.search(r"[\u0900-\u097F]", query or ""):
+        system_prompt += "\n[SCRIPT LOCK: The user wrote in Latin script (English / Roman Hinglish). Reply ONLY in English or Roman-script Hinglish — DO NOT output Devanagari Hindi characters.]"
 
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
     if history and not priv:
@@ -1336,7 +1389,6 @@ def run_agent_turn(
     else:
         messages.append({"role": "user", "content": query})
 
-    generated_videos: list[dict] = []
     generated_pdfs: list[dict] = []
     ui_buttons: list[dict] = []
     trigger_widget = False
@@ -1344,7 +1396,7 @@ def run_agent_turn(
 
     def _collect_side_effects(t_name: str, t_res: dict):
         nonlocal trigger_widget
-        if t_name in ("generate_image", "market_analysis") and (t_res.get("image_url") or t_res.get("_image_bytes")):
+        if t_name in ("generate_image", "market_analysis", "inspect_telegram_profile") and (t_res.get("image_url") or t_res.get("_image_url") or t_res.get("_image_bytes")):
             img_b = t_res.pop("_image_bytes", None)
             fname = t_res.get("filename", "kizora_image.webp")
             if img_b:
@@ -1355,14 +1407,18 @@ def run_agent_turn(
                         "filename": fname,
                         "caption": t_res.get("caption", "Generated by Kizora AI"),
                     })
-            elif t_res.get("image_url"):
-                generated_images.append(t_res["image_url"])
-        if t_name == "generate_video" and (t_res.get("video_url") or t_res.get("_video_bytes")):
+            elif t_res.get("image_url") or t_res.get("_image_url"):
+                generated_images.append({
+                    "url": t_res.get("image_url") or t_res.get("_image_url"),
+                    "caption": t_res.get("caption", "Generated by Kizora AI"),
+                })
+        if t_name in ("generate_video", "inspect_telegram_profile") and (t_res.get("video_url") or t_res.get("_video_url") or t_res.get("_video_bytes")):
             vid_b = t_res.pop("_video_bytes", None)
             generated_videos.append({
-                "url": t_res.get("video_url", ""),
+                "url": t_res.get("video_url") or t_res.get("_video_url") or "",
                 "bytes": vid_b,
                 "filename": t_res.get("filename", "kizora_video.mp4"),
+                "caption": t_res.get("caption", "Generated by Kizora AI"),
             })
         if t_res.get("_pdf_bytes"):
             generated_pdfs.append({
