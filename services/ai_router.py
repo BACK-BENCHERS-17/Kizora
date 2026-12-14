@@ -165,7 +165,9 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
     6) Strict honesty: NEVER fabricate numbers, private broker perp figures (funding/OI/leverage), or unavailable stats — clearly disclose what could not be pulled if an exchange/account is not connected.
   * When an analytic chart PNG is generated automatically for chart queries, avoid inventing image URLs (Telegram delivers the chart image automatically).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
-- Emoji hygiene (STRICT): NEVER start your reply with a standalone emoji or <tg-emoji> icon line. Keep body text clean; use 0–2 normal inline emojis ONLY if genuinely helpful.
+- Emoji hygiene & Animated Custom Emojis: NEVER put a bare orphan emoji line by itself at the top. Instead, integrate Kizora's animated Telegram custom emojis cleanly INSIDE headings, status callouts, and summaries using <tg-emoji emoji-id="ID">fallback</tg-emoji>:
+  * sparkle/hero: 6125069714277278817 (✨), search/OSINT: 6125333674377356258 (🔍), web/DNS: 6125058354088781157 (🌐), brain/analysis: 6122879203646907643 (🧠), code: 6125452408748254251 (💻), fast/bolt: 6124946122298368905 (⚡), check: 5537346136089559052 (✅), wallet/TON: 5537207975581581325 (💎).
+  * Example rich heading: <h3><tg-emoji emoji-id="6125069714277278817">✨</tg-emoji> Profile Breakdown</h3>.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
@@ -176,8 +178,9 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - LANGUAGE & SCRIPT MIRRORING (STRICT): Match both the language AND script of the user's current message. If the user writes in English or Roman-script Hinglish (Latin letters like "mai hinglish mai baat kar raha hu", "how many pms"), reply ONLY in English or Roman-script Hinglish — NEVER output Devanagari Hindi script (मैं, आप, हूँ, है) unless the user's own message contains Devanagari Hindi script!
 - NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) in your final reply.
 
-OUTPUT FORMAT (Telegram Rich HTML):
+OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — ALWAYS visually structured, NEVER flat plain text):
 - Reply ONLY in clean Telegram Rich HTML.
+- Use rich visual layout whenever helpful: <h3><tg-emoji emoji-id="...">✨</tg-emoji> Title</h3> headings, <table bordered striped><tr><th>...</th></tr>...</table> for structured profiles/PMs/technicals/comparisons, <details><summary>...</summary>...</details> or <blockquote expandable> for secondary details/sources, <ul><li> bullets, and a concise <footer>...</footer> note.
 - Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
 - NEVER use Markdown (**, ##, ```).
 - Cite live web sources using clean <a href="https://...">source</a> links."""
@@ -816,6 +819,42 @@ def _call_pollinations_text(messages: list[dict], model: str = "openai") -> Opti
     return None
 
 
+def _shrink_messages_for_413(messages: list[dict]) -> list[dict]:
+    """Compact system/history messages so Groq/Pollinations never fail with 413 Payload Too Large."""
+    if not messages:
+        return messages
+    sys_msg = dict(messages[0])
+    sc = str(sys_msg.get("content") or "")
+    if len(sc) > 5200:
+        sys_msg["content"] = sc[:5200] + "\n[truncated for length]"
+    tail = []
+    for m in messages[-5:]:
+        if m is messages[0]:
+            continue
+        mc = m.get("content")
+        if isinstance(mc, str) and len(mc) > 1600:
+            mc = mc[:1600] + "..."
+        tail.append({**m, "content": mc})
+    return [sys_msg] + tail
+
+
+def _compact_history_turns(history: list, max_turns: int = 8, max_chars: int = 420) -> list[dict]:
+    out = []
+    for hm in (history or [])[-max_turns:]:
+        role = hm.get("role") or "user"
+        txt = hm.get("content") or ""
+        if isinstance(txt, str):
+            clean = re.sub(r"<[^>]+>", " ", txt)
+            clean = re.sub(r"\s+", " ", clean).strip()
+            if len(clean) > max_chars:
+                clean = clean[:max_chars] + "..."
+            if clean:
+                out.append({"role": role, "content": clean})
+        else:
+            out.append({"role": role, "content": txt})
+    return out
+
+
 def call_llm_message(
     messages: list[dict],
     model_key: str = "auto:smart",
@@ -840,11 +879,12 @@ def call_llm_message(
         if keys:
             start_idx = random.randrange(len(keys))
             ordered = keys[start_idx:] + keys[:start_idx]
+            cur_msgs = messages
             for key in ordered[:3]:
                 msg, code = _call_openai_compat(
                     GROQ_CHAT_URL,
                     groq_model,
-                    messages,
+                    cur_msgs,
                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                     tools=tools,
                     timeout=14,
@@ -852,6 +892,19 @@ def call_llm_message(
                 )
                 if msg:
                     return msg, display_label
+                if code == 413:
+                    cur_msgs = _shrink_messages_for_413(cur_msgs)
+                    msg2, code2 = _call_openai_compat(
+                        GROQ_CHAT_URL,
+                        groq_model,
+                        cur_msgs,
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                        tools=tools,
+                        timeout=14,
+                        extra_body={"reasoning_effort": "low"},
+                    )
+                    if msg2:
+                        return msg2, display_label
                 if code in (400, 401, 403):
                     _BAD_GROQ_KEYS.add(key)
 
@@ -873,17 +926,18 @@ def call_llm_message(
 
     # Keyless OpenAI-compatible free pool: Pollinations (openai-fast / openai) + OVH AI Endpoints
     if not has_image:
+        compact_msgs = _shrink_messages_for_413(messages)
         for p_model in ("openai-fast", spec["pollinations"]):
-            msg = _call_pollinations_openai(messages, model=p_model, tools=tools)
+            msg = _call_pollinations_openai(compact_msgs, model=p_model, tools=tools)
             if msg:
                 return msg, display_label
-        msg = _call_ovh_anonymous(messages, model_key=model_key, tools=tools)
+        msg = _call_ovh_anonymous(compact_msgs, model_key=model_key, tools=tools)
         if msg:
             return msg, display_label
-        dev_txt = _call_devtoolbox_text(messages)
+        dev_txt = _call_devtoolbox_text(compact_msgs)
         if dev_txt:
             return {"role": "assistant", "content": dev_txt}, display_label
-        horde_txt = _call_aihorde_text(messages)
+        horde_txt = _call_aihorde_text(compact_msgs)
         if horde_txt:
             return {"role": "assistant", "content": horde_txt}, display_label
 
@@ -955,6 +1009,10 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 elif prof.get("profile_photo_file_id") or prof.get("photo_url"):
                     prof["_image_url"] = prof.get("profile_photo_file_id") or prof.get("photo_url")
                     prof["caption"] = f"Current profile photo for {prof.get('username', uname)} (Telegram exposes static photo; no public profile video file)"
+            if prof.get("photo_url"):
+                prof["photo_url"] = "[available]"
+            if prof.get("profile_photo_file_id"):
+                prof["profile_photo_file_id"] = "[file_id_available]"
             return prof
 
         if tool_name == "fetch_webpage":
@@ -1282,7 +1340,16 @@ def run_agent_turn(
                 pass
         if profiles:
             tools_used.append("inspect_telegram_profile")
-            live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(profiles, ensure_ascii=False)[:4200])
+            # Strip oversized cdn5 photo_url strings from prompt JSON to avoid LLM token bloat
+            slim_profiles = []
+            for pr in profiles:
+                cp = dict(pr)
+                if cp.get("photo_url"):
+                    cp["photo_url"] = "[available]"
+                if cp.get("profile_photo_file_id"):
+                    cp["profile_photo_file_id"] = "[file_id_available]"
+                slim_profiles.append(cp)
+            live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(slim_profiles, ensure_ascii=False)[:3200])
             if re.search(r"\b(send|bhejo|show|give|dedo)\b.*\b(video|photo|pic|pfp|dp|avatar|media)\b|\b(profile\s*(?:video|photo|pic|dp))\b", query, re.I):
                 for pr in profiles[:1]:
                     if pr.get("video_url"):
@@ -1376,7 +1443,7 @@ def run_agent_turn(
 
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
     if history and not priv:
-        messages.extend(history)
+        messages.extend(_compact_history_turns(history))
 
     if image_data:
         messages.append({

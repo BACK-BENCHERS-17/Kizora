@@ -127,11 +127,21 @@ def to_classic_html(rich_html: str) -> str:
     s = _TG_THINK_RE.sub("", s)
     s = re.sub(r"<h[1-6][^>]*>(.*?)</h[1-6]>", r"\n<b>\1</b>\n", s, flags=re.S | re.I)
     s = re.sub(r"<footer[^>]*>(.*?)</footer>", r"\n<i>\1</i>", s, flags=re.S | re.I)
-    s = re.sub(r"<summary[^>]*>(.*?)</summary>", r"<b>\1</b>\n", s, flags=re.S | re.I)
+    s = re.sub(r"<summary[^>]*>(.*?)</summary>", r"\n<b>\1</b>\n", s, flags=re.S | re.I)
     s = re.sub(r"</?details[^>]*>", "", s, flags=re.I)
     s = re.sub(r"<hr\s*/?>", "\n━━━━━━━━━━━━\n", s, flags=re.I)
-    s = re.sub(r"</?(p|div|ul|ol|table|thead|tbody|tr)[^>]*>", "\n", s, flags=re.I)
-    s = re.sub(r"<t[hd][^>]*>(.*?)</t[hd]>", r"\1  ", s, flags=re.S | re.I)
+
+    def _fmt_row(m):
+        cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", m.group(1), flags=re.S | re.I)
+        cleaned = [re.sub(r"\s+", " ", c).strip() for c in cells if c.strip()]
+        if not cleaned:
+            return ""
+        if len(cleaned) == 2:
+            return f"• <b>{cleaned[0]}</b>: {cleaned[1]}\n"
+        return "• " + " | ".join(cleaned) + "\n"
+
+    s = re.sub(r"<tr[^>]*>(.*?)</tr>", _fmt_row, s, flags=re.S | re.I)
+    s = re.sub(r"</?(p|div|ul|ol|table|thead|tbody)[^>]*>", "\n", s, flags=re.I)
     s = re.sub(r"<li[^>]*>", "• ", s, flags=re.I)
     s = re.sub(r"</li>", "\n", s, flags=re.I)
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
@@ -376,7 +386,7 @@ def send_rich(
 ):
     """Send Bot API 10.x Rich Message with one-shot custom-emoji caching, topic & animated effect support."""
     global _CUSTOM_EMOJI_SUPPORTED
-    rich_html = sanitize_rich_html(text)
+    rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
     if _CUSTOM_EMOJI_SUPPORTED is False:
         rich_html = strip_tg_emoji(rich_html)
 
@@ -457,9 +467,10 @@ def edit_rich(
     text: str,
     reply_markup=None,
     business_connection_id: str = None,
+    force_rich_only: bool = False,
 ):
     global _CUSTOM_EMOJI_SUPPORTED
-    rich_html = sanitize_rich_html(text)
+    rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
     if _CUSTOM_EMOJI_SUPPORTED is False:
         rich_html = strip_tg_emoji(rich_html)
 
@@ -491,6 +502,20 @@ def edit_rich(
         res2 = _api_call("editMessageText", payload)
         if res2.get("ok") or "message is not modified" in (res2.get("description") or "").lower():
             return _DictMsg(res2.get("result", {})) if isinstance(res2.get("result"), dict) else True
+        desc = (res2.get("description") or "").lower()
+
+    if "style" in desc or "button" in desc:
+        if mk:
+            for row in payload.get("reply_markup", {}).get("inline_keyboard", []):
+                for b in row:
+                    b.pop("style", None)
+                    b.pop("icon_custom_emoji_id", None)
+        res3 = _api_call("editMessageText", payload)
+        if res3.get("ok") or "message is not modified" in (res3.get("description") or "").lower():
+            return _DictMsg(res3.get("result", {})) if isinstance(res3.get("result"), dict) else True
+
+    if force_rich_only:
+        return None
 
     classic = strip_tg_emoji(to_classic_html(rich_html))[:4096]
     classic_payload: dict = {
@@ -795,7 +820,7 @@ class AnimatedThinkingCard:
         elapsed = max(1, int(time.time() - self._started_at))
         icon = pe(self.icon_key or "think", "⚙️")
         if not self._stages:
-            return f"<tg-thinking>{icon} <i>Thinking... ({elapsed}s)</i></tg-thinking>"
+            return f"{icon} <i>Thinking... ({elapsed}s)</i>"
 
         completed = self._stages[:-1][-3:]
         active = self._stages[-1]
@@ -809,7 +834,7 @@ class AnimatedThinkingCard:
         else:
             parts.append(f"› {active_clean} ({elapsed}s)")
         trail = " ".join(parts)
-        return f"<tg-thinking>{icon} <i>{trail}</i></tg-thinking>"
+        return f"{icon} <i>{trail}</i>"
 
     def _edit_thinking_now(self, force: bool = False):
         with self._lock:
@@ -829,6 +854,7 @@ class AnimatedThinkingCard:
             self._msg_id,
             html_body,
             business_connection_id=self.business_connection_id,
+            force_rich_only=True,
         )
 
     def _ticker_loop(self):
@@ -915,9 +941,12 @@ class AnimatedThinkingCard:
                 full_text,
                 reply_markup=reply_markup,
                 business_connection_id=self.business_connection_id,
+                force_rich_only=True,
             )
             if edited:
                 return
+            if not self.business_connection_id and int(self.chat_id or 0) > 0:
+                _api_call("deleteMessage", {"chat_id": self.chat_id, "message_id": msg_id})
 
         send_rich(
             self.bot,

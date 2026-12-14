@@ -920,3 +920,30 @@ def test_thinking_in_place_edit_and_market_technicals():
     assert pm_stats["business_connected"] is True
     assert pm_stats["total_business_pms"] >= 1
 
+    # Rich HTML preservation: <tg-thinking> stripped from sendRichMessage, force_rich_only fallback keeps rich via delete+sendRichMessage
+    from services.ai_router import _compact_history_turns, _shrink_messages_for_413
+    from services.tg_ui import send_rich
+    rich_calls = []
+    def _fake_rich_then_fail_edit(method, payload):
+        rich_calls.append((method, dict(payload)))
+        if method == "sendRichMessage":
+            return {"ok": True, "result": {"message_id": 950}}
+        if method == "editMessageText":
+            return {"ok": False, "description": "Bad Request: rich edit unsupported"}
+        return {"ok": True}
+
+    with patch("services.tg_ui._api_call", side_effect=_fake_rich_then_fail_edit):
+        c2 = AnimatedThinkingCard(None, 8063, reply_to=77, enabled=True)
+        c2.start("Checking @d3vsx...")
+        assert "<tg-thinking>" not in rich_calls[0][1]["rich_message"]["html"]
+        c2.stream_finish("<h3><tg-emoji emoji-id=\"6125069714277278817\">✨</tg-emoji> Result</h3><table bordered striped><tr><th>K</th><td>V</td></tr></table>")
+
+    assert any(m == "deleteMessage" for m, _ in rich_calls)
+    assert rich_calls[-1][0] == "sendRichMessage"
+    assert "<table bordered striped>" in rich_calls[-1][1]["rich_message"]["html"]
+
+    comp = _compact_history_turns([{"role": "assistant", "content": "<table bordered striped><tr><td>" + ("x" * 900) + "</td></tr></table>"}])
+    assert len(comp) == 1 and len(comp[0]["content"]) < 450 and "<table" not in comp[0]["content"]
+    shrunk = _shrink_messages_for_413([{"role": "system", "content": "S" * 6000}] + [{"role": "user", "content": "u"}] * 7)
+    assert len(shrunk) <= 6 and len(shrunk[0]["content"]) < 5300
+
