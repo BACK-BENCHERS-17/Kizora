@@ -123,9 +123,25 @@ async def telegram_webhook(
     raw_bytes = await request.body()
     if not raw_bytes:
         return {"ok": True}
+    import json as _json
     import telebot
+    raw_text = raw_bytes.decode("utf-8")
     bot_mod = _get_bot_module()
-    update = telebot.types.Update.de_json(raw_bytes.decode("utf-8"))
+    try:
+        payload_dict = _json.loads(raw_text)
+    except Exception:
+        payload_dict = {}
+    upd_id = payload_dict.get("update_id") if isinstance(payload_dict, dict) else None
+    if isinstance(payload_dict, dict) and payload_dict.get("guest_message") and upd_id:
+        from models.db import sync_claim_webhook_update
+        if not sync_claim_webhook_update(upd_id):
+            return {"ok": True, "dedup": True}
+        try:
+            await asyncio.to_thread(bot_mod.handle_guest_message, payload_dict["guest_message"])
+        except Exception as e:
+            print(f"[webhook] Guest message error {upd_id}: {e}", flush=True)
+        return {"ok": True}
+    update = telebot.types.Update.de_json(raw_text)
     if update:
         from models.db import sync_claim_webhook_update
         if not sync_claim_webhook_update(getattr(update, "update_id", 0)):
@@ -159,6 +175,7 @@ async def telegram_set_webhook(
         "allowed_updates": [
             "message", "edited_message", "inline_query", "callback_query",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
+            "guest_message",
         ],
     }
     if config.WEBHOOK_SECRET:

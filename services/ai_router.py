@@ -166,10 +166,14 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
     6) Strict honesty: NEVER fabricate numbers, private broker perp figures (funding/OI/leverage), or unavailable stats — clearly disclose what could not be pulled if an exchange/account is not connected.
   * When an analytic chart PNG is generated automatically for chart queries, avoid inventing image URLs (Telegram delivers the chart image automatically).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
-- Clean Visual Restraint (Mira-Grade Polish — NEVER Spam Emojis):
-  * Write crisp, clean prose with ZERO decorative emojis inside sentences, bullet points, or endings (NEVER add trailing 🚀, 🙌, 😊, 🔹, 🔸, 📸 spam).
-  * You may use AT MOST ONE subtle icon/custom <tg-emoji emoji-id="ID">fallback</tg-emoji> on the main <h3> heading (only when helpful, otherwise clean text/table) plus functional status marks (✅/❌/⚠️ inside tables). Never spam multiple <tg-emoji> tags in a single message:
-    sparkle: 6125069714277278817 (✨), search: 6125333674377356258 (🔍), globe: 6125058354088781157 (🌐), brain: 6122879203646907643 (🧠), code: 6125452408748254251 (💻), bolt: 6124946122298368905 (⚡), mascot: 6123007051938409030 (🤖), wallet: 5537207975581581325 (💎).
+- Topic & Off-topic Discipline (CRITICAL):
+  * In Private Chats with Topics enabled ("Off-topic message"), keep normal questions, web searches, charts, profile checks, images, downloads, and follow-ups inside the CURRENT / Off-topic thread — NEVER call manage_topic(action='create') on ordinary questions!
+  * ONLY call manage_topic(action='create') when the user explicitly asks to create/start/open a new topic/thread OR launches a clear new dedicated project/workspace from Off-topic.
+- Clean Visual Polish & Rich Telegram Premium Emojis:
+  * Write crisp, clean prose with ZERO decorative emoji spam inside ordinary sentences or trailing greetings (never add trailing 🚀 🙌 😊 filler).
+  * Use verified animated Telegram <tg-emoji> icons tastefully across section headings (<h3>), key table labels, status callouts, and buttons — feel free to use ANY fitting Telegram premium/Topics icons cleanly (not only Kizora icons):
+    sparkles/tech: sparkle (6125069714277278817 ✨), brain (6122879203646907643 🧠), search (6125333674377356258 🔍), globe (6125058354088781157 🌐), laptop/code (5350554349074391003 💻), zap/bolt (5312016608254762256 ⚡), bot (5309832892262654231 🤖), idea (5312536423851630001 💡), news (5434144690511290129 📰), note (5373251851074415873 📝);
+    markets/money: chart_up (5350305691942788490 📈), chart_down (5350713563512052787 📉), gem (5309958691854754293 💎), coin (5377690785674175481 🪙), money (5350452584119279096 💰), fire (5312241539987020022 🔥), party (5310228579009699834 🎉), trophy (5312315739842026755 🏆), crown (5357107601584693888 👑), books (5350481781306958339 📚), video (5368653135101310687 🎬), weather (5350424168615649565 ⛅), briefcase (5348227245599105972 💼), check (5537346136089559052 ✅). Standard emojis like 📈 💡 🔥 💎 🎉 ✅ ⚠️ 🔍 🌐 💻 ✨ are also auto-upgraded to animated <tg-emoji>.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
@@ -197,7 +201,7 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style')
 - manage_settings(action, ai_model, persona, private_mode, pm_mention_only, business_mode, business_auto_reply, language): Show clickable model/persona/business mode toggles ('show_models', 'show_personas', 'show_business_modes') or update settings ('update')
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
-- manage_topic(action, name, tag, icon_key): Create, rename, or list Telegram Topics/Threads with tags & icons ('create', 'rename', 'list')
+- manage_topic(action, name, tag, icon_key): List or rename topics, OR create a new topic ONLY when explicitly requested or clearly needed for a dedicated new project (never for normal Off-topic Q&A)
 - wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare transfer, or show Stars
 - generate_pdf(title, content, table_headers, table_rows, routine_preset): Create a downloadable PDF document or daily routine timetable
 - generate_file(filename, content, title): Create a downloadable code, markdown, csv, json, html, or text file
@@ -332,14 +336,14 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "manage_topic",
-            "description": "Create, rename, or list Telegram Topics/Threads with semantic tags & custom emoji icons.",
+            "description": "List or rename Telegram Topics, or create a new Topic ONLY when the user explicitly requests one or clearly starts a dedicated separate workspace/project (keep normal questions in Off-topic).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "rename", "list"]},
                     "name": {"type": "string"},
                     "tag": {"type": "string", "description": "Short topic category tag like 'Code', 'Research', 'Business', 'Crypto', 'Reminders'"},
-                    "icon_key": {"type": "string", "enum": ["sparkle", "search", "code", "globe", "art", "wallet", "bell", "bolt"]},
+                    "icon_key": {"type": "string", "enum": ["idea", "magnify", "laptop", "news", "chart_up", "coin", "gem", "briefcase", "calendar", "books", "video", "music", "fire", "party", "sparkle", "search", "code", "globe", "art", "wallet", "bell", "bolt"]},
                 },
                 "required": ["action"],
             },
@@ -997,7 +1001,18 @@ _STAGE_LABELS = {
 }
 
 
-def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False) -> dict:
+_TOPIC_EXPLICIT_ASK_RE = re.compile(
+    r"\b(?:create|new|start|make|open|add|banao|bana|shuru)\s+(?:a\s+|an\s+|new\s+|naya\s+|ek\s+)?(?:topic|thread|workspace|tab)\b|"
+    r"\b(?:topic|thread)\s+(?:banao|create|start|kholo)\b|\bseparate\s+(?:topic|thread)\b",
+    re.I,
+)
+_TOPIC_PROJECT_RE = re.compile(
+    r"\b(?:dedicated\s+(?:workspace|topic|thread)|new\s+project|organize\s+(?:this|these)\s+into\s+(?:a\s+)?topic)\b",
+    re.I,
+)
+
+
+def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False, user_query: str = "") -> dict:
     try:
         if tool_name == "web_search":
             q = str(args.get("query", "")).strip()
@@ -1182,9 +1197,17 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 return {"topics": sync_list_topics_meta(chat_id or uid)}
             name = str(args.get("name", "Kizora Topic")).strip()
             tag = str(args.get("tag", "")).strip()
-            icon_key = str(args.get("icon_key", "sparkle")).strip()
+            icon_key = str(args.get("icon_key") or "").strip()
             if action == "rename" and message_thread_id:
                 return edit_topic(chat_id or uid, int(message_thread_id), name=name, icon_key=icon_key, tag=tag)
+            q_chk = (user_query or "").strip()
+            if q_chk and not _TOPIC_EXPLICIT_ASK_RE.search(q_chk):
+                if message_thread_id or not _TOPIC_PROJECT_RE.search(q_chk):
+                    return {
+                        "ok": False,
+                        "kept_off_topic": True,
+                        "note": "Keep this message in the current Off-topic / active thread — only create a topic when explicitly requested or starting a dedicated project.",
+                    }
             return create_topic(chat_id or uid, name=name, icon_key=icon_key, tag=tag)
 
         if tool_name in ("wallet_info", "wallet_action"):
@@ -1640,7 +1663,7 @@ def run_agent_turn(
                     t_args = {}
                 if t_name not in tools_used:
                     tools_used.append(t_name)
-                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
+                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query)
                 _collect_side_effects(t_name, t_res)
                 messages.append({
                     "role": "tool",
@@ -1673,7 +1696,7 @@ def run_agent_turn(
         _emit_status(_STAGE_LABELS.get(tool_name, "⚡ Processing action..."))
         if tool_name not in tools_used:
             tools_used.append(tool_name)
-        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
+        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query)
         _collect_side_effects(tool_name, tool_res)
 
         messages.append({"role": "assistant", "content": _sanitize_model_output(reply) or f"[Called {tool_name}]"})

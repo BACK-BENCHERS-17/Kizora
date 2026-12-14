@@ -17,26 +17,121 @@ _TG_HTTP = httpx.Client(
 _BG_UI_POOL = ThreadPoolExecutor(max_workers=4)
 _CUSTOM_EMOJI_SUPPORTED: bool | None = None
 
-# Kizora AI bespoke animated .tgs custom emoji pack (kizora_ai_by_KizoraAi) + AIActions icons
+# Combined catalog: Kizora bespoke animated pack (kizora_ai_by_KizoraAi / AIActions) + official Telegram Topics animated custom emojis
 AI_EMOJIS = {
-    "sparkle": ("6125069714277278817", "✨"),
-    "think":   ("6122879203646907643", "🧠"),
-    "search":  ("6125333674377356258", "🔍"),
-    "globe":   ("6125058354088781157", "🌐"),
-    "code":    ("6125452408748254251", "💻"),
-    "bolt":    ("6124946122298368905", "⚡"),
-    "mascot":  ("6123007051938409030", "🤖"),
-    "rocket":  ("6124946122298368905", "🚀"),
-    "robot":   ("6123007051938409030", "🤖"),
-    "art":     ("5537511986251694100", "🎨"),
-    "lock":    ("5537230721728380949", "🔒"),
-    "wallet":  ("5537207975581581325", "💎"),
-    "star":    ("5537676191441354763", "⭐"),
-    "bell":    ("5535457114983497745", "⏰"),
-    "check":   ("5537346136089559052", "✅"),
-    "brain":   ("6122879203646907643", "🧠"),
-    "apps":    ("5535007320238456850", "🔗"),
+    "sparkle":    ("6125069714277278817", "✨"),
+    "think":      ("6122879203646907643", "🧠"),
+    "search":     ("6125333674377356258", "🔍"),
+    "globe":      ("6125058354088781157", "🌐"),
+    "code":       ("6125452408748254251", "💻"),
+    "bolt":       ("6124946122298368905", "⚡"),
+    "mascot":     ("6123007051938409030", "🤖"),
+    "rocket":     ("6124946122298368905", "🚀"),
+    "robot":      ("6123007051938409030", "🤖"),
+    "art":        ("5537511986251694100", "🎨"),
+    "lock":       ("5537230721728380949", "🔒"),
+    "wallet":     ("5537207975581581325", "💎"),
+    "star":       ("5537676191441354763", "⭐"),
+    "bell":       ("5535457114983497745", "⏰"),
+    "check":      ("5537346136089559052", "✅"),
+    "brain":      ("6122879203646907643", "🧠"),
+    "apps":       ("5535007320238456850", "🔗"),
+    # Official Telegram Topics animated sticker pack (works universally across all chats/topics)
+    "news":       ("5434144690511290129", "📰"),
+    "idea":       ("5312536423851630001", "💡"),
+    "zap":        ("5312016608254762256", "⚡"),
+    "mic":        ("5377544228505134960", "🎙"),
+    "top":        ("5418085807791545980", "🔝"),
+    "alert":      ("5379748062124056162", "❗"),
+    "note":       ("5373251851074415873", "📝"),
+    "calendar":   ("5433614043006903194", "📆"),
+    "folder":     ("5357315181649076022", "📁"),
+    "magnify":    ("5309965701241379366", "🔎"),
+    "announce":   ("5309984423003823246", "📣"),
+    "fire":       ("5312241539987020022", "🔥"),
+    "heart":      ("5312138559556164615", "❤️"),
+    "question":   ("5377316857231450742", "❓"),
+    "chart_up":   ("5350305691942788490", "📈"),
+    "chart_down": ("5350713563512052787", "📉"),
+    "gem":        ("5309958691854754293", "💎"),
+    "money":      ("5350452584119279096", "💰"),
+    "fly_money":  ("5309929258443874898", "💸"),
+    "coin":       ("5377690785674175481", "🪙"),
+    "fx":         ("5310107765874632305", "💱"),
+    "game":       ("5309950797704865693", "🎮"),
+    "laptop":     ("5350554349074391003", "💻"),
+    "phone":      ("5409357944619802453", "📱"),
+    "party":      ("5310228579009699834", "🎉"),
+    "trophy":     ("5312315739842026755", "🏆"),
+    "video":      ("5368653135101310687", "🎬"),
+    "music":      ("5310045076531978942", "🎵"),
+    "books":      ("5350481781306958339", "📚"),
+    "crown":      ("5357107601584693888", "👑"),
+    "eyes":       ("5357121491508928442", "👀"),
+    "weather":    ("5350424168615649565", "⛅"),
+    "shop":       ("5431492767249342908", "🛒"),
+    "bot":        ("5309832892262654231", "🤖"),
+    "lab":        ("5411138633765757782", "🧪"),
+    "grad":       ("5357419403325481346", "🎓"),
+    "briefcase":  ("5348227245599105972", "💼"),
+    "math":       ("5355127101970194557", "🧮"),
 }
+
+_UNICODE_TO_PREMIUM_KEY = {
+    "✨": "sparkle",
+    "🧠": "think",
+    "🔍": "search",
+    "🔎": "magnify",
+    "🌐": "globe",
+    "💻": "laptop",
+    "⚡": "bolt",
+    "⚡️": "zap",
+    "🤖": "mascot",
+    "🎨": "art",
+    "🔒": "lock",
+    "💎": "wallet",
+    "⭐": "star",
+    "⏰": "bell",
+    "✅": "check",
+    "📰": "news",
+    "💡": "idea",
+    "📝": "note",
+    "📆": "calendar",
+    "📁": "folder",
+    "📣": "announce",
+    "🔥": "fire",
+    "❤️": "heart",
+    "❤": "heart",
+    "❓": "question",
+    "📈": "chart_up",
+    "📉": "chart_down",
+    "💰": "money",
+    "💸": "fly_money",
+    "🪙": "coin",
+    "💱": "fx",
+    "🎮": "game",
+    "📱": "phone",
+    "🎉": "party",
+    "🏆": "trophy",
+    "🎬": "video",
+    "🎵": "music",
+    "📚": "books",
+    "👑": "crown",
+    "👀": "eyes",
+    "⛅": "weather",
+    "⛅️": "weather",
+    "🛒": "shop",
+    "🧪": "lab",
+    "🎓": "grad",
+    "💼": "briefcase",
+    "🧮": "math",
+    "❗": "alert",
+    "❗️": "alert",
+    "⚠️": "alert",
+}
+_UPGRADE_EMOJI_RE = re.compile(
+    "|".join(re.escape(k) for k in sorted(_UNICODE_TO_PREMIUM_KEY.keys(), key=len, reverse=True))
+)
 
 _TG_EMOJI_RE = re.compile(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", re.S | re.I)
 _TG_THINK_RE = re.compile(r"</?tg-thinking>", re.I)
@@ -93,6 +188,44 @@ def pe(name: str, fallback: str = "") -> str:
     if emoji_id and premium_emojis_enabled():
         return f'<tg-emoji emoji-id="{emoji_id}">{fb}</tg-emoji>'
     return fb
+
+
+def upgrade_emojis_to_premium(html_text: str) -> str:
+    """Upgrade tasteful Unicode emojis outside code/existing tags into verified Telegram <tg-emoji> icons."""
+    if not html_text or not premium_emojis_enabled():
+        return html_text
+    protected: list[str] = []
+
+    def _stash(m):
+        protected.append(m.group(0))
+        return f"@@KPE_{len(protected) - 1}@@"
+
+    s = re.sub(
+        r"<tg-emoji[^>]*>.*?</tg-emoji>|<pre[^>]*>.*?</pre>|<code[^>]*>.*?</code>|<[^>]+>",
+        _stash,
+        html_text,
+        flags=re.S | re.I,
+    )
+    existing_count = len(re.findall(r"<tg-emoji", html_text, flags=re.I))
+    budget = max(0, 14 - existing_count)
+
+    def _repl(m):
+        nonlocal budget
+        ch = m.group(0)
+        if budget <= 0:
+            return ch
+        key = _UNICODE_TO_PREMIUM_KEY.get(ch)
+        if not key or key not in AI_EMOJIS:
+            return ch
+        eid, fb = AI_EMOJIS[key]
+        budget -= 1
+        return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>'
+
+    if budget > 0:
+        s = _UPGRADE_EMOJI_RE.sub(_repl, s)
+    for idx, orig in enumerate(protected):
+        s = s.replace(f"@@KPE_{idx}@@", orig)
+    return s
 
 
 def strip_tg_emoji(html_text: str) -> str:
@@ -285,40 +418,51 @@ def send_typing(chat_id: int, action: str = "typing", message_thread_id: int = N
 
 
 _TAG_ICON_MAP = {
-    "search": "search",
-    "research": "search",
-    "code": "code",
-    "dev": "code",
-    "coding": "code",
-    "web": "globe",
-    "domain": "globe",
-    "dns": "globe",
-    "art": "art",
-    "design": "art",
-    "media": "art",
-    "crypto": "wallet",
-    "ton": "wallet",
-    "finance": "wallet",
-    "reminder": "bell",
-    "schedule": "bell",
-    "business": "bolt",
-    "dm": "bolt",
+    "search": "magnify",
+    "research": "magnify",
+    "code": "laptop",
+    "dev": "laptop",
+    "coding": "laptop",
+    "web": "news",
+    "domain": "news",
+    "dns": "news",
+    "art": "party",
+    "design": "idea",
+    "media": "video",
+    "video": "video",
+    "music": "music",
+    "crypto": "coin",
+    "ton": "gem",
+    "finance": "chart_up",
+    "chart": "chart_up",
+    "market": "chart_up",
+    "reminder": "calendar",
+    "schedule": "calendar",
+    "business": "briefcase",
+    "dm": "briefcase",
+    "study": "books",
+    "notes": "note",
 }
 
 
-def create_topic(chat_id: int, name: str, icon_key: str = "sparkle", tag: str = "") -> dict:
-    """Create a Telegram Forum Topic (supergroup or Bot API private threaded mode) with verified icon & tag."""
+def create_topic(chat_id: int, name: str, icon_key: str = "", tag: str = "") -> dict:
+    """Create a Telegram Forum Topic (supergroup or Bot API private threaded mode) with verified Topics icon & tag."""
     clean_tag = (tag or "").strip().strip("[]")
     ikey = (icon_key or "").strip().lower()
-    if ikey not in AI_EMOJIS and clean_tag.lower() in _TAG_ICON_MAP:
-        ikey = _TAG_ICON_MAP[clean_tag.lower()]
-    if ikey not in AI_EMOJIS:
-        ikey = "sparkle"
+    if not ikey or ikey not in AI_EMOJIS:
+        ikey = _TAG_ICON_MAP.get(clean_tag.lower(), "idea")
+    topic_alias = {
+        "sparkle": "idea", "think": "idea", "brain": "idea",
+        "search": "magnify", "globe": "news", "code": "laptop",
+        "bolt": "zap", "art": "party", "wallet": "gem",
+        "bell": "calendar", "robot": "bot", "mascot": "bot",
+    }
+    topic_sticker_key = topic_alias.get(ikey, ikey)
 
     clean_name = (name or "New Topic").strip()
     full_name = f"[{clean_tag}] {clean_name}" if (clean_tag and f"[{clean_tag.lower()}]" not in clean_name.lower()) else clean_name
     payload: dict = {"chat_id": chat_id, "name": full_name[:128]}
-    emoji_id = AI_EMOJIS.get(ikey, ("", ""))[0]
+    emoji_id = AI_EMOJIS.get(topic_sticker_key, AI_EMOJIS.get(ikey, ("", "")))[0]
     if emoji_id and premium_emojis_enabled():
         payload["icon_custom_emoji_id"] = emoji_id
     res = _api_call("createForumTopic", payload)
@@ -440,6 +584,8 @@ def send_rich(
     rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
     if _CUSTOM_EMOJI_SUPPORTED is False:
         rich_html = strip_tg_emoji(rich_html)
+    else:
+        rich_html = upgrade_emojis_to_premium(rich_html)
 
     payload: dict = {
         "chat_id": chat_id,
@@ -524,6 +670,8 @@ def edit_rich(
     rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
     if _CUSTOM_EMOJI_SUPPORTED is False:
         rich_html = strip_tg_emoji(rich_html)
+    else:
+        rich_html = upgrade_emojis_to_premium(rich_html)
 
     payload: dict = {
         "chat_id": chat_id,
@@ -818,6 +966,110 @@ def _normalize_btn_url(raw_url: str | None) -> str | None:
     return None
 
 
+def _infer_button_emoji_key(label: str) -> str | None:
+    low = (label or "").lower()
+    if any(k in low for k in ("star", "xtr", "pro", "ultra", "basic", "plan", "upgrade", "vip")):
+        return "crown" if "ultra" in low else "star"
+    if any(k in low for k in ("chart", "analytic", "technical", "weekly", "market", "rsi", "trend")):
+        return "chart_up"
+    if any(k in low for k in ("search", "web", "lookup", "inspect", "whois", "check")):
+        return "search"
+    if any(k in low for k in ("site", "open ", "url", "channel", "link", "domain")):
+        return "globe"
+    if any(k in low for k in ("code", "script", "debug", "api", "fix")):
+        return "laptop"
+    if any(k in low for k in ("ton", "wallet", "balance", "transfer")):
+        return "gem"
+    if any(k in low for k in ("remind", "schedule", "daily", "timer")):
+        return "calendar"
+    if any(k in low for k in ("pdf", "file", "export", "download")):
+        return "note"
+    if any(k in low for k in ("img", "image", "photo", "pic", "video")):
+        return "video" if "video" in low else "art"
+    if any(k in low for k in ("copy",)):
+        return "sparkle"
+    return "bolt" if low else None
+
+
+def answer_guest_query(
+    guest_query_id: str,
+    rich_html: str,
+    title: str = "Kizora AI",
+    reply_markup=None,
+) -> dict:
+    """Reply directly to a Telegram Bot API 10.x guest_message via answerGuestQuery."""
+    clean_html = _TG_THINK_RE.sub("", sanitize_rich_html(rich_html)).strip()
+    if _CUSTOM_EMOJI_SUPPORTED is False:
+        clean_html = strip_tg_emoji(clean_html)
+    else:
+        clean_html = upgrade_emojis_to_premium(clean_html)
+    article: dict = {
+        "type": "article",
+        "id": f"kizora_g_{int(time.time() * 1000) % 9999999}",
+        "title": title[:64] or "Kizora AI",
+        "input_message_content": {"rich_message": {"html": clean_html[:32000]}},
+    }
+    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    if mk:
+        article["reply_markup"] = mk
+    res = _api_call("answerGuestQuery", {"guest_query_id": guest_query_id, "result": article})
+    if not res.get("ok") and "rich_message" in str(res.get("description", "")).lower():
+        classic = strip_tg_emoji(to_classic_html(clean_html))[:4096]
+        article["input_message_content"] = {
+            "message_text": classic,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+        }
+        res = _api_call("answerGuestQuery", {"guest_query_id": guest_query_id, "result": article})
+    return res
+
+
+def edit_inline_rich(inline_message_id: str, rich_html: str, reply_markup=None) -> bool:
+    """Edit a Bot API 10.x guest/inline Rich message in place by inline_message_id."""
+    if not inline_message_id:
+        return False
+    clean_html = _TG_THINK_RE.sub("", sanitize_rich_html(rich_html)).strip()
+    if _CUSTOM_EMOJI_SUPPORTED is False:
+        clean_html = strip_tg_emoji(clean_html)
+    else:
+        clean_html = upgrade_emojis_to_premium(clean_html)
+    payload: dict = {
+        "inline_message_id": inline_message_id,
+        "rich_message": {"html": clean_html[:32000]},
+    }
+    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    if mk:
+        payload["reply_markup"] = mk
+    res = _api_call("editMessageText", payload)
+    if res.get("ok"):
+        return True
+    desc = (res.get("description") or "").lower()
+    if "message is not modified" in desc:
+        return True
+    if any(k in desc for k in ("custom_emoji", "icon_custom_emoji", "tg-emoji", "style")):
+        payload["rich_message"] = {"html": strip_tg_emoji(clean_html)[:32000]}
+        mk2 = _serialize_markup(reply_markup, strip_icons=True)
+        if mk2:
+            for row in mk2.get("inline_keyboard", []):
+                for b in row:
+                    b.pop("style", None)
+            payload["reply_markup"] = mk2
+        res = _api_call("editMessageText", payload)
+        if res.get("ok"):
+            return True
+    classic = strip_tg_emoji(to_classic_html(clean_html))[:4096]
+    fb_payload: dict = {
+        "inline_message_id": inline_message_id,
+        "text": classic,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if mk:
+        fb_payload["reply_markup"] = _serialize_markup(reply_markup, strip_icons=True)
+    res2 = _api_call("editMessageText", fb_payload)
+    return bool(res2.get("ok"))
+
+
 def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = False, uid: int = 0):
     """Build a compact 2-per-row Bot API 10.x Rich InlineKeyboardMarkup with guaranteed working callbacks."""
     clean: list[dict] = []
@@ -846,7 +1098,7 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
                 callback_data=cb,
                 style=sp.get("style"),
                 copy_text=cp,
-                emoji_key=sp.get("emoji_key"),
+                emoji_key=sp.get("emoji_key") or _infer_button_emoji_key(txt),
             )
         )
     rows = [clean[i : i + 2] for i in range(0, len(clean), 2)] if clean else []

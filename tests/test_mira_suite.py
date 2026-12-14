@@ -1044,3 +1044,79 @@ def test_thinking_in_place_edit_and_market_technicals():
     ])
     assert "VERIFIED LIVE MARKET DATA" in shrunk_live[0]["content"]
 
+
+def test_off_topic_discipline_premium_emojis_and_guest_calls():
+    from types import SimpleNamespace
+    from services.ai_router import _execute_tool
+    from services.tg_ui import buttons_from_tool_specs, upgrade_emojis_to_premium
+    import bot as bot_mod
+
+    # 1. Unrequested topic creation is blocked so ordinary questions stay cleanly in Off-topic
+    with patch("services.tg_ui.create_topic") as mock_create:
+        res_off = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "TON Price", "tag": "Crypto"},
+            uid=8801,
+            chat_id=8801,
+            message_thread_id=None,
+            user_query="ton rate today",
+        )
+        assert res_off.get("ok") is False and res_off.get("kept_off_topic") is True
+        assert mock_create.call_count == 0
+
+    # Explicit request still creates topic with verified Topics sticker ID
+    topic_calls = []
+    with patch("services.tg_ui._api_call", side_effect=lambda m, p: topic_calls.append((m, dict(p))) or {"ok": True, "result": {"message_thread_id": 505, "name": "[Crypto] TON Lab"}}):
+        res_on = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "TON Lab", "tag": "Crypto"},
+            uid=8801,
+            chat_id=8801,
+            message_thread_id=None,
+            user_query="create a new topic for TON Lab",
+        )
+        assert res_on.get("ok") is True and res_on.get("message_thread_id") == 505
+        assert topic_calls[0][1]["icon_custom_emoji_id"] == "5377690785674175481"
+
+    # 2. Expanded curated Telegram Premium emoji upgrader upgrades headings cleanly without touching <code>
+    sample_html = '<h3>📈 Market Brief</h3><p>🔥 Strong trend! <code>📈</code></p><tg-emoji emoji-id="6125069714277278817">✨</tg-emoji>'
+    upgraded = upgrade_emojis_to_premium(sample_html)
+    assert '<tg-emoji emoji-id="5350305691942788490">📈</tg-emoji>' in upgraded
+    assert '<tg-emoji emoji-id="5312241539987020022">🔥</tg-emoji>' in upgraded
+    assert "<code>📈</code>" in upgraded
+    kb_auto = buttons_from_tool_specs([{"text": "Weekly Chart", "prompt": "give weekly chart", "style": "primary"}], uid=8801)
+    assert kb_auto["inline_keyboard"][0][0]["icon_custom_emoji_id"] == "5350305691942788490"
+
+    # 3. Direct @KizoraAi guest_message + inline_message_id callback roundtrip
+    with patch.object(bot_mod, "_get_bot_identity", return_value=(9111598464, "KizoraAi")):
+        assert bot_mod._strip_kizora_mention("@KizoraAi check iflexvault.pro") == "check iflexvault.pro"
+
+    from fastapi.testclient import TestClient
+    import importlib
+    cgpt = importlib.import_module("c-gpt")
+    wclient = TestClient(cgpt.app)
+    api_calls = []
+
+    def fake_api(method, payload):
+        api_calls.append((method, dict(payload)))
+        if method == "answerGuestQuery":
+            return {"ok": True, "result": {"inline_message_id": "inl_guest_77"}}
+        return {"ok": True, "result": True}
+
+    with patch("services.tg_ui._api_call", side_effect=fake_api), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>🔥 Guest OK</h3><p>Verified direct chat reply.</p>"}, "Kizora Pro")):
+        r_guest = wclient.post("/api/telegram/webhook", json={
+            "update_id": 888901,
+            "guest_message": {
+                "message_id": 12,
+                "guest_query_id": "gq_test_123",
+                "from": {"id": 8867, "is_bot": False, "first_name": "KHUSHI", "username": "xorib"},
+                "chat": {"id": -100777, "type": "supergroup"},
+                "text": "@KizoraAi explain TON price",
+            },
+        })
+    assert r_guest.status_code == 200
+    assert any(m == "answerGuestQuery" for m, _ in api_calls)
+    assert any(m == "editMessageText" and p.get("inline_message_id") == "inl_guest_77" and "Guest OK" in str(p.get("rich_message", {}).get("html", "")) for m, p in api_calls)
+
+

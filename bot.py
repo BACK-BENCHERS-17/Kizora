@@ -64,11 +64,11 @@ from services.integrations import connect_app, disconnect_app, execute_app_actio
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
 from services.tg_ui import (
-    AnimatedThinkingCard, btn, build_emoji_inspector_card, build_kizora_hub_widget,
-    buttons_from_tool_specs, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
+    AnimatedThinkingCard, answer_guest_query, btn, build_emoji_inspector_card, build_kizora_hub_widget,
+    buttons_from_tool_specs, edit_inline_rich, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
     feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
     premium_emojis_enabled, react_message, rows_markup, send_rich, send_typing,
-    send_widget, set_premium_emojis_enabled, should_show_thinking,
+    send_widget, set_premium_emojis_enabled, should_show_thinking, to_classic_html,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -829,6 +829,7 @@ def handle_callback(call):
     uid  = call.from_user.id
     lang = ulang(uid)
     d    = call.data
+    inline_mid = getattr(call, "inline_message_id", None)
 
     def answer(txt=None): 
         try:
@@ -837,6 +838,11 @@ def handle_callback(call):
             pass
 
     def edit(text, markup=None, parse_mode="HTML"):
+        if not call.message and inline_mid:
+            edit_inline_rich(inline_mid, text, reply_markup=markup)
+            return
+        if not call.message:
+            return
         if parse_mode == "HTML":
             edit_rich(bot, call.message.chat.id, call.message.message_id, text, reply_markup=markup)
             return
@@ -1049,6 +1055,25 @@ def handle_callback(call):
                 return
             answer("Working on it...")
             msg_obj = call.message
+            if not msg_obj and inline_mid:
+                b = sync_get_user_bundle(uid)
+                res = run_agent_turn(
+                    query=p_txt,
+                    uid=uid,
+                    first_name=_safe_display_name(call.from_user, "User"),
+                    username=call.from_user.username or "None",
+                    history=b["chat_history"] if not b["private_mode"] else [],
+                    model_key=b["ai_model"] if b["ai_model"].startswith("auto:") else "auto:smart",
+                    persona=b["persona"],
+                    chat_id=uid,
+                    private_mode_override=b["private_mode"],
+                )
+                r_html = res.get("response", "")
+                if r_html:
+                    from services.tg_ui import strip_leading_emojis
+                    r_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=uid)
+                    edit_inline_rich(inline_mid, strip_leading_emojis(r_html), reply_markup=r_kb)
+                return
             cid_target = msg_obj.chat.id if msg_obj else uid
             tid = (getattr(msg_obj, "message_thread_id", None) or 0) if msg_obj else 0
             conn_id = getattr(msg_obj, "business_connection_id", None) if msg_obj else None
@@ -1890,7 +1915,7 @@ _GREETING_VARIANTS = (
     lambda name: f"Hey{', <b>' + name + '</b>' if name and name != 'there' else ''}, welcome back! 👋\n\nWhat are we getting into today?",
     lambda name: f"Good to see you again{', <b>' + name + '</b>' if name and name != 'there' else ''}! 👋\n\nFresh start — what do you need today?",
     lambda name: f"Hello again{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nWhat would you like to explore or build right now?",
-    lambda name: f"Ready whenever you are{', <b>' + name + '</b>' if name and name != 'there' else ''}.\n\nAsk anything, drop a site link, or start a new topic.",
+    lambda name: f"Ready whenever you are{', <b>' + name + '</b>' if name and name != 'there' else ''}.\n\nAsk anything, drop a link, or check live updates.",
     lambda name: f"Hey{', <b>' + name + '</b>' if name and name != 'there' else ''} — Kizora is tuned in.\n\nWhat’s on your mind today?",
     lambda name: f"Back in action{', <b>' + name + '</b>' if name and name != 'there' else ''}.\n\nTell me what you want to check, create, or look up.",
 )
@@ -2450,6 +2475,76 @@ def _get_bot_identity() -> tuple[int, str]:
     return _BOT_ME_CACHE["id"], _BOT_ME_CACHE["username"]
 
 
+def _strip_kizora_mention(text: str) -> str:
+    _, bot_uname = _get_bot_identity()
+    s = (text or "").strip()
+    if bot_uname:
+        s = re.sub(rf"(?<!\S)@{re.escape(bot_uname)}\b", "", s, flags=re.I)
+    s = re.sub(r"^\s*kizora(?:ai|bot)?[\s,:;-]+", "", s, flags=re.I)
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
+def handle_guest_message(guest_msg: dict):
+    """Handle Telegram Bot API 10.x guest_message (direct @KizoraAi call in any external chat)."""
+    if not isinstance(guest_msg, dict):
+        return
+    gq_id = str(guest_msg.get("guest_query_id") or "").strip()
+    if not gq_id:
+        return
+    sender = guest_msg.get("from") or {}
+    if sender.get("is_bot"):
+        return
+    uid = int(sender.get("id") or 0)
+    if not uid:
+        return
+    first_name = re.sub(r"[<>]+", "", str(sender.get("first_name") or "").strip()) or "User"
+    username = str(sender.get("username") or "None")
+    chat_obj = guest_msg.get("chat") or {}
+    chat_id = int(chat_obj.get("id") or uid)
+    raw_text = str(guest_msg.get("text") or guest_msg.get("caption") or "").strip()
+    clean_q = _strip_kizora_mention(raw_text) or raw_text
+
+    rep = guest_msg.get("reply_to_message") or {}
+    rep_txt = str(rep.get("text") or rep.get("caption") or "").strip()
+    rep_from = str((rep.get("from") or {}).get("first_name") or "User")
+    if rep_txt:
+        full_query = f'[Replying to {rep_from}: "{rep_txt[:700]}"]\n{clean_q or "help with this message"}'.strip()
+    else:
+        full_query = clean_q or "hi"
+
+    theme = pick_question_theme(full_query)
+    init_res = answer_guest_query(gq_id, f"{pe(theme['icon_key'], '🧠')} <i>{theme['stage']}</i>", title="Kizora AI")
+    inline_mid = str(((init_res.get("result") or {}) if isinstance(init_res, dict) else {}).get("inline_message_id") or "")
+
+    bundle = sync_get_user_bundle(uid)
+    chosen_model = bundle["ai_model"] if bundle["ai_model"].startswith("auto:") else "auto:smart"
+
+    def _on_guest_status(stage: str):
+        if inline_mid and stage:
+            edit_inline_rich(inline_mid, f"{pe(theme['icon_key'], '🧠')} <i>{stage}</i>")
+
+    res = run_agent_turn(
+        query=full_query,
+        uid=uid,
+        first_name=first_name,
+        username=username,
+        history=[],
+        model_key=chosen_model,
+        persona=bundle["persona"],
+        chat_id=chat_id,
+        on_status=(_on_guest_status if inline_mid else None),
+        private_mode_override=True,
+    )
+    reply_html = res.get("response", "") or "I couldn't generate a response right now."
+    from services.tg_ui import strip_leading_emojis
+    reply_html = strip_leading_emojis(reply_html)
+    reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=uid)
+    if inline_mid:
+        edit_inline_rich(inline_mid, reply_html, reply_markup=reply_kb)
+    else:
+        answer_guest_query(gq_id, reply_html, title="Kizora AI", reply_markup=reply_kb)
+
+
 def _is_kizora_addressed(msg, text: str) -> bool:
     """Return True when Kizora is called by name, @username, or user replies to ANY Kizora message."""
     bot_id, bot_uname = _get_bot_identity()
@@ -2588,14 +2683,15 @@ if hasattr(bot, "business_message_handler"):
             chosen_model = bundle["ai_model"] if bundle["ai_model"].startswith("auto:") else "auto:smart"
             speaker_role = "Account Owner" if sender.id == owner_uid else "Chat Partner"
             mode = biz_cfg.get("mode", "branded")
+            clean_biz = _strip_kizora_mention(raw_text) or ("help with this message" if reply_ctx else raw_text)
             role_ctx = f"[3-WAY BUSINESS CHAT | Owner={owner_name}, Partner={partner_name}, Current Speaker={sender_name} ({speaker_role}), Mode={mode}]"
-            full_query = f"{role_ctx}\n{reply_ctx}\n{raw_text}".strip() if reply_ctx else f"{role_ctx}\n{raw_text}".strip()
+            full_query = f"{role_ctx}\n{reply_ctx}\n{clean_biz}".strip() if reply_ctx else f"{role_ctx}\n{clean_biz}".strip()
             if emoji_ids:
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
             from services.tg_ui import should_show_thinking
-            show_thinking = (mode != "private") and should_show_thinking(raw_text)
-            theme = pick_question_theme(raw_text)
+            show_thinking = (mode != "private") and should_show_thinking(clean_biz)
+            theme = pick_question_theme(clean_biz)
             card = AnimatedThinkingCard(
                 bot,
                 msg.chat.id,
@@ -2831,41 +2927,56 @@ def cmd_chatbot(msg):
 @bot.message_handler(commands=["newchat","clear"])
 def cmd_newchat(msg):
     uid = msg.from_user.id
-    sync_clear_chat_history(uid)
-    lang = ulang(uid)
-    bot.reply_to(msg, "<b>Conversation history cleared!</b>\nStarting a fresh chat.", parse_mode="HTML")
+    thread_id = getattr(msg, "message_thread_id", None) or 0
+    sync_clear_chat_history(uid, thread_id=thread_id)
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('sparkle')} <b>Fresh context started!</b>\nSend any question here to continue.",
+        reply_to=msg.message_id,
+        message_thread_id=thread_id or None,
+    )
 
 @bot.inline_handler(func=lambda query: True)
 def query_text(query):
     uid = query.from_user.id
-    prompt = query.query.strip()
+    prompt = _strip_kizora_mention((query.query or "").strip()) or (query.query or "").strip()
     if not prompt:
         return
-    
-    # Simple inline response for AI
     try:
-        first_name = query.from_user.first_name or "User"
+        first_name = _safe_display_name(query.from_user, "User")
         username = query.from_user.username or "None"
-        history = sync_get_chat_history(uid)
-        
-        result = api_chat(prompt, uid, first_name=first_name, username=username, history=history)
-        
-        if result.get("status") == "success":
-            response = result.get("response", "")
-            if response:
-                r = telebot.types.InlineQueryResultArticle(
-                    id='1',
-                    title="Kizora AI Reply",
-                    description=response[:100] + "...",
-                    input_message_content=telebot.types.InputTextMessageContent(
-                        f"<b>Query:</b> {prompt}\n\n<b>AI:</b> {response}",
-                        parse_mode="HTML"
-                    ),
-                    reply_markup=InlineKeyboardMarkup().row(
-                        InlineKeyboardButton("✨ Start New Chat", url=f"https://t.me/{bot.get_me().username}?start=new")
-                    )
-                )
-                bot.answer_inline_query(query.id, [r], cache_time=5)
+        b = sync_get_user_bundle(uid)
+        result = run_agent_turn(
+            query=prompt,
+            uid=uid,
+            first_name=first_name,
+            username=username,
+            history=[] if b["private_mode"] else b["chat_history"][-6:],
+            model_key=b["ai_model"] if b["ai_model"].startswith("auto:") else "auto:smart",
+            persona=b["persona"],
+            chat_id=uid,
+            private_mode_override=b["private_mode"],
+        )
+        if result.get("status") == "success" and result.get("response"):
+            raw_html = result["response"]
+            classic = to_classic_html(raw_html)[:3800]
+            _, bot_uname = _get_bot_identity()
+            kb = InlineKeyboardMarkup().row(
+                InlineKeyboardButton("Open Kizora AI", url=f"https://t.me/{bot_uname or 'KizoraAi'}")
+            )
+            r = telebot.types.InlineQueryResultArticle(
+                id=f"k_{abs(hash(prompt)) % 999999}",
+                title="Kizora AI Answer",
+                description=re.sub(r"<[^>]+>", " ", classic)[:110],
+                input_message_content=telebot.types.InputTextMessageContent(
+                    classic,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                ),
+                reply_markup=kb,
+            )
+            bot.answer_inline_query(query.id, [r], cache_time=3)
     except Exception as e:
         print(f"[!] Inline error: {e}")
 
@@ -3338,7 +3449,10 @@ def handle_text(msg):
         chosen_model = "auto:smart"
 
     reply_ctx  = _extract_reply_context(msg)
-    ai_query   = f"{reply_ctx}\n{prompt}".strip() if reply_ctx else prompt
+    clean_prompt = _strip_kizora_mention(prompt) if not is_pm else prompt
+    if not clean_prompt:
+        clean_prompt = "help with this message" if reply_ctx else prompt
+    ai_query   = f"{reply_ctx}\n{clean_prompt}".strip() if reply_ctx else clean_prompt
     if emoji_ids:
         ai_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
@@ -3421,5 +3535,6 @@ if __name__ == "__main__":
         allowed_updates=[
             "message", "edited_message", "callback_query", "inline_query",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
+            "guest_message",
         ],
     )
