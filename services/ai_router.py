@@ -154,7 +154,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
 - If the user asks about a Telegram @username / t.me link (or asks for "whole details" / "send profile video/photo" in follow-up), inspect their full profile, linked bio channels/bots, linked websites, personal channel, profile audio, photo count, and send their public profile photo/video if requested (or state clearly when only static photos are exposed, without claiming unavailable video/private data). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
 - If the user asks how many PMs / DMs are in their account ("how many pms in mine acc", "my pms"), check tracked PM/Business DMs via find_dm_contacts(action="list_pms") and give the exact connected count, contact buttons, and clear Bot API scope note.
-- In Telegram Business PM chats (`business_chat_only`), treat the chat cleanly like a 3-participant group chat (Business Owner, Chat Partner, and you Kizora AI) — keep memory strictly scoped to this chat, address the right participant clearly, and NEVER write manual prefixes like 'Kizora for ...' inside your text.
+- In Telegram Business PM chats (`business_chat_only`), act naturally as Kizora AI assisting inside that DM — know clearly WHICH person is currently asking (`User: ...`) and answer for THAT specific person cleanly. NEVER repeat internal system tags or labels like "3-way business chat", "branded mode", "ghost mode", "Partner=you", or "Account Owner" to users, and NEVER end replies with filler sign-offs like "Ready when you are! 🚀".
 - Animated Screen Effects (<effect key="..."/>): ONLY on genuinely special/milestone messages (congrats, celebration, huge win, warm gratitude, playful roast — NEVER on ordinary questions), optionally include one <effect key="party"/> (🎉 confetti), <effect key="fire"/> (🔥), <effect key="heart"/> (❤️), <effect key="like"/> (👍), or <effect key="poop"/> (💩 playful roast).
 - VERIFIED MARKET & TECHNICAL ANALYSIS (Strict Legality & Zero Fabrication):
   * Whenever VERIFIED LIVE MARKET & TECHNICAL DATA is provided or market_analysis runs, present a sharp, structured institutional-grade analysis based ONLY on those real verified figures:
@@ -1334,6 +1334,8 @@ def run_agent_turn(
     private_mode_override: Optional[bool] = None,
     message_thread_id: int = None,
     business_chat_only: bool = False,
+    speaker_uid: int = None,
+    chat_context_hint: str = "",
 ) -> dict:
     """Run a fast Kizora AI turn with context memory, Telegram profile OSINT, web search, topics & native tools."""
     def _emit_status(stage: str):
@@ -1368,9 +1370,10 @@ def run_agent_turn(
 
     is_self_profile_ask = bool(
         enable_tools and not image_data and re.search(
-            r"\b(?:about\s+me|tell\s+(?:me\s+)?about\s+me|who\s+am\s+i|"
-            r"(?:my|mine|mere|meri)\s+(?:prof[a-z]*|details|info|account|bio|pics?|photos?|imgs?|images?|videos?|dp|pfp|media)|"
-            r"me\s+on\s+telegram)\b",
+            r"\b(?:about\s+(?:me|myself)|tell\s+(?:me\s+)?about\s+(?:me|myself)|"
+            r"what\s+do\s+you\s+know\s+about\s+me|who\s+(?:am\s+i|i\s+am)|"
+            r"(?:my|mine|mere|meri|mera)\s+(?:prof[a-z]*|details|info|account|bio|pics?|photos?|imgs?|images?|videos?|dp|pfp|media|channel|channels|links?|naam|identity)|"
+            r"me\s+on\s+telegram|mai+\s+(?:kon|kaun)\s+hu|main\s+kaun\s+hu|mere\s+bare\s+me)\b",
             query,
             re.I,
         )
@@ -1388,12 +1391,13 @@ def run_agent_turn(
     )
     wants_profile_video = bool(re.search(r"\b(?:video|videos|animated)\b", query, re.I))
 
+    actual_speaker_uid = int(speaker_uid or uid or 0)
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
     target_uid_hint = 0
     if is_self_profile_ask:
         if username and username.lower() not in ("none", "null"):
             tg_handles = [username.lstrip("@")]
-        target_uid_hint = int(uid or 0)
+        target_uid_hint = actual_speaker_uid
     elif not tg_handles and enable_tools and not image_data and history and (
         wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full)\b", query, re.I)
     ):
@@ -1404,7 +1408,7 @@ def run_agent_turn(
                 break
         if not tg_handles and wants_media_send and username and username.lower() not in ("none", "null"):
             tg_handles = [username.lstrip("@")]
-            target_uid_hint = int(uid or 0)
+            target_uid_hint = actual_speaker_uid
 
     if tg_handles or target_uid_hint:
         lbl = ", ".join("@" + h for h in tg_handles[:2]) if tg_handles else f"UID {target_uid_hint}"
@@ -1483,9 +1487,28 @@ def run_agent_turn(
 
     want_mkt = bool(enable_tools and not image_data and needs_market_analysis(query, history=history))
     want_web = bool(enable_tools and not image_data and _needs_auto_web_search(query))
+    osint_web_query = ""
+    if enable_tools and not image_data and (is_self_profile_ask or (tg_handles and (not want_web or len((query or "").split()) <= 8))):
+        # Pull public web footprint (GitHub, sites, projects) for profile/"Who I am"/@handle queries instead of literal "Who I am" search
+        seed_terms: list[str] = []
+        if tg_handles:
+            seed_terms.append(tg_handles[0])
+        elif username and username.lower() not in ("none", "null"):
+            seed_terms.append(username.lstrip("@"))
+        for pr in locals().get("profiles", [])[:1]:
+            pr_un = str(pr.get("username") or "").lstrip("@").strip()
+            if pr_un and pr_un.lower() not in ("none", "null") and pr_un not in seed_terms:
+                seed_terms.append(pr_un)
+            for bh in (pr.get("bio_handles") or [])[:2]:
+                clean_bh = str(bh).lstrip("@").strip()
+                if clean_bh and clean_bh not in seed_terms:
+                    seed_terms.append(clean_bh)
+        if seed_terms:
+            osint_web_query = " ".join(seed_terms[:2])
+            want_web = True
 
     mkt_fut = _SEARCH_POOL.submit(analyze_market_asset, query, history) if want_mkt else None
-    web_fut = _SEARCH_POOL.submit(run_web_search, query, 8) if want_web else None
+    web_fut = _SEARCH_POOL.submit(run_web_search, osint_web_query or query, 6 if osint_web_query else 8) if want_web else None
 
     if want_mkt and want_web:
         _emit_status("Fetching market OHLCV & live web sources...")
@@ -1538,13 +1561,15 @@ def run_agent_turn(
         persona_base=persona_base,
         first_name=first_name or "User",
         username=username or "None",
-        uid=uid or 0,
+        uid=actual_speaker_uid,
         model_label=model_label,
         memory_block=memory_block,
         skills_block=skills_block,
         live_search_block=live_search_block,
         tool_instructions=_TOOL_INSTRUCTIONS if (enable_tools and not image_data) else "",
     )
+    if chat_context_hint:
+        system_prompt += f"\n[PRIVATE ROUTING CONTEXT — DO NOT QUOTE OR REPEAT THESE LABELS TO USER: {chat_context_hint}]"
     if not re.search(r"[\u0900-\u097F]", query or ""):
         system_prompt += "\n[SCRIPT LOCK: The user wrote in Latin script (English / Roman Hinglish). Reply ONLY in English or Roman-script Hinglish — DO NOT output Devanagari Hindi characters.]"
 

@@ -617,7 +617,8 @@ def send_rich(
         desc = (res_eff.get("description") or "").lower()
 
     if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
-        _CUSTOM_EMOJI_SUPPORTED = False
+        if not business_connection_id:
+            _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
         mk_clean = _serialize_markup(reply_markup, strip_icons=True)
         if mk_clean:
@@ -726,7 +727,8 @@ def edit_rich(
         return True
 
     if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
-        _CUSTOM_EMOJI_SUPPORTED = False
+        if not business_connection_id:
+            _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
         mk_clean = _serialize_markup(reply_markup, strip_icons=True)
         if mk_clean:
@@ -1170,6 +1172,7 @@ class AnimatedThinkingCard:
         message_thread_id: int = None,
         icon_key: str = "think",
         enabled: bool = True,
+        minimal_mode: bool = False,
     ):
         self.bot = bot
         self.chat_id = chat_id
@@ -1178,6 +1181,7 @@ class AnimatedThinkingCard:
         self.message_thread_id = message_thread_id
         self.icon_key = icon_key or "think"
         self.enabled = bool(enabled)
+        self.minimal_mode = bool(minimal_mode)
         self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
         self._lock = threading.RLock()
         self._using_draft: bool = False
@@ -1191,6 +1195,9 @@ class AnimatedThinkingCard:
     def _render_thinking_html(self, draft_mode: bool = False) -> str:
         elapsed = max(1, int(time.time() - self._started_at))
         icon = pe(self.icon_key or "think", "⚙️")
+        if self.minimal_mode:
+            body = f"{icon} Thinking... {elapsed}s"
+            return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else f"<i>{body}</i>"
         if not self._stages:
             body = f"{icon} Thinking... {elapsed}s"
         else:
@@ -1300,7 +1307,7 @@ class AnimatedThinkingCard:
             threading.Thread(target=self._ticker_loop, daemon=True).start()
 
     def update(self, stage_label: str, icon_key: str = None):
-        if not self.enabled or self._done:
+        if not self.enabled or self._done or self.minimal_mode:
             return
         stage = (stage_label or "").strip()
         if not stage:
@@ -1359,7 +1366,7 @@ class AnimatedThinkingCard:
                 full_text,
                 reply_markup=reply_markup,
                 business_connection_id=self.business_connection_id,
-                force_rich_only=True,
+                force_rich_only=False,
             )
             if edited:
                 return

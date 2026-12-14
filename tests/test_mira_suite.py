@@ -1141,5 +1141,46 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
         prof = inspect_telegram_profile("xorib", bot_token="fake_tok", deep=False, known_uid=8867)
     assert prof["telegram_api"]["personal_chat_recent_posts"] == ["Post 1 from personal channel"]
 
+    # 5. Business PM "Who I am" resolves speaker_uid (not owner uid) + web search + minimal_mode thinking
+    from services.ai_router import run_agent_turn
+    from services.tg_ui import AnimatedThinkingCard
+    seen_prof_args = []
+    seen_web_q = []
+
+    def fake_prof(handle, *a, **kw):
+        seen_prof_args.append((handle, a, kw))
+        return {"username": f"@{handle}", "display_name": "Dev", "bio": "Owner @iflexvault", "bio_handles": ["@iflexvault"]}
+
+    def fake_ws(q, max_results=6):
+        seen_web_q.append(q)
+        return {"results": [{"title": "iFlexVault", "url": "https://iflexvault.pro"}], "grounded_block": "iFlexVault live"}
+
+    with patch("services.ai_router.inspect_telegram_profile", side_effect=fake_prof), \
+         patch("services.ai_router.run_web_search", side_effect=fake_ws), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>Profile</h3><p>Dev</p>"}, "Kizora Pro")):
+        res_who = run_agent_turn(
+            "Who I am",
+            uid=8867,
+            first_name="Dev",
+            username="D3VSx",
+            chat_id=8063,
+            business_chat_only=True,
+            speaker_uid=8063,
+        )
+    assert res_who["status"] == "success"
+    assert "inspect_telegram_profile" in res_who["tools_used"]
+    assert "web_search" in res_who["tools_used"]
+    assert seen_prof_args and seen_prof_args[0][0] == "D3VSx" and seen_prof_args[0][1][2] == 8063
+    assert seen_web_q and "D3VSx" in seen_web_q[0]
+
+    min_card = AnimatedThinkingCard(None, 8063, business_connection_id="bc_1", enabled=True, minimal_mode=True)
+    with patch("services.tg_ui._api_call", return_value={"ok": True, "result": {"message_id": 701}}):
+        min_card.start("Inspecting secret tool...")
+        assert "Thinking..." in min_card._render_thinking_html(draft_mode=False)
+        assert "secret tool" not in min_card._render_thinking_html(draft_mode=False)
+        min_card.update("Another internal step")
+        assert len(min_card._stages) == 1
+
+
 
 

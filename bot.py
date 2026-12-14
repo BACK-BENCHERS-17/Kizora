@@ -2704,11 +2704,17 @@ if hasattr(bot, "business_message_handler"):
 
             bundle = sync_get_user_bundle(owner_uid, thread_id=thread_id)
             chosen_model = bundle["ai_model"] if bundle["ai_model"].startswith("auto:") else "auto:smart"
-            speaker_role = "Account Owner" if sender.id == owner_uid else "Chat Partner"
+            is_owner_speaker = bool(sender.id == owner_uid)
+            speaker_role = "Account Owner" if is_owner_speaker else "Chat Partner"
+            speaker_username = sender.username or (owner.get("username") if is_owner_speaker else "") or "None"
             mode = biz_cfg.get("mode", "branded")
             clean_biz = _strip_kizora_mention(raw_text) or ("help with this message" if reply_ctx else raw_text)
-            role_ctx = f"[3-WAY BUSINESS CHAT | Owner={owner_name}, Partner={partner_name}, Current Speaker={sender_name} ({speaker_role}), Mode={mode}]"
-            full_query = f"{role_ctx}\n{reply_ctx}\n{clean_biz}".strip() if reply_ctx else f"{role_ctx}\n{clean_biz}".strip()
+            role_ctx = (
+                f"Business Owner={owner_name} (@{owner.get('username') or 'None'}), "
+                f"Current Speaker={sender_name} (@{speaker_username}, UID={sender.id}, role={speaker_role}), "
+                f"ReplyStyle={'1st-person ghost' if mode == 'ghost' else 'Kizora AI assistant'}"
+            )
+            full_query = f"{reply_ctx}\n{clean_biz}".strip() if reply_ctx else clean_biz
             if emoji_ids:
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
@@ -2721,25 +2727,28 @@ if hasattr(bot, "business_message_handler"):
                 reply_to=msg.message_id,
                 business_connection_id=conn_id,
                 message_thread_id=thread_id or None,
-                icon_key=theme["icon_key"],
+                icon_key=("think" if not is_owner_speaker else theme["icon_key"]),
                 enabled=show_thinking,
+                minimal_mode=(not is_owner_speaker),
             )
             if show_thinking:
-                card.start(theme["stage"], icon_key=theme["icon_key"])
+                card.start(("Thinking..." if not is_owner_speaker else theme["stage"]), icon_key=("think" if not is_owner_speaker else theme["icon_key"]))
 
             res = run_agent_turn(
                 query=full_query,
                 uid=owner_uid,
                 first_name=sender_name,
-                username=sender.username or owner.get("username") or "None",
+                username=speaker_username,
                 history=history,
                 model_key=chosen_model,
                 persona=bundle["persona"],
                 chat_id=msg.chat.id,
-                on_status=(card.update if show_thinking else None),
+                on_status=(card.update if (show_thinking and is_owner_speaker) else None),
                 private_mode_override=False,
                 message_thread_id=thread_id or None,
                 business_chat_only=True,
+                speaker_uid=sender.id,
+                chat_context_hint=role_ctx,
             )
             reply_html = res.get("response", "")
             if reply_html:
