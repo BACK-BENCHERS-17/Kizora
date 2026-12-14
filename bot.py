@@ -2655,7 +2655,9 @@ if hasattr(bot, "business_message_handler"):
             owner = _resolve_business_owner(conn_id)
             owner_uid = owner["uid"] or sender.id
             owner_name = owner["first_name"] or sender_name
-            partner_name = _safe_display_name(msg.chat, fallback="User")
+            partner_raw = _safe_display_name(msg.chat, fallback="User")
+            partner_uname = getattr(msg.chat, "username", None) or ""
+            partner_name = f"{partner_raw} (@{partner_uname})" if (partner_uname and f"@{partner_uname}".lower() not in partner_raw.lower()) else partner_raw
 
             if raw_text:
                 sync_log_chat_message(
@@ -2791,6 +2793,7 @@ if hasattr(bot, "business_message_handler"):
                 business_chat_only=True,
                 speaker_uid=sender.id,
                 chat_context_hint=role_ctx,
+                partner_uid_hint=(msg.chat.id if (is_owner_speaker and msg.chat.id != owner_uid) else 0),
             )
             reply_html = res.get("response", "")
             if reply_html:

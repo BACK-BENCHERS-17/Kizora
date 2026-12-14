@@ -187,7 +187,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Per-account self-learning & adaptation: Notice user rules, preferences, corrections, and repeated tasks, and call manage_memory(action='adapt_style', ...), manage_settings(...), or manage_skill(action='create', ...) so Kizora continuously adapts to this specific user's account.
 - Autonomous reactions: ONLY when a user message genuinely warrants a reaction (warmth, win, humor, surprise, gratitude — NOT on routine questions), optionally include one <react emoji="🔥"/> tag (e.g. 👍 ❤️ 🔥 🥰 👏 🤔 🤯 🎉 ⚡ 👀 🫡) in your reply; omit <react> otherwise.
 - LANGUAGE & SCRIPT MIRRORING (STRICT): Match both the language AND script of the user's current message. If the user writes in English or Roman-script Hinglish (Latin letters like "mai hinglish mai baat kar raha hu", "how many pms"), reply ONLY in English or Roman-script Hinglish — NEVER output Devanagari Hindi script (मैं, आप, हूँ, है) unless the user's own message contains Devanagari Hindi script!
-- NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) in your final reply.
+- NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) OR internal Python tool names/arguments (such as `find_dm_contacts(...)`, `inspect_telegram_profile(...)`, `target_chat_id=CHAT_ID`) in your final reply — always use clickable buttons or plain natural guidance.
 
 OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — ALWAYS visually structured, NEVER flat plain text):
 - Reply ONLY in clean Telegram Rich HTML.
@@ -537,6 +537,12 @@ def _extract_dsml_call(text: str) -> tuple[str, dict] | None:
     return (name, args) if name else None
 
 
+_INTERNAL_TOOL_MENTION_RE = re.compile(
+    r"(?:<footer>\s*)?(?:Use|Call|Run|Try)?\s*(?:<code>)?\b(?:find_dm_contacts|inspect_telegram_profile|manage_settings|manage_topic|manage_memory|wallet_action|market_analysis)\s*\([^)\n]*\)(?:</code>)?[^\n<]*(?:</footer>)?",
+    re.I,
+)
+
+
 def _sanitize_model_output(text: str) -> str:
     if not text:
         return ""
@@ -548,6 +554,8 @@ def _sanitize_model_output(text: str) -> str:
     s = _EFFECT_TAG_RE.sub("", s)
     s = _BUTTONS_TAG_RE.sub("", s)
     s = _BUTTONS_ANY_RE.sub("", s)
+    s = _INTERNAL_TOOL_MENTION_RE.sub("", s)
+    s = re.sub(r"<footer>\s*(?:or|to\s+view[^<]*|to\s+reply[^<]*)?\s*</footer>", "", s, flags=re.I)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
     s = re.sub(r"^\s*(?:Kizora\s*AI\s*:\s*)+", "", s, flags=re.I)
     s = re.sub(r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)+\s*(?:\n+|$)", "", s, flags=re.S | re.I)
@@ -1097,7 +1105,7 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 return {"error": "Owner-only inbox & client management action."}
             act = str(args.get("action", "search")).strip().lower()
             nq = str(args.get("name_query", "")).strip()
-            msg_txt = str(args.get("message_text", "")).strip() or "Hey!"
+            msg_txt = str(args.get("message_text") or "").strip()
             explicit_cid = int(args.get("target_chat_id") or 0)
 
             if act == "read_chat":
@@ -1120,6 +1128,7 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 }
 
             if act == "send_now":
+                send_body = msg_txt or "Hey!"
                 matches = [{"chat_id": explicit_cid, "name": nq or f"User {explicit_cid}", "is_business": True, "business_conn_id": ""}] if explicit_cid else sync_find_known_contacts(nq, owner_uid=uid, limit=4)
                 if len(matches) == 1:
                     c = matches[0]
@@ -1130,19 +1139,19 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                         if c.get("is_business"):
                             conn_id = own_acc.get("business_conn_id", "") or ""
                     from services.tg_ui import send_rich
-                    send_rich(None, int(c["chat_id"]), msg_txt, business_connection_id=(conn_id or None))
+                    send_rich(None, int(c["chat_id"]), send_body, business_connection_id=(conn_id or None))
                     sync_log_chat_message(
                         int(c["chat_id"]),
                         0,
                         "Kizora AI",
                         "assistant",
-                        msg_txt,
+                        send_body,
                         is_business=bool(conn_id),
                         business_conn_id=conn_id,
                         owner_uid=uid,
                         chat_title=c.get("name", ""),
                     )
-                    return {"ok": True, "sent_to": c["name"], "chat_id": c["chat_id"], "text": msg_txt}
+                    return {"ok": True, "sent_to": c["name"], "chat_id": c["chat_id"], "text": send_body}
 
             if act in ("list", "list_pms") or (not nq and not explicit_cid):
                 pm_summary = sync_list_account_pms(owner_uid=uid, limit=12)
@@ -1202,16 +1211,24 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                         except Exception:
                             pass
             btns = []
+            want_send_btn = bool(msg_txt and act not in ("list", "list_pms"))
             for c in matches[:6]:
                 tag = "Business" if c.get("is_business") else "PM"
-                label = f"{c['name']} ({tag})"
-                tok = sync_save_action_token(uid, {
-                    "action": "send_dm",
-                    "target_chat_id": c["chat_id"],
-                    "conn_id": c.get("business_conn_id", ""),
-                    "target_name": c["name"],
-                    "text": msg_txt,
-                })
+                if want_send_btn:
+                    label = f"Send: {c['name']} ({tag})"
+                    tok = sync_save_action_token(uid, {
+                        "action": "send_dm",
+                        "target_chat_id": c["chat_id"],
+                        "conn_id": c.get("business_conn_id", ""),
+                        "target_name": c["name"],
+                        "text": msg_txt,
+                    })
+                else:
+                    label = f"Open: {c['name']}"
+                    tok = sync_save_action_token(uid, {
+                        "action": "run_prompt",
+                        "prompt": f"Read recent chat with {c['name']} (chat_id={c['chat_id']}) and summarize what they asked plus suggest a reply",
+                    })
                 btns.append({"text": label[:32], "callback_data": tok, "style": "primary" if c.get("is_business") else None})
             out = {"query": nq, "matches": matches, "draft_text": msg_txt, "_ui_buttons": btns}
             if pm_summary is not None:
@@ -1453,6 +1470,7 @@ def run_agent_turn(
     business_chat_only: bool = False,
     speaker_uid: int = None,
     chat_context_hint: str = "",
+    partner_uid_hint: int = 0,
 ) -> dict:
     """Run a fast Kizora AI turn with context memory, Telegram profile OSINT, web search, topics & native tools."""
     def _emit_status(stage: str):
@@ -1485,13 +1503,15 @@ def run_agent_turn(
     generated_images: list = []
     generated_videos: list[dict] = []
     generated_stickers: list[str] = []
+    pre_ui_buttons: list[dict] = []
 
     if (
         enable_tools
         and not image_data
         and is_owner_speaker
         and re.search(
-            r"\b(?:how\s+many\s+(?:pms?|dms?|chats?|clients?|people)|list\s+(?:my\s+)?(?:pms?|dms?|clients?)|"
+            r"\b(?:how\s+many\s+(?:pms?|dms?|chats?|clients?|people)|"
+            r"(?:list|search|find|check|show|open)\s+(?:my\s+|mine\s+|all\s+)?(?:pms?|dms?|clients?|inbox)|"
             r"kitn[ea]\s+(?:pms?|dms?|messages?|chats?|clients?|log)|(?:my|mine|mere)\s+(?:pms?|dms?|clients?|inbox)|"
             r"pms?\s+(?:aaye|in\s+(?:mine|my)\s+acc)|who\s+(?:all\s+)?messaged|clients?\s+kis\s+(?:chiz|baat))\b",
             query,
@@ -1499,10 +1519,16 @@ def run_agent_turn(
         )
     ):
         _emit_status("Checking connected PMs & Business chats...")
-        from models.db import sync_list_account_pms
+        from models.db import sync_list_account_pms, sync_save_action_token
         pm_info = sync_list_account_pms(owner_uid=uid, limit=15)
         tools_used.append("find_dm_contacts")
         live_blocks.append("ACCOUNT CONNECTED PM / BUSINESS DM & CRM STATS (verified database records):\n" + json.dumps(pm_info, ensure_ascii=False)[:3200])
+        for c in (pm_info.get("contacts") or [])[:4]:
+            tok = sync_save_action_token(uid, {
+                "action": "run_prompt",
+                "prompt": f"Read recent chat with {c['name']} (chat_id={c['chat_id']}) and summarize what they asked plus suggest a reply",
+            })
+            pre_ui_buttons.append({"text": f"Open: {c['name']}"[:32], "callback_data": tok, "style": "primary" if c.get("is_business") else None})
 
     is_self_profile_ask = bool(
         enable_tools and not image_data and re.search(
@@ -1533,6 +1559,13 @@ def run_agent_turn(
         if username and username.lower() not in ("none", "null"):
             tg_handles = [username.lstrip("@")]
         target_uid_hint = actual_speaker_uid
+    elif not tg_handles and partner_uid_hint and re.search(
+        r"\b(?:who\s+is\s+(?:he|she|this|that\s+person)|his\s+(?:profile|details|info)|her\s+(?:profile|details|info)|"
+        r"isk[ea]\s+(?:profile|details|ba?re)|about\s+(?:him|her|this\s+user))\b",
+        query,
+        re.I,
+    ):
+        target_uid_hint = int(partner_uid_hint)
     elif not tg_handles and enable_tools and not image_data and history and (
         wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full|post|posts|channel|feed|updates)\b", query, re.I)
     ):
@@ -1753,7 +1786,7 @@ def run_agent_turn(
         messages.append({"role": "user", "content": query})
 
     generated_pdfs: list[dict] = []
-    ui_buttons: list[dict] = []
+    ui_buttons: list[dict] = list(pre_ui_buttons)
     trigger_widget = False
     active_tools = _OPENAI_TOOLS if (enable_tools and not image_data) else None
 

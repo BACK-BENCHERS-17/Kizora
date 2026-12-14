@@ -781,10 +781,16 @@ def sync_save_tg_account(
         update_doc["username"] = username
     if first_name:
         update_doc["first_name"] = first_name
+    db = get_sync_db()
     if business_conn_id:
         update_doc["business_conn_id"] = business_conn_id
+        existing = db.tg_accounts.find_one({"uid": int(uid)}) or {}
+        hist = list(existing.get("conn_history") or [])
+        if business_conn_id not in hist:
+            hist.append(business_conn_id)
+        update_doc["conn_history"] = hist[-10:]
     update_doc["auto_reply"] = bool(auto_reply)
-    get_sync_db().tg_accounts.update_one({"uid": int(uid)}, {"$set": update_doc}, upsert=True)
+    db.tg_accounts.update_one({"uid": int(uid)}, {"$set": update_doc}, upsert=True)
 
 
 def sync_get_business_owner(business_conn_id: str) -> dict | None:
@@ -1128,12 +1134,21 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
         owner_conn = own_acc.get("business_conn_id", "") or ""
         if owner_conn:
             known_conns.add(owner_conn)
+        for hc in (own_acc.get("conn_history") or []):
+            if hc:
+                known_conns.add(str(hc))
 
     biz_owner_map: dict[str, int] = {}
     for acc in list(db.tg_accounts.find({})):
+        a_uid = int(acc.get("uid") or 0)
+        if not a_uid:
+            continue
         bc = str(acc.get("business_conn_id") or "")
-        if bc and acc.get("uid"):
-            biz_owner_map[bc] = int(acc["uid"])
+        if bc:
+            biz_owner_map[bc] = a_uid
+        for hc in (acc.get("conn_history") or []):
+            if hc:
+                biz_owner_map[str(hc)] = a_uid
 
     biz_chats: dict[int, dict] = {}
     pm_chats: dict[int, dict] = {}
@@ -1153,23 +1168,24 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
         row_uid = int(row.get("uid") or cid)
 
         if is_biz:
+            if owner_uid and cid == int(owner_uid):
+                continue
             belongs = False
             if not owner_uid:
                 belongs = True
             elif row_owner:
                 belongs = (row_owner == int(owner_uid))
-            elif row_conn and row_conn in known_conns:
-                belongs = True
-            elif row_conn and row_conn in biz_owner_map:
-                belongs = (biz_owner_map[row_conn] == int(owner_uid))
-            elif row_uid == int(owner_uid):
-                belongs = True
+            elif row_conn:
+                if row_conn in known_conns:
+                    belongs = True
+                elif row_conn in biz_owner_map:
+                    belongs = (biz_owner_map[row_conn] == int(owner_uid))
             if not belongs:
                 continue
 
             entry = biz_chats.get(cid)
             partner_sender = sender if (role == "user" and sender != "Kizora AI" and row_uid != int(owner_uid or 0)) else ""
-            best_name = chat_title or partner_sender or (entry["name"] if entry and entry["name"] not in ("@xorib", "User") else "") or sender or f"Chat {cid}"
+            best_name = chat_title or partner_sender or (entry["name"] if entry and entry["name"] not in ("User", "") else "") or sender or f"Chat {cid}"
             last_user_txt = (txt if role == "user" else (entry.get("last_user_text", "") if entry else ""))
             biz_chats[cid] = {
                 "chat_id": cid,
@@ -1182,7 +1198,7 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
                 "last_ts": ts,
                 "message_count": (entry["message_count"] + 1) if entry else 1,
             }
-        elif role == "user" and cid != int(owner_uid or 0):
+        elif not owner_uid and role == "user":
             entry = pm_chats.get(cid)
             pm_chats[cid] = {
                 "chat_id": cid,
@@ -1229,20 +1245,46 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
     by_chat: dict[tuple[int, bool], dict] = {}
 
     owner_conn = ""
+    known_conns: set[str] = set()
+    biz_owner_map: dict[str, int] = {}
     if owner_uid:
         own_acc = db.tg_accounts.find_one({"uid": int(owner_uid)}) or {}
         owner_conn = own_acc.get("business_conn_id", "") or ""
+        if owner_conn:
+            known_conns.add(owner_conn)
+        for hc in (own_acc.get("conn_history") or []):
+            if hc:
+                known_conns.add(str(hc))
+        for acc in list(db.tg_accounts.find({})):
+            a_uid = int(acc.get("uid") or 0)
+            if not a_uid:
+                continue
+            bc = str(acc.get("business_conn_id") or "")
+            if bc:
+                biz_owner_map[bc] = a_uid
+            for hc in (acc.get("conn_history") or []):
+                if hc:
+                    biz_owner_map[str(hc)] = a_uid
 
     for row in list(db.chat_logs.find({"role": "user"})):
         cid = int(row.get("chat_id") or 0)
         if not cid or cid < 0:
             continue
+        is_biz = bool(row.get("is_business"))
+        row_conn = str(row.get("business_conn_id") or "")
+        row_owner = int(row.get("owner_uid") or 0)
+        if owner_uid:
+            if is_biz:
+                belongs = (row_owner == int(owner_uid)) if row_owner else (row_conn in known_conns or biz_owner_map.get(row_conn) == int(owner_uid))
+                if not belongs:
+                    continue
+            elif cid != int(owner_uid):
+                continue
         sender = str(row.get("chat_title") or row.get("sender") or "").strip()
         if not _contact_matches(needle, sender):
             continue
-        is_biz = bool(row.get("is_business"))
         key = (cid, is_biz)
-        conn_id = owner_conn or row.get("business_conn_id", "") if is_biz else ""
+        conn_id = owner_conn or row_conn if is_biz else ""
         by_chat[key] = {
             "chat_id": cid,
             "uid": int(row.get("uid") or cid),

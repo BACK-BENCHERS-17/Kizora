@@ -1268,6 +1268,35 @@ def test_pm_counting_across_reconnects_crm_storage_and_identity_isolation():
     assert bot_dm.get("resolved_handle") == "@BilliMusicRobot"
     assert bot_dm["_ui_buttons"][0]["url"].startswith("https://t.me/BilliMusicRobot?text=")
 
+    # Multi-owner PM privacy isolation: 9601 must NOT see 9501's Business PMs or Bot PMs
+    db_mod.sync_save_tg_account(9601, username="devbiz", first_name="Dev", business_conn_id="conn_9601")
+    db_mod.sync_log_chat_message(7702, 9601, "Dev", "user", "hi inside 9501 biz", is_business=True, business_conn_id="conn_old")
+    db_mod.sync_log_chat_message(9501, 9501, "Khushi", "user", "secret bot dm", is_business=False)
+    db_mod.sync_log_chat_message(8352, 8352, "ClientX", "user", "hey dev", is_business=True, business_conn_id="conn_9601", owner_uid=9601, chat_title="ClientX")
+    dev_pms = db_mod.sync_list_account_pms(owner_uid=9601, limit=10)
+    assert dev_pms["total_business_pms"] == 1
+    assert dev_pms["total_other_pms"] == 0
+    assert dev_pms["contacts"][0]["chat_id"] == 8352
+
+    # Searching/listing PMs NEVER generates accidental "Hey!" send_dm buttons AND strips leaked tool syntax
+    from services.ai_router import _sanitize_model_output
+    pm_list_tool = _execute_tool("find_dm_contacts", {"action": "list_pms"}, uid=9601, chat_id=9601, speaker_uid=9601)
+    assert pm_list_tool["_ui_buttons"][0]["text"].startswith("Open: ")
+    tok_open = db_mod.sync_get_action_token(pm_list_tool["_ui_buttons"][0]["callback_data"])
+    assert tok_open["action"] == "run_prompt" and tok_open.get("text") is None
+
+    leaked = '<h3>PM Overview</h3><footer>Use <code>find_dm_contacts(action="read_chat", target_chat_id=CHAT_ID)</code> to view.</footer>'
+    cleaned = _sanitize_model_output(leaked)
+    assert "find_dm_contacts" not in cleaned and "CHAT_ID" not in cleaned
+
+    # "who is he kizora" in Business DM resolves partner_uid_hint automatically
+    seen_p_ids = []
+    with patch("services.ai_router.inspect_telegram_profile", side_effect=lambda h, tok, deep, k=0: seen_p_ids.append(k) or {"username": "id:8352", "display_name": "ClientX"}), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>Profile</h3><p>ClientX</p>"}, "Kizora Pro")):
+        run_agent_turn("who is he kizora", uid=9601, chat_id=8352, business_chat_only=True, speaker_uid=9601, partner_uid_hint=8352)
+    assert 8352 in seen_p_ids
+
+
 
 
 
