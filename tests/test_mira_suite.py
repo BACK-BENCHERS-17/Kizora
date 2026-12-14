@@ -894,7 +894,7 @@ def test_thinking_in_place_edit_and_market_technicals():
     png = render_technical_chart_png(sample_meta, candles)
     assert png and png[:4] == b"\x89PNG"
 
-    # AnimatedThinkingCard: start() sends 1 thinking msg -> update() & stream_finish() edit THAT SAME msg_id in place
+    # AnimatedThinkingCard: uses native <tg-thinking> sendRichMessageDraft in PM/Topics + in-place edit in Groups/Business PM
     calls = []
     def _fake_tg(method, payload):
         calls.append((method, dict(payload)))
@@ -907,10 +907,22 @@ def test_thinking_in_place_edit_and_market_technicals():
         card.stream_finish("<h3>Technical Read on GRAM</h3><p>Verified analysis.</p>")
 
     methods = [m for m, _ in calls]
-    assert methods[0] == "sendRichMessage"
-    assert methods[-1] == "editMessageText"
-    assert calls[-1][1]["message_id"] == 901
+    assert methods[0] == "sendRichMessageDraft"
+    assert "<tg-thinking>" in calls[0][1]["rich_message"]["html"]
+    assert methods[-1] == "sendRichMessage"
     assert "Technical Read on GRAM" in calls[-1][1]["rich_message"]["html"]
+
+    grp_calls = []
+    with patch("services.tg_ui._api_call", side_effect=lambda m, p: grp_calls.append((m, dict(p))) or {"ok": True, "result": {"message_id": 902}}):
+        gcard = AnimatedThinkingCard(None, -10012345, reply_to=56, enabled=True)
+        gcard.start("Checking @d3vsx...")
+        gcard.update("Writing the answer...")
+        gcard.stream_finish("<h3>Group Read</h3><p>Rich group HTML.</p>")
+
+    assert grp_calls[0][0] == "sendRichMessage"
+    assert "<tg-thinking>" not in grp_calls[0][1]["rich_message"]["html"]
+    assert grp_calls[-1][0] == "editMessageText"
+    assert "Group Read" in grp_calls[-1][1]["rich_message"]["html"]
 
     # Account PM counting & username UID resolution + follow-up profile inspection
     import models.db as db_mod
@@ -934,7 +946,7 @@ def test_thinking_in_place_edit_and_market_technicals():
         return {"ok": True}
 
     with patch("services.tg_ui._api_call", side_effect=_fake_rich_then_fail_edit):
-        c2 = AnimatedThinkingCard(None, 8063, reply_to=77, enabled=True)
+        c2 = AnimatedThinkingCard(None, -100999, reply_to=77, enabled=True)
         c2.start("Checking @d3vsx...")
         assert "<tg-thinking>" not in rich_calls[0][1]["rich_message"]["html"]
         c2.stream_finish("<h3><tg-emoji emoji-id=\"6125069714277278817\">✨</tg-emoji> Result</h3><table bordered striped><tr><th>K</th><td>V</td></tr></table>")

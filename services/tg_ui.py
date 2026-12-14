@@ -840,7 +840,7 @@ def should_show_thinking(query: str) -> bool:
 
 
 class AnimatedThinkingCard:
-    """Live thinking message that streams step progress + timer and edits in-place into the final answer."""
+    """Native Bot API 10.x <tg-thinking> draft streaming in PM/Topics + Rich in-place edit in Groups/Business PMs."""
 
     def __init__(
         self,
@@ -859,7 +859,9 @@ class AnimatedThinkingCard:
         self.message_thread_id = message_thread_id
         self.icon_key = icon_key or "think"
         self.enabled = bool(enabled)
+        self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
         self._lock = threading.RLock()
+        self._using_draft: bool = False
         self._msg_id: int = 0
         self._done: bool = False
         self._started_at: float = time.time()
@@ -867,51 +869,62 @@ class AnimatedThinkingCard:
         self._last_edit: float = 0.0
         self._last_rendered: str = ""
 
-    def _render_thinking_html(self) -> str:
+    def _render_thinking_html(self, draft_mode: bool = False) -> str:
         elapsed = max(1, int(time.time() - self._started_at))
         icon = pe(self.icon_key or "think", "⚙️")
         if not self._stages:
-            return f"{icon} <i>Thinking... ({elapsed}s)</i>"
-
-        completed = self._stages[:-1][-3:]
-        active = self._stages[-1]
-        parts: list[str] = []
-        for s in completed:
-            clean_s = s.lstrip("✓› ").strip()
-            parts.append(f"✓ {clean_s}")
-        active_clean = active.lstrip("✓› ").strip()
-        if any(k in active_clean.lower() for k in ("writing", "crafting", "synthesizing")):
-            parts.append(f"› Writing the answer... {elapsed}s")
+            body = f"{icon} <b>Kizora</b> — Thinking... ({elapsed}s)"
         else:
-            parts.append(f"› {active_clean} ({elapsed}s)")
-        trail = " ".join(parts)
-        return f"{icon} <i>{trail}</i>"
+            completed = self._stages[:-1][-3:]
+            active = self._stages[-1]
+            parts: list[str] = [f"✓ {s.lstrip('✓› ').strip()}" for s in completed]
+            active_clean = active.lstrip("✓› ").strip()
+            if any(k in active_clean.lower() for k in ("writing", "crafting", "synthesizing")):
+                parts.append(f"› Writing the answer... {elapsed}s")
+            else:
+                parts.append(f"› {active_clean} · {elapsed}s")
+            trail = "\n".join(parts) if draft_mode else " ".join(parts)
+            body = f"{icon} <b>Kizora</b>\n{trail}" if draft_mode else f"{icon} <i>{trail}</i>"
+        return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else body
 
     def _edit_thinking_now(self, force: bool = False):
         with self._lock:
-            if self._done or not self.enabled or not self._msg_id:
+            if self._done or not self.enabled:
+                return
+            if not self._using_draft and not self._msg_id:
                 return
             now = time.time()
-            if not force and (now - self._last_edit) < 1.1:
+            if not force and (now - self._last_edit) < (0.8 if self._using_draft else 1.1):
                 return
-            html_body = self._render_thinking_html()
+            html_body = self._render_thinking_html(draft_mode=self._using_draft)
             if html_body == self._last_rendered:
                 return
             self._last_edit = now
             self._last_rendered = html_body
-        edit_rich(
-            self.bot,
-            self.chat_id,
-            self._msg_id,
-            html_body,
-            business_connection_id=self.business_connection_id,
-            force_rich_only=True,
-        )
+            use_draft = self._using_draft
+            msg_id = self._msg_id
+        if use_draft:
+            send_rich_draft(
+                self.chat_id,
+                self.draft_id,
+                html_body,
+                can_stop=True,
+                message_thread_id=self.message_thread_id,
+            )
+        elif msg_id:
+            edit_rich(
+                self.bot,
+                self.chat_id,
+                msg_id,
+                html_body,
+                business_connection_id=self.business_connection_id,
+                force_rich_only=True,
+            )
 
     def _ticker_loop(self):
-        # Update elapsed seconds every ~2.5s up to 45s until stream_finish locks _done
-        for _ in range(18):
-            for _sub in range(10):
+        # Update elapsed seconds while tools/LLM run until stream_finish locks _done
+        for _ in range(24):
+            for _sub in range(8):
                 if self._done:
                     return
                 time.sleep(0.25)
@@ -929,7 +942,28 @@ class AnimatedThinkingCard:
                 self.icon_key = icon_key
             self._started_at = time.time()
             self._stages = [label.strip() or "Thinking..."]
-            init_html = self._render_thinking_html()
+            can_try_draft = bool(not self.business_connection_id and int(self.chat_id or 0) > 0)
+
+        if can_try_draft:
+            draft_html = self._render_thinking_html(draft_mode=True)
+            ok = send_rich_draft(
+                self.chat_id,
+                self.draft_id,
+                draft_html,
+                can_stop=True,
+                message_thread_id=self.message_thread_id,
+            )
+            if ok:
+                with self._lock:
+                    self._using_draft = True
+                    self._last_rendered = draft_html
+                    self._last_edit = time.time()
+                if not self._done:
+                    threading.Thread(target=self._ticker_loop, daemon=True).start()
+                return
+
+        init_html = self._render_thinking_html(draft_mode=False)
+        with self._lock:
             self._last_rendered = init_html
             self._last_edit = time.time()
         sent = send_rich(
@@ -944,8 +978,7 @@ class AnimatedThinkingCard:
         with self._lock:
             self._msg_id = msg_id
         if msg_id and not self._done:
-            t = threading.Thread(target=self._ticker_loop, daemon=True)
-            t.start()
+            threading.Thread(target=self._ticker_loop, daemon=True).start()
 
     def update(self, stage_label: str, icon_key: str = None):
         if not self.enabled or self._done:
@@ -966,10 +999,33 @@ class AnimatedThinkingCard:
         with self._lock:
             self._done = True
             msg_id = self._msg_id
+            using_draft = self._using_draft
         rich = strip_leading_emojis(sanitize_rich_html(final_html))
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
 
-        # When a full-screen effect is chosen, replace the temporary thinking bubble cleanly with a fresh sent message
+        if using_draft and not self.business_connection_id and int(self.chat_id or 0) > 0:
+            plain_preview = re.sub(r"<[^>]+>", "", rich).strip()
+            if len(rich) > 160 and len(plain_preview) > 90:
+                cut = max(45, len(plain_preview) // 2)
+                send_rich_draft(
+                    self.chat_id,
+                    self.draft_id,
+                    f"{pe(self.icon_key or 'sparkle', '✨')} {plain_preview[:cut]} ▌",
+                    can_stop=True,
+                    message_thread_id=self.message_thread_id,
+                )
+            send_rich(
+                self.bot,
+                self.chat_id,
+                full_text,
+                reply_to=self.reply_to,
+                reply_markup=reply_markup,
+                message_thread_id=self.message_thread_id,
+                effect_key=effect_key,
+            )
+            return
+
+        # When a full-screen effect is chosen on a message-edited bubble, replace cleanly with a fresh sent message
         if msg_id and effect_key and not self.business_connection_id and int(self.chat_id or 0) > 0:
             _api_call("deleteMessage", {"chat_id": self.chat_id, "message_id": msg_id})
             send_rich(
@@ -996,7 +1052,7 @@ class AnimatedThinkingCard:
             )
             if edited:
                 return
-            if not self.business_connection_id and int(self.chat_id or 0) > 0:
+            if not self.business_connection_id and self.chat_id:
                 _api_call("deleteMessage", {"chat_id": self.chat_id, "message_id": msg_id})
 
         send_rich(
