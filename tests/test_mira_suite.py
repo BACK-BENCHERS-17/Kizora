@@ -824,3 +824,89 @@ def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
     with patch("services.tg_ui._api_call", side_effect=_fake_api):
         send_rich(None, 8063, "Congrats!", effect_key="party")
     assert sent_payloads[0].get("message_effect_id") == "5046509860389126442"
+
+
+def test_thinking_in_place_edit_and_market_technicals():
+    from services.market_analytics import (
+        compute_technical_indicators,
+        format_grounded_market_block,
+        needs_market_analysis,
+        render_technical_chart_png,
+        wants_chart_image,
+    )
+    from services.tg_ui import AnimatedThinkingCard, should_show_thinking
+
+    assert should_show_thinking("give analytic chart") is True
+    assert should_show_thinking("technical read on GRAM TON") is True
+    assert needs_market_analysis("give analytic chart", history=[{"role": "assistant", "content": "TON (GRAM) is at $0.77"}]) is True
+    assert wants_chart_image("give analytic chart") is True
+
+    # Synthetic realistic 60-day downtrend OHLCV series
+    candles = []
+    p = 1.25
+    for i in range(60):
+        o = p
+        p = max(0.55, p * (0.992 if i < 55 else 1.004))
+        candles.append({
+            "ts": 1790000000 + i * 86400,
+            "open": o,
+            "high": max(o, p) * 1.015,
+            "low": min(o, p) * 0.985,
+            "close": p,
+            "volume": 5_000_000.0 if i < 58 else 2_000_000.0,
+            "quote_volume": p * (5_000_000.0 if i < 58 else 2_000_000.0),
+        })
+
+    tech = compute_technical_indicators(candles, live_price=p)
+    assert tech["candles_count"] == 60
+    assert len(tech["ma_table"]) >= 4
+    assert tech["adx"]["adx"] > 0
+    assert 0 <= tech["rsi"]["rsi14"] <= 100
+    assert "dif" in tech["macd"] and "dea" in tech["macd"] and "hist" in tech["macd"]
+    assert tech["bollinger"]["lower"] < tech["bollinger"]["mid"] < tech["bollinger"]["upper"]
+    assert tech["pivots"]["s1"] < tech["pivots"]["p"] < tech["pivots"]["r1"]
+    assert abs(tech["volume_ratio_20d"] - 0.40) < 0.1
+
+    sample_meta = {
+        "ok": True,
+        "symbol": "GRAM",
+        "name": "GRAM (formerly TON)",
+        "currency": "USD",
+        "price_usd": p,
+        "price_inr": p * 92.4,
+        "usd_inr_rate": 92.4,
+        "change_24h_pct": -1.7,
+        "change_7d_pct": -4.0,
+        "change_30d_pct": -29.0,
+        "change_1y_pct": -52.0,
+        "candle_source": "Binance Spot (GRAMUSDT)",
+        "technicals": tech,
+        "sources": [{"name": "CoinGecko", "url": "https://www.coingecko.com/en/coins/the-open-network"}],
+        "as_of_utc": "2026-12-14 08:00 UTC",
+        "unconnected_account_note": "Private exchange perp funding/OI unavailable without account connection.",
+    }
+    block = format_grounded_market_block(sample_meta)
+    assert "VERIFIED LIVE MARKET & TECHNICAL DATA" in block
+    assert "Private exchange perp funding/OI unavailable" in block
+
+    png = render_technical_chart_png(sample_meta, candles)
+    assert png and png[:4] == b"\x89PNG"
+
+    # AnimatedThinkingCard: start() sends 1 thinking msg -> update() & stream_finish() edit THAT SAME msg_id in place
+    calls = []
+    def _fake_tg(method, payload):
+        calls.append((method, dict(payload)))
+        return {"ok": True, "result": {"message_id": 901}}
+
+    with patch("services.tg_ui._api_call", side_effect=_fake_tg):
+        card = AnimatedThinkingCard(None, 8063, reply_to=55, enabled=True)
+        card.start("Analyzing live market data...")
+        card.update("Web search: GRAM TON · 8 sources")
+        card.stream_finish("<h3>Technical Read on GRAM</h3><p>Verified analysis.</p>")
+
+    methods = [m for m, _ in calls]
+    assert methods[0] == "sendRichMessage"
+    assert methods[-1] == "editMessageText"
+    assert calls[-1][1]["message_id"] == 901
+    assert "Technical Read on GRAM" in calls[-1][1]["rich_message"]["html"]
+

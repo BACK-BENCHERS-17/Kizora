@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+import threading
 import time
 import httpx
 
@@ -294,6 +295,8 @@ def edit_topic(chat_id: int, message_thread_id: int, name: str = None, icon_key:
 
 
 _QUESTION_THEMES = (
+    (re.compile(r"\b(chart|analytic|technical|rsi|macd|adx|support|resistance|pivot|bollinger|candlestick|nifty|sensex|gram|toncoin|ton|btc|eth|sol|crypto|stock|market)\b", re.I),
+     {"reaction": "📊", "icon_key": "search", "stage": "Analyzing live market data & technicals...", "done_reaction": "✨"}),
     (re.compile(r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|\b(?:domain|dns|website|site|webpage|url|link)\b)", re.I),
      {"reaction": "🌐", "icon_key": "globe", "stage": "Inspecting domain, DNS & live site...", "done_reaction": "✨"}),
     (re.compile(r"\b(table|compare|comparison|breakdown|matrix|rows|columns|summary|summarize|overview)\b", re.I),
@@ -306,9 +309,9 @@ _QUESTION_THEMES = (
      {"reaction": "🎬", "icon_key": "rocket", "stage": "Fetching media stream...", "done_reaction": "🔥"}),
     (re.compile(r"\b(remind|schedule|alarm|daily|tomorrow|briefing|timer)\b", re.I),
      {"reaction": "⏰", "icon_key": "bell", "stage": "Scheduling timeline...", "done_reaction": "👍"}),
-    (re.compile(r"\b(ton|wallet|stars|xtr|balance|crypto|btc|eth|coin|price)\b", re.I),
+    (re.compile(r"\b(wallet|stars|xtr|balance|price|rate|usd|inr|gold|silver|forex)\b", re.I),
      {"reaction": "💎", "icon_key": "wallet", "stage": "Checking live market & wallet...", "done_reaction": "🔥"}),
-    (re.compile(r"\b(search|news|latest|today|weather|forecast|trending|update|current|2026|2027)\b", re.I),
+    (re.compile(r"\b(search|sea+rch|news|latest|today|weather|forecast|trending|update|current|2026|2027|research|find|check)\b", re.I),
      {"reaction": "🔍", "icon_key": "search", "stage": "Searching the live web...", "done_reaction": "✨"}),
 )
 
@@ -445,7 +448,14 @@ def send_rich(
         return bot.send_message(chat_id, plain[:4096], **kwargs)
 
 
-def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
+def edit_rich(
+    bot,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup=None,
+    business_connection_id: str = None,
+):
     global _CUSTOM_EMOJI_SUPPORTED
     rich_html = sanitize_rich_html(text)
     if _CUSTOM_EMOJI_SUPPORTED is False:
@@ -456,6 +466,8 @@ def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
         "message_id": int(message_id),
         "rich_message": {"html": rich_html[:32000]},
     }
+    if business_connection_id:
+        payload["business_connection_id"] = business_connection_id
     mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
     if mk:
         payload["reply_markup"] = mk
@@ -466,7 +478,7 @@ def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
 
     desc = (res.get("description") or "").lower()
     if "message is not modified" in desc:
-        return None
+        return True
 
     if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
@@ -479,6 +491,23 @@ def edit_rich(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
             return _DictMsg(res2.get("result", {})) if isinstance(res2.get("result"), dict) else True
 
     classic = strip_tg_emoji(to_classic_html(rich_html))[:4096]
+    classic_payload: dict = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": classic,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if business_connection_id:
+        classic_payload["business_connection_id"] = business_connection_id
+    if mk:
+        classic_payload["reply_markup"] = _serialize_markup(reply_markup, strip_icons=True)
+    res_cls = _api_call("editMessageText", classic_payload)
+    if res_cls.get("ok") or "message is not modified" in (res_cls.get("description") or "").lower():
+        return _DictMsg(res_cls.get("result", {})) if isinstance(res_cls.get("result"), dict) else True
+
+    if bot is None:
+        return None
     kwargs: dict = {"parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup is not None:
         kwargs["reply_markup"] = (
@@ -716,21 +745,24 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
 
 _THINKING_TRIGGER_RE = re.compile(
     r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|"
-    r"\b(?:search|latest|news|weather|table|compare|pdf|script|debug|generate\s+image|analyze|research)\b)",
+    r"\b(?:search|sea+rch|latest|news|weather|table|compare|pdf|script|debug|generate\s+image|"
+    r"analyze|analysis|analytic|research|chart|technical|levels?|support|resistance|rsi|macd|adx|"
+    r"bollinger|pivot|ton|toncoin|gram|btc|bitcoin|eth|sol|solana|crypto|stock|nifty|sensex|"
+    r"price|rate|market|forecast|explain|audit|check)\b)",
     re.I,
 )
 
 
 def should_show_thinking(query: str) -> bool:
-    """Show the animated thinking cloud only for research/tools/heavy prompts, keeping normal chat clean and instant."""
+    """Show the live thinking process for research, market analysis, charts, domains, code & multi-step prompts."""
     q = (query or "").strip()
-    if len(q) >= 120 or len(q.split()) >= 18:
+    if len(q) >= 100 or len(q.split()) >= 15:
         return True
     return bool(_THINKING_TRIGGER_RE.search(q))
 
 
 class AnimatedThinkingCard:
-    """Selective Bot API 10.x live self-updating draft using Kizora's animated custom emojis."""
+    """Live thinking message that streams step progress + timer and edits in-place into the final answer."""
 
     def __init__(
         self,
@@ -749,65 +781,142 @@ class AnimatedThinkingCard:
         self.message_thread_id = message_thread_id
         self.icon_key = icon_key or "think"
         self.enabled = bool(enabled)
-        self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
+        self._lock = threading.RLock()
+        self._msg_id: int = 0
+        self._done: bool = False
+        self._started_at: float = time.time()
         self._stages: list[str] = []
-        self._last_update = 0.0
+        self._last_edit: float = 0.0
+        self._last_rendered: str = ""
 
-    def _push_draft(self, html_body: str):
-        if not self.enabled or self.business_connection_id or int(self.chat_id) <= 0:
-            return
-        _BG_UI_POOL.submit(
-            send_rich_draft,
+    def _render_thinking_html(self) -> str:
+        elapsed = max(1, int(time.time() - self._started_at))
+        icon = pe(self.icon_key or "think", "⚙️")
+        if not self._stages:
+            return f"<tg-thinking>{icon} <i>Thinking... ({elapsed}s)</i></tg-thinking>"
+
+        completed = self._stages[:-1][-3:]
+        active = self._stages[-1]
+        parts: list[str] = []
+        for s in completed:
+            clean_s = s.lstrip("✓› ").strip()
+            parts.append(f"✓ {clean_s}")
+        active_clean = active.lstrip("✓› ").strip()
+        if any(k in active_clean.lower() for k in ("writing", "crafting", "synthesizing")):
+            parts.append(f"› Writing the answer... {elapsed}s")
+        else:
+            parts.append(f"› {active_clean} ({elapsed}s)")
+        trail = " ".join(parts)
+        return f"<tg-thinking>{icon} <i>{trail}</i></tg-thinking>"
+
+    def _edit_thinking_now(self, force: bool = False):
+        with self._lock:
+            if self._done or not self.enabled or not self._msg_id:
+                return
+            now = time.time()
+            if not force and (now - self._last_edit) < 1.1:
+                return
+            html_body = self._render_thinking_html()
+            if html_body == self._last_rendered:
+                return
+            self._last_edit = now
+            self._last_rendered = html_body
+        edit_rich(
+            self.bot,
             self.chat_id,
-            self.draft_id,
+            self._msg_id,
             html_body,
-            True,
-            self.message_thread_id,
+            business_connection_id=self.business_connection_id,
         )
+
+    def _ticker_loop(self):
+        # Update elapsed seconds every ~2.5s up to 45s until stream_finish locks _done
+        for _ in range(18):
+            for _sub in range(10):
+                if self._done:
+                    return
+                time.sleep(0.25)
+            if self._done:
+                return
+            self._edit_thinking_now(force=False)
 
     def start(self, label: str = "Thinking...", icon_key: str = None):
         if not self.enabled:
             return
-        if icon_key:
-            self.icon_key = icon_key
-        self._stages = [label]
-        self._last_update = time.time()
-        self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b> — {label}</tg-thinking>")
+        with self._lock:
+            if self._done:
+                return
+            if icon_key:
+                self.icon_key = icon_key
+            self._started_at = time.time()
+            self._stages = [label.strip() or "Thinking..."]
+            init_html = self._render_thinking_html()
+            self._last_rendered = init_html
+            self._last_edit = time.time()
+        sent = send_rich(
+            self.bot,
+            self.chat_id,
+            init_html,
+            reply_to=self.reply_to,
+            business_connection_id=self.business_connection_id,
+            message_thread_id=self.message_thread_id,
+        )
+        msg_id = int(getattr(sent, "message_id", 0) or 0)
+        with self._lock:
+            self._msg_id = msg_id
+        if msg_id and not self._done:
+            t = threading.Thread(target=self._ticker_loop, daemon=True)
+            t.start()
 
     def update(self, stage_label: str, icon_key: str = None):
-        if not self.enabled:
+        if not self.enabled or self._done:
             return
-        if icon_key:
-            self.icon_key = icon_key
         stage = (stage_label or "").strip()
         if not stage:
             return
-        if not self._stages or self._stages[-1] != stage:
-            self._stages.append(stage)
-        now = time.time()
-        if now - self._last_update < 0.2:
-            return
-        self._last_update = now
-        trail = "\n".join(
-            f"{pe('mascot') if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
-            for idx, s in enumerate(self._stages[-4:])
-        )
-        self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b>\n{trail}</tg-thinking>")
+        with self._lock:
+            if self._done:
+                return
+            if icon_key:
+                self.icon_key = icon_key
+            if not self._stages or self._stages[-1] != stage:
+                self._stages.append(stage)
+        self._edit_thinking_now(force=False)
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None, effect_key: str = None):
+        with self._lock:
+            self._done = True
+            msg_id = self._msg_id
         rich = strip_leading_emojis(sanitize_rich_html(final_html))
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
-        if self.enabled and not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 160:
-            plain_preview = re.sub(r"<[^>]+>", "", rich).strip()
-            if len(plain_preview) > 90:
-                cut = max(45, len(plain_preview) // 2)
-                send_rich_draft(
-                    self.chat_id,
-                    self.draft_id,
-                    f"{pe('mascot')} {plain_preview[:cut]} ▌",
-                    can_stop=True,
-                    message_thread_id=self.message_thread_id,
-                )
+
+        # When a full-screen effect is chosen, replace the temporary thinking bubble cleanly with a fresh sent message
+        if msg_id and effect_key and not self.business_connection_id and int(self.chat_id or 0) > 0:
+            _api_call("deleteMessage", {"chat_id": self.chat_id, "message_id": msg_id})
+            send_rich(
+                self.bot,
+                self.chat_id,
+                full_text,
+                reply_to=self.reply_to,
+                reply_markup=reply_markup,
+                business_connection_id=self.business_connection_id,
+                message_thread_id=self.message_thread_id,
+                effect_key=effect_key,
+            )
+            return
+
+        if msg_id:
+            edited = edit_rich(
+                self.bot,
+                self.chat_id,
+                msg_id,
+                full_text,
+                reply_markup=reply_markup,
+                business_connection_id=self.business_connection_id,
+            )
+            if edited:
+                return
+
         send_rich(
             self.bot,
             self.chat_id,

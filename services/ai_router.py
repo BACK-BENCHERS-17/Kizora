@@ -36,6 +36,11 @@ from services.pdf_service import (
     generate_pdf_document,
     generate_text_file,
 )
+from services.market_analytics import (
+    analyze_market_asset,
+    format_grounded_market_block,
+    needs_market_analysis,
+)
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -149,6 +154,15 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - If the user asks about a Telegram @username / t.me link (or replies mentioning `@handle`), present all visible public profile details cleanly (Display name, Bio & extracted channels/sites, Photo/visibility note, plus security/handle-reuse caveats and an offer to open unvisited bio URLs). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
 - In Telegram Business PM chats (`business_chat_only`), treat the chat cleanly like a 3-participant group chat (Business Owner, Chat Partner, and you Kizora AI) — keep memory strictly scoped to this chat, address the right participant clearly, and NEVER write manual prefixes like 'Kizora for ...' inside your text.
 - Animated Screen Effects (<effect key="..."/>): ONLY on genuinely special/milestone messages (congrats, celebration, huge win, warm gratitude, playful roast — NEVER on ordinary questions), optionally include one <effect key="party"/> (🎉 confetti), <effect key="fire"/> (🔥), <effect key="heart"/> (❤️), <effect key="like"/> (👍), or <effect key="poop"/> (💩 playful roast).
+- VERIFIED MARKET & TECHNICAL ANALYSIS (Strict Legality & Zero Fabrication):
+  * Whenever VERIFIED LIVE MARKET & TECHNICAL DATA is provided or market_analysis runs, present a sharp, structured institutional-grade analysis based ONLY on those real verified figures:
+    1) Spot price (USD & INR) + 24h / 7d / 30d (and 52w/1y if relevant) performance + brief cross-exchange spot verification.
+    2) Trend section with a crisp <table bordered striped> comparing Moving Averages (5d, 10d, 20d, 50d) and ADX(+DI/-DI) trend strength.
+    3) Momentum (RSI(14), MACD DIF/DEA/HIST & cross state, Stoch %K/%D & KDJ).
+    4) Volume vs 20-day average and what participation implies.
+    5) Key Support & Resistance Levels (Swing Low/High, Pivots S1/S2/P/R1/R2, Bollinger Bands) + concise actionable Read.
+    6) Strict honesty: NEVER fabricate numbers, private broker perp figures (funding/OI/leverage), or unavailable stats — clearly disclose what could not be pulled if an exchange/account is not connected.
+  * When an analytic chart PNG is generated automatically for chart queries, avoid inventing image URLs (Telegram delivers the chart image automatically).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - Emoji hygiene (STRICT): NEVER start your reply with a standalone emoji or <tg-emoji> icon line. Keep body text clean; use 0–2 normal inline emojis ONLY if genuinely helpful.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
@@ -169,6 +183,7 @@ OUTPUT FORMAT (Telegram Rich HTML):
 
 _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - web_search(query): Live web, news, crypto, weather & forex search
+- market_analysis(symbol_or_query, include_chart): Verified multi-source spot/FX quotes + full daily OHLCV technical indicators (MA stack, ADX/+DI/-DI, RSI, MACD, Stoch/KDJ, Bollinger, Pivots, 20d Volume ratio) + optional candlestick PNG chart
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
 - find_dm_contacts(name_query, message_text): Search matching PM/DM contacts by name and show clickable send buttons
 - inspect_telegram_profile(username): Look up public Telegram @username profile, display name, bio, photo & links
@@ -194,6 +209,21 @@ _OPENAI_TOOLS = [
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "market_analysis",
+            "description": "Fetch verified live prices, multi-exchange quotes, and computed daily OHLCV technical indicators (SMA, ADX/+DI/-DI, RSI, MACD, Stoch/KDJ, Bollinger, Pivots, Volume ratio) plus optional dark-mode technical chart PNG for any crypto, stock, index, gold/silver, or forex pair.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol_or_query": {"type": "string"},
+                    "include_chart": {"type": "boolean", "description": "Set true when user requests a visual chart/graph"},
+                },
+                "required": ["symbol_or_query"],
             },
         },
     },
@@ -874,6 +904,7 @@ def call_free_llm(
 
 _STAGE_LABELS = {
     "web_search": "Searching live web...",
+    "market_analysis": "Analyzing live market data & OHLCV indicators...",
     "fetch_webpage": "Inspecting domain & site...",
     "inspect_telegram_profile": "Inspecting Telegram profile...",
     "manage_memory": "Updating memory...",
@@ -897,6 +928,17 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
         if tool_name == "web_search":
             q = str(args.get("query", "")).strip()
             return {"query": q, "results": web_search_free(q, max_results=6)}
+
+        if tool_name == "market_analysis":
+            sym_q = str(args.get("symbol_or_query") or args.get("query") or "").strip()
+            inc_chart = bool(args.get("include_chart", False))
+            m_res = analyze_market_asset(sym_q, include_chart=inc_chart)
+            cb = m_res.pop("_chart_bytes", None)
+            if cb:
+                m_res["_image_bytes"] = cb
+                m_res["filename"] = m_res.pop("_chart_filename", "technical_chart.png")
+                m_res["caption"] = m_res.pop("_chart_caption", "Daily Technical Chart")
+            return m_res
 
         if tool_name == "inspect_telegram_profile":
             uname = str(args.get("username", "")).strip()
@@ -1184,9 +1226,10 @@ def run_agent_turn(
 
     live_blocks: list[str] = []
     tools_used: list[str] = []
+    generated_images: list = []
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
     if tg_handles:
-        _emit_status("Inspecting Telegram profile...")
+        _emit_status(f"Checking Telegram {', '.join('@' + h for h in tg_handles[:2])}...")
         hfuts = [_SEARCH_POOL.submit(inspect_telegram_profile, h, config.BOT_TOKEN) for h in tg_handles]
         profiles = []
         for f in hfuts:
@@ -1200,7 +1243,7 @@ def run_agent_turn(
 
     domains = _extract_domains_from_query(query) if (enable_tools and not image_data) else []
     if domains:
-        _emit_status("🌐 Checking domain DNS & live pages...")
+        _emit_status(f"Domain & DNS check: {', '.join(domains[:2])}...")
         futs = [_SEARCH_POOL.submit(fetch_webpage_text, d) for d in domains]
         inspected = []
         for f in futs:
@@ -1212,15 +1255,56 @@ def run_agent_turn(
             tools_used.append("fetch_webpage")
             live_blocks.append("LIVE DOMAIN / WEBSITE INSPECTION (exact DNS & page data):\n" + json.dumps(inspected, ensure_ascii=False)[:3200])
 
-    if enable_tools and not image_data and _needs_auto_web_search(query):
-        _emit_status("🔍 Searching live web...")
-        sr = run_web_search(query, max_results=6)
-        hits = sr.get("results", [])
-        if hits:
-            tools_used.append("web_search")
-            live_blocks.append(sr.get("grounded_block", "")[:3000])
+    want_mkt = bool(enable_tools and not image_data and needs_market_analysis(query, history=history))
+    want_web = bool(enable_tools and not image_data and _needs_auto_web_search(query))
+
+    mkt_fut = _SEARCH_POOL.submit(analyze_market_asset, query, history) if want_mkt else None
+    web_fut = _SEARCH_POOL.submit(run_web_search, query, 8) if want_web else None
+
+    if want_mkt and want_web:
+        _emit_status("Fetching market OHLCV & live web sources...")
+    elif want_mkt:
+        _emit_status("Fetching market OHLCV & technical indicators...")
+    elif want_web:
+        _emit_status(f"Web search: {query[:44]}...")
+
+    if mkt_fut:
+        try:
+            m_res = mkt_fut.result(timeout=9)
+            if m_res and m_res.get("ok"):
+                tools_used.append("market_analysis")
+                cb = m_res.pop("_chart_bytes", None)
+                if cb:
+                    generated_images.append({
+                        "url": "",
+                        "bytes": cb,
+                        "filename": m_res.pop("_chart_filename", "technical_chart.png"),
+                        "caption": m_res.pop("_chart_caption", "Daily Technical Chart"),
+                    })
+                n_src = len(m_res.get("sources") or [])
+                c_cnt = (m_res.get("technicals") or {}).get("candles_count", 0)
+                _emit_status(f"Market data: {m_res.get('symbol')} · {c_cnt}d closes ({n_src} sources)")
+                mkt_block = format_grounded_market_block(m_res)
+                if mkt_block:
+                    live_blocks.append(mkt_block[:3800])
+        except Exception:
+            pass
+
+    if web_fut:
+        try:
+            sr = web_fut.result(timeout=7)
+            hits = sr.get("results", [])
+            if hits:
+                tools_used.append("web_search")
+                clean_q_lbl = (sr.get("clean_query") or query)[:42]
+                _emit_status(f"Web search: {clean_q_lbl} · {len(hits)} sources")
+                live_blocks.append(sr.get("grounded_block", "")[:3200])
+        except Exception:
+            pass
 
     live_search_block = "\n\n".join(live_blocks)
+    if live_blocks or want_mkt or want_web or domains or tg_handles:
+        _emit_status("Writing the answer...")
 
     model_label = MODEL_CATALOG.get(model_key, MODEL_CATALOG["auto:smart"])["label"]
     persona_base = PERSONAS.get(persona, PERSONAS["default"])
@@ -1251,7 +1335,6 @@ def run_agent_turn(
     else:
         messages.append({"role": "user", "content": query})
 
-    generated_images: list = []
     generated_videos: list[dict] = []
     generated_pdfs: list[dict] = []
     ui_buttons: list[dict] = []
@@ -1260,10 +1343,15 @@ def run_agent_turn(
 
     def _collect_side_effects(t_name: str, t_res: dict):
         nonlocal trigger_widget
-        if t_name == "generate_image" and (t_res.get("image_url") or t_res.get("_image_bytes")):
+        if t_name in ("generate_image", "market_analysis") and (t_res.get("image_url") or t_res.get("_image_bytes")):
             img_b = t_res.pop("_image_bytes", None)
             if img_b:
-                generated_images.append({"url": t_res.get("image_url", ""), "bytes": img_b, "filename": t_res.get("filename", "kizora_image.webp")})
+                generated_images.append({
+                    "url": t_res.get("image_url", ""),
+                    "bytes": img_b,
+                    "filename": t_res.get("filename", "kizora_image.webp"),
+                    "caption": t_res.get("caption", "Generated by Kizora AI"),
+                })
             elif t_res.get("image_url"):
                 generated_images.append(t_res["image_url"])
         if t_name == "generate_video" and (t_res.get("video_url") or t_res.get("_video_bytes")):

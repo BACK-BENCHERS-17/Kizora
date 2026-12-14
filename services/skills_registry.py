@@ -68,6 +68,11 @@ BUILTIN_SKILLS = {
         "description": "TON wallet checks, bounded transfers, Stars plans & live crypto prices",
         "instructions": "Use wallet_action and live market search for accurate TON balances and transfer links.",
     },
+    "market_technical_analysis": {
+        "name": "market_technical_analysis",
+        "description": "Full verified OHLCV technical & multi-source market analysis (crypto, stocks, indices, commodities, FX) plus candlestick chart PNG",
+        "instructions": "Call market_analysis for any crypto/stock/index/commodity price, trend, ADX/RSI/MACD/Bollinger/Pivot levels, or analytic chart. Present exact verified figures, a <table bordered striped> trend breakdown, and honestly disclose any unconnected private account/perp data.",
+    },
 }
 
 

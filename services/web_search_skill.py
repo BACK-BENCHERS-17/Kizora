@@ -30,7 +30,8 @@ _WIKI_HEADERS = {
 _WEB_INTENT_RE = re.compile(
     r"\b("
     r"latest|today|tonight|tomorrow|news|price|rate|rates|usd|inr|eur|gbp|gold|silver|petrol|diesel|"
-    r"crypto|btc|eth|sol|ton|stock|nifty|sensex|ipo|score|match|cricket|ipl|"
+    r"crypto|btc|eth|sol|ton|toncoin|gram|stock|nifty|sensex|ipo|score|match|cricket|ipl|"
+    r"technical|analytic|chart|analysis|support|resistance|pivot|rsi|macd|adx|market|"
     r"live|weather|forecast|temperature|mausam|khabar|taza|bhav|who|when|where|what|release|version|update|review|compare|vs|"
     r"batao|kya|kaun|kab|kaise|kitna|aaj|kal|khojo|sea+rch|serch|seach|find|information|about|details"
     r")\b",
