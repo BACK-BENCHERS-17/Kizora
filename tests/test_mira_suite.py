@@ -1224,6 +1224,51 @@ def test_pm_counting_across_reconnects_crm_storage_and_identity_isolation():
         sn = _execute_tool("find_dm_contacts", {"action": "send_now", "name_query": "Payal", "message_text": "Hello Payal, sharing API rates!"}, uid=9501, chat_id=9501, speaker_uid=9501)
     assert sn["ok"] is True and sn["sent_to"] == "Payal" and mock_send.call_count == 1
 
+    # Channel posts via rich_message + stickers + follow-up "send all posts" + leading space-emoji strip + @bot resolve
+    from types import SimpleNamespace
+    from services.tg_ui import strip_leading_emojis
+    from services.web_search_skill import fetch_channel_posts
+
+    assert strip_leading_emojis("🙂 I've looked for that") == "I've looked for that"
+
+    def fake_ch_get(url, **kw):
+        if "t.me/s/" in url:
+            return SimpleNamespace(status_code=200, url="https://t.me/oureeden", text="")
+        if "getUserPersonalChatMessages" in url:
+            return SimpleNamespace(json=lambda: {
+                "ok": True,
+                "result": [
+                    {"message_id": 5, "date": 1794469996, "rich_message": {"blocks": [{"type": "video", "video": {"file_id": "vid_post_5", "duration": 21}}, {"type": "pullquote", "text": "This Song"}]}},
+                    {"message_id": 6, "date": 1796527851, "sticker": {"file_id": "st_post_6", "emoji": "🐱", "is_video": True}},
+                ],
+            })
+        return SimpleNamespace(json=lambda: {"ok": False})
+
+    with patch("services.web_search_skill._HTTP.get", side_effect=fake_ch_get):
+        posts, media = fetch_channel_posts("oureeden", bot_token="tok", known_uid=8867)
+    assert len(posts) == 2 and "This Song" in posts[0]["text"]
+    assert any(m["kind"] == "video" and m["file_id"] == "vid_post_5" for m in media)
+    assert any(m["kind"] == "sticker" and m["file_id"] == "st_post_6" for m in media)
+
+    # Follow-up "send all posts" inspects @oureeden from history and attaches channel videos & stickers
+    with patch("services.ai_router.inspect_telegram_profile", return_value={"username": "@oureeden", "channel_posts": posts, "channel_media": media}), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>Channel Posts</h3><p>Sent all posts.</p>"}, "Kizora Pro")):
+        res_posts = run_agent_turn(
+            "send all posts",
+            uid=9501,
+            history=[{"role": "user", "content": "View the latest posts from @oureeden"}],
+        )
+    assert any(v["url"] == "vid_post_5" for v in res_posts["videos"])
+    assert "st_post_6" in res_posts["stickers"]
+
+    # Sending message to @BilliMusicRobot resolves via getChat and returns working prefilled deep-link fallback if Bot API blocks direct send
+    with patch("services.ai_router._HTTP.get", return_value=SimpleNamespace(json=lambda: {"ok": True, "result": {"id": 8929948747, "first_name": "Billi Music"}})), \
+         patch("services.tg_ui._api_call", return_value={"ok": False, "description": "Forbidden: bots can't send messages to bots"}):
+        bot_dm = _execute_tool("find_dm_contacts", {"action": "send_now", "name_query": "@BilliMusicRobot", "message_text": "hello test"}, uid=9501, chat_id=9501, speaker_uid=9501)
+    assert bot_dm.get("resolved_handle") == "@BilliMusicRobot"
+    assert bot_dm["_ui_buttons"][0]["url"].startswith("https://t.me/BilliMusicRobot?text=")
+
+
 
 
 

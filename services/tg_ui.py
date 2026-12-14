@@ -233,7 +233,7 @@ def strip_tg_emoji(html_text: str) -> str:
 
 
 _LEADING_EMOJI_RE = re.compile(
-    r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)+\s*(?:\n+|$)",
+    r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)(?:\s+|$)",
     re.S | re.I,
 )
 

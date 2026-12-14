@@ -412,6 +412,189 @@ _DOMAIN_TOKEN_RE = re.compile(
 )
 
 
+def _extract_rich_blocks_text_and_media(blocks: list) -> tuple[list[str], list[dict]]:
+    texts: list[str] = []
+    media: list[dict] = []
+    for blk in blocks or []:
+        if not isinstance(blk, dict):
+            continue
+        if blk.get("text"):
+            texts.append(str(blk["text"]).strip())
+        for key in ("rich_texts",):
+            if isinstance(blk.get(key), list):
+                for rt in blk[key]:
+                    if isinstance(rt, dict) and rt.get("text"):
+                        texts.append(str(rt["text"]).strip())
+        if blk.get("type") == "video" and isinstance(blk.get("video"), dict) and blk["video"].get("file_id"):
+            media.append({"kind": "video", "file_id": blk["video"]["file_id"], "duration": blk["video"].get("duration", 0)})
+        elif blk.get("type") == "photo" and isinstance(blk.get("photo"), list) and blk["photo"]:
+            fid = blk["photo"][-1].get("file_id")
+            if fid:
+                media.append({"kind": "photo", "file_id": fid})
+        elif blk.get("type") == "audio" and isinstance(blk.get("audio"), dict) and blk["audio"].get("file_id"):
+            media.append({"kind": "audio", "file_id": blk["audio"]["file_id"]})
+        if isinstance(blk.get("blocks"), list):
+            sub_t, sub_m = _extract_rich_blocks_text_and_media(blk["blocks"])
+            texts.extend(sub_t)
+            media.extend(sub_m)
+    return [t for t in texts if t], media
+
+
+def _parse_bot_api_post(pm: dict, ch_uname: str = "") -> dict | None:
+    if not isinstance(pm, dict):
+        return None
+    if pm.get("channel_chat_created") or pm.get("new_chat_title") or pm.get("pinned_message"):
+        if not (pm.get("text") or pm.get("caption") or pm.get("rich_message")):
+            return None
+    mid = int(pm.get("message_id") or 0)
+    txt_parts: list[str] = []
+    if pm.get("text"):
+        txt_parts.append(str(pm["text"]).strip())
+    if pm.get("caption"):
+        txt_parts.append(str(pm["caption"]).strip())
+    media: list[dict] = []
+    if isinstance(pm.get("rich_message"), dict):
+        rt, rm = _extract_rich_blocks_text_and_media(pm["rich_message"].get("blocks") or [])
+        txt_parts.extend(rt)
+        media.extend(rm)
+    if isinstance(pm.get("photo"), list) and pm["photo"]:
+        fid = pm["photo"][-1].get("file_id")
+        if fid:
+            media.append({"kind": "photo", "file_id": fid})
+    if isinstance(pm.get("video"), dict) and pm["video"].get("file_id"):
+        media.append({"kind": "video", "file_id": pm["video"]["file_id"], "duration": pm["video"].get("duration", 0)})
+    if isinstance(pm.get("animation"), dict) and pm["animation"].get("file_id"):
+        media.append({"kind": "video", "file_id": pm["animation"]["file_id"]})
+    if isinstance(pm.get("sticker"), dict) and pm["sticker"].get("file_id"):
+        st = pm["sticker"]
+        media.append({"kind": "sticker", "file_id": st["file_id"], "emoji": st.get("emoji", ""), "is_video": bool(st.get("is_video"))})
+    if isinstance(pm.get("audio"), dict) and pm["audio"].get("file_id"):
+        media.append({"kind": "audio", "file_id": pm["audio"]["file_id"]})
+    if isinstance(pm.get("document"), dict) and pm["document"].get("file_id"):
+        media.append({"kind": "document", "file_id": pm["document"]["file_id"], "filename": pm["document"].get("file_name", "")})
+
+    clean_text = " ".join(p for p in txt_parts if p).strip()
+    if not clean_text and not media:
+        return None
+    from datetime import datetime, timezone
+    dt_str = ""
+    if pm.get("date"):
+        try:
+            dt_str = datetime.fromtimestamp(int(pm["date"]), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except Exception:
+            dt_str = str(pm["date"])
+    return {
+        "message_id": mid,
+        "url": f"https://t.me/{ch_uname.lstrip('@')}/{mid}" if ch_uname and mid else "",
+        "date": dt_str,
+        "text": clean_text[:280],
+        "media": media,
+        "media_summary": ", ".join(f"{m['kind']}" for m in media) if media else "text",
+    }
+
+
+def _find_personal_channel_owner_uid(ch_uname: str, bot_token: str) -> int:
+    target = (ch_uname or "").strip().lstrip("@").lower()
+    if not target or not bot_token:
+        return 0
+    try:
+        from models.db import get_sync_db, sync_get_config, sync_set_config
+        cached = sync_get_config(f"pchat_owner:{target}")
+        if cached:
+            return int(cached)
+        cand_uids: list[int] = []
+        for acc in list(get_sync_db().tg_accounts.find({})):
+            if acc.get("uid"):
+                cand_uids.append(int(acc["uid"]))
+        for u in list(get_sync_db().users.find({}))[:15]:
+            if u.get("uid") and int(u["uid"]) not in cand_uids:
+                cand_uids.append(int(u["uid"]))
+        for cid_u in cand_uids[:12]:
+            try:
+                c = _HTTP.get(f"https://api.telegram.org/bot{bot_token}/getChat", params={"chat_id": cid_u}, timeout=3.5).json().get("result") or {}
+                pc = c.get("personal_chat") or {}
+                pc_un = str(pc.get("username") or "").strip().lstrip("@").lower()
+                if pc_un:
+                    sync_set_config(f"pchat_owner:{pc_un}", int(cid_u))
+                if pc_un == target:
+                    return int(cid_u)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0
+
+
+def fetch_channel_posts(channel_uname: str, bot_token: str = "", known_uid: int = 0, limit: int = 12) -> tuple[list[dict], list[dict]]:
+    """Fetch real channel posts via t.me/s/<channel> or Bot API 10.0 getUserPersonalChatMessages."""
+    uname = (channel_uname or "").strip().lstrip("@")
+    posts: list[dict] = []
+    media_out: list[dict] = []
+
+    if uname:
+        try:
+            r = _HTTP.get(f"https://t.me/s/{uname}", headers=_HEADERS, timeout=6.0)
+            if r.status_code == 200 and "/s/" in str(r.url):
+                soup = BeautifulSoup(r.text, "html.parser")
+                for wrap in soup.select(".tgme_widget_message_wrap")[-limit:]:
+                    box = wrap.select_one(".tgme_widget_message")
+                    dp = (box.get("data-post") or "") if box else ""
+                    pid = dp.split("/")[-1] if "/" in dp else ""
+                    txt_el = wrap.select_one(".tgme_widget_message_text")
+                    dt_el = wrap.select_one("a.tgme_widget_message_date time")
+                    ph_el = wrap.select_one(".tgme_widget_message_photo_wrap")
+                    vd_el = wrap.select_one("video.tgme_widget_message_video")
+                    ph_url = ""
+                    if ph_el and ph_el.get("style"):
+                        m_bg = re.search(r"url\(['\"]?(https?://[^'\")]+)", ph_el["style"])
+                        if m_bg:
+                            ph_url = m_bg.group(1)
+                    vd_url = (vd_el.get("src") or "").strip() if vd_el else ""
+                    p_media = []
+                    if ph_url:
+                        p_media.append({"kind": "photo", "url": ph_url})
+                    if vd_url:
+                        p_media.append({"kind": "video", "url": vd_url})
+                    txt = txt_el.get_text(" ", strip=True)[:280] if txt_el else ""
+                    if txt or p_media:
+                        posts.append({
+                            "message_id": pid,
+                            "url": f"https://t.me/{uname}/{pid}" if pid else f"https://t.me/s/{uname}",
+                            "date": dt_el.get("datetime", "") if dt_el else "",
+                            "text": txt,
+                            "media_summary": ", ".join(m["kind"] for m in p_media) if p_media else "text",
+                        })
+                        media_out.extend(p_media)
+        except Exception:
+            pass
+
+    if not posts and bot_token:
+        owner_u = int(known_uid or 0) or _find_personal_channel_owner_uid(uname, bot_token)
+        if owner_u > 0:
+            try:
+                rp_msgs = _HTTP.get(
+                    f"https://api.telegram.org/bot{bot_token}/getUserPersonalChatMessages",
+                    params={"user_id": owner_u, "limit": min(20, max(5, limit))},
+                    timeout=5.0,
+                ).json()
+                if rp_msgs.get("ok") and isinstance(rp_msgs.get("result"), list):
+                    for pm in rp_msgs["result"]:
+                        parsed = _parse_bot_api_post(pm, ch_uname=uname)
+                        if parsed:
+                            media_out.extend(parsed.get("media") or [])
+                            posts.append({
+                                "message_id": parsed["message_id"],
+                                "url": parsed["url"],
+                                "date": parsed["date"],
+                                "text": parsed["text"],
+                                "media_summary": parsed["media_summary"],
+                            })
+            except Exception:
+                pass
+
+    return posts[:limit], media_out[:12]
+
+
 def _shallow_site_info(url_or_host: str) -> dict:
     raw = (url_or_host or "").strip()
     target = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
@@ -536,9 +719,16 @@ def inspect_telegram_profile(username: str = "", bot_token: str = "", deep: bool
                 if res.get("personal_chat"):
                     pc = res["personal_chat"]
                     api_info["personal_chat"] = {
+                        "id": pc.get("id"),
                         "title": pc.get("title", ""),
                         "username": f"@{pc['username']}" if pc.get("username") else "",
                     }
+                    if pc.get("username") and res.get("id") and res.get("type") == "private":
+                        try:
+                            from models.db import sync_set_config
+                            sync_set_config(f"pchat_owner:{pc['username'].lstrip('@').lower()}", int(res["id"]))
+                        except Exception:
+                            pass
                     if pc.get("username") and f"@{pc['username']}" not in out["bio_handles"]:
                         out["bio_handles"].append(f"@{pc['username']}")
                 if res.get("business_intro"):
@@ -559,23 +749,14 @@ def inspect_telegram_profile(username: str = "", bot_token: str = "", deep: bool
                     api_info["rating"] = res["rating"]
                 out["telegram_api"] = api_info
                 api_uid = int(known_uid or (res.get("id") if res.get("type") == "private" else 0) or 0)
-                if api_uid > 0 and res.get("personal_chat"):
-                    try:
-                        rp_msgs = _HTTP.get(
-                            f"https://api.telegram.org/bot{bot_token}/getUserPersonalChatMessages",
-                            params={"user_id": api_uid, "limit": 5},
-                            timeout=4.0,
-                        ).json()
-                        if rp_msgs.get("ok") and isinstance(rp_msgs.get("result"), list):
-                            posts = []
-                            for pm in rp_msgs["result"][:5]:
-                                ptxt = (pm.get("text") or pm.get("caption") or "").strip()
-                                if ptxt:
-                                    posts.append(ptxt[:180])
-                            if posts:
-                                api_info["personal_chat_recent_posts"] = posts
-                    except Exception:
-                        pass
+                if res.get("personal_chat") or (deep and res.get("type") in ("channel", "supergroup")):
+                    ch_target = (res.get("personal_chat") or {}).get("username") or uname
+                    ch_posts, ch_media = fetch_channel_posts(ch_target, bot_token=bot_token, known_uid=api_uid, limit=12)
+                    if ch_posts:
+                        out["channel_posts"] = ch_posts
+                        api_info["personal_chat_recent_posts"] = [p["text"] or f"[{p['media_summary']}]" for p in ch_posts[:5]]
+                    if ch_media:
+                        out["channel_media"] = ch_media
                 if not out["display_name"] and api_info["title"]:
                     out["display_name"] = api_info["title"]
                 if not out["bio"] and api_info["bio"]:

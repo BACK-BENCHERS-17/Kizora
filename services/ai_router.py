@@ -1056,6 +1056,10 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 prof["profile_photo_file_id"] = "[file_id_available]"
             if prof.get("profile_photo_file_ids"):
                 prof["profile_photo_file_ids"] = f"[{len(prof['profile_photo_file_ids'])} file_ids ready]"
+            if prof.get("channel_media") and (args.get("send_media") or args.get("send_all")):
+                prof["_channel_media"] = prof.pop("channel_media")
+            else:
+                prof.pop("channel_media", None)
             return prof
 
         if tool_name == "fetch_webpage":
@@ -1146,6 +1150,57 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             else:
                 pm_summary = None
                 matches = sync_find_known_contacts(nq, owner_uid=uid, limit=6)
+                if not matches and nq:
+                    clean_un = nq.strip().lstrip("@")
+                    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", clean_un):
+                        try:
+                            gc = _HTTP.get(
+                                f"https://api.telegram.org/bot{config.BOT_TOKEN}/getChat",
+                                params={"chat_id": f"@{clean_un}"},
+                                timeout=4.0,
+                            ).json()
+                            if gc.get("ok") and isinstance(gc.get("result"), dict):
+                                r_obj = gc["result"]
+                                tid = int(r_obj.get("id") or 0)
+                                tname = r_obj.get("first_name") or r_obj.get("title") or f"@{clean_un}"
+                                deep_url = f"https://t.me/{clean_un}?text={urllib.parse.quote(msg_txt)}"
+                                own_acc = {}
+                                try:
+                                    from models.db import get_sync_db
+                                    own_acc = get_sync_db().tg_accounts.find_one({"uid": int(uid)}) or {}
+                                except Exception:
+                                    pass
+                                bconn = own_acc.get("business_conn_id", "")
+                                if act == "send_now" and tid:
+                                    from services.tg_ui import _api_call
+                                    send_p: dict = {"chat_id": tid, "text": msg_txt}
+                                    if bconn:
+                                        send_p["business_connection_id"] = bconn
+                                    sr = _api_call("sendMessage", send_p)
+                                    if sr.get("ok"):
+                                        return {"ok": True, "sent_to": f"{tname} (@{clean_un})", "chat_id": tid, "text": msg_txt}
+                                    if bconn:
+                                        sr2 = _api_call("sendMessage", {"chat_id": tid, "text": msg_txt})
+                                        if sr2.get("ok"):
+                                            return {"ok": True, "sent_to": f"{tname} (@{clean_un})", "chat_id": tid, "text": msg_txt}
+                                    return {
+                                        "ok": False,
+                                        "resolved_handle": f"@{clean_un}",
+                                        "display_name": tname,
+                                        "chat_id": tid,
+                                        "telegram_note": sr.get("description") or "Telegram requires the target chat/bot to be opened first before a bot or Business connection can write directly.",
+                                        "_ui_buttons": [{"text": f"Open @{clean_un}", "url": deep_url, "style": "primary"}],
+                                    }
+                                return {
+                                    "query": nq,
+                                    "resolved_handle": f"@{clean_un}",
+                                    "display_name": tname,
+                                    "chat_id": tid,
+                                    "draft_text": msg_txt,
+                                    "_ui_buttons": [{"text": f"Message @{clean_un}", "url": deep_url, "style": "primary"}],
+                                }
+                        except Exception:
+                            pass
             btns = []
             for c in matches[:6]:
                 tag = "Business" if c.get("is_business") else "PM"
@@ -1429,6 +1484,7 @@ def run_agent_turn(
     tools_used: list[str] = []
     generated_images: list = []
     generated_videos: list[dict] = []
+    generated_stickers: list[str] = []
 
     if (
         enable_tools
@@ -1460,14 +1516,14 @@ def run_agent_turn(
     )
     wants_media_send = bool(
         re.search(
-            r"\b(send|bhejo|show|give|dedo)\b.*\b(?:all\s*\d*\s*)?(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media|pictures?)\b|"
-            r"\b(?:profile\s*(?:video|videos|photo|photos|pic|pics|dp|imgs?))\b|\ball\s*\d*\s*(?:imgs?|photos?|pics?)\b",
+            r"\b(send|bhejo|show|give|dedo)\b.*\b(?:all\s*\d*\s*)?(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media|pictures?|posts?)\b|"
+            r"\b(?:profile\s*(?:video|videos|photo|photos|pic|pics|dp|imgs?))\b|\ball\s*\d*\s*(?:imgs?|photos?|pics?|posts?)\b",
             query,
             re.I,
         )
     )
     want_all_photos = bool(
-        re.search(r"\b(?:all|sab|sabhi|pics|photos|imgs|images|pictures|\d+\s*(?:imgs?|photos?|pics?))\b", query, re.I)
+        re.search(r"\b(?:all|sab|sabhi|pics|photos|imgs|images|pictures|posts?|\d+\s*(?:imgs?|photos?|pics?|posts?))\b", query, re.I)
     )
     wants_profile_video = bool(re.search(r"\b(?:video|videos|animated)\b", query, re.I))
 
@@ -1478,7 +1534,7 @@ def run_agent_turn(
             tg_handles = [username.lstrip("@")]
         target_uid_hint = actual_speaker_uid
     elif not tg_handles and enable_tools and not image_data and history and (
-        wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full)\b", query, re.I)
+        wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full|post|posts|channel|feed|updates)\b", query, re.I)
     ):
         for hm in reversed(history[-6:]):
             cand = extract_telegram_handles(str(hm.get("content", "")))
@@ -1523,6 +1579,7 @@ def run_agent_turn(
                     cp["profile_photo_file_id"] = "[file_id_available]"
                 if cp.get("profile_photo_file_ids"):
                     cp["profile_photo_file_ids"] = f"[{len(cp['profile_photo_file_ids'])} photos ready]"
+                cp.pop("channel_media", None)
                 slim_profiles.append(cp)
             live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(slim_profiles, ensure_ascii=False)[:3200])
             if is_self_profile_ask:
@@ -1533,6 +1590,28 @@ def run_agent_turn(
                     save_owner_business_snapshot(uid, profiles[0])
             if wants_media_send:
                 for pr in profiles[:1]:
+                    ch_med = pr.get("channel_media") or []
+                    if ch_med and re.search(r"\bposts?\b", query, re.I):
+                        v_cnt = 0
+                        p_cnt = 0
+                        s_cnt = 0
+                        for cm in ch_med:
+                            kind = cm.get("kind")
+                            ref = cm.get("file_id") or cm.get("url") or ""
+                            if not ref:
+                                continue
+                            if kind == "video" and v_cnt < 5:
+                                generated_videos.append({"url": ref, "filename": "channel_post.mp4", "caption": f"Post from {pr.get('username')}"})
+                                v_cnt += 1
+                            elif kind == "photo" and p_cnt < 10:
+                                generated_images.append({"url": ref, "caption": f"Post from {pr.get('username')}" if p_cnt == 0 else ""})
+                                p_cnt += 1
+                            elif kind == "sticker" and s_cnt < 6:
+                                generated_stickers.append(ref)
+                                s_cnt += 1
+                        if v_cnt or p_cnt or s_cnt:
+                            live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached {v_cnt} video(s), {p_cnt} photo(s), and {s_cnt} sticker(s) from {pr.get('username')} posts for immediate Telegram delivery — confirm delivery cleanly!")
+                        continue
                     all_ids = pr.get("profile_photo_file_ids") or []
                     if pr.get("video_url") and not want_all_photos:
                         generated_videos.append({"url": pr["video_url"], "filename": f"{pr.get('username', 'profile').lstrip('@')}_video.mp4", "caption": f"Profile video for {pr.get('username')}"})
@@ -1713,6 +1792,17 @@ def run_agent_turn(
                     "filename": t_res.get("filename", "kizora_video.mp4"),
                     "caption": t_res.get("caption", "Generated by Kizora AI"),
                 })
+        if t_name in ("generate_video", "inspect_telegram_profile") and t_res.get("_channel_media"):
+            for cm in (t_res.pop("_channel_media") or []):
+                ref = cm.get("file_id") or cm.get("url") or ""
+                if not ref:
+                    continue
+                if cm.get("kind") == "video":
+                    generated_videos.append({"url": ref, "filename": "channel_post.mp4", "caption": ""})
+                elif cm.get("kind") == "photo":
+                    generated_images.append({"url": ref, "caption": ""})
+                elif cm.get("kind") == "sticker":
+                    generated_stickers.append(ref)
         if t_res.get("_pdf_bytes"):
             generated_pdfs.append({
                 "filename": t_res.get("filename", "kizora_document.pdf"),
@@ -1739,6 +1829,7 @@ def run_agent_turn(
             "tools_used": tools_used,
             "images": generated_images,
             "videos": generated_videos,
+            "stickers": generated_stickers,
             "pdfs": generated_pdfs,
             "ui_buttons": ui_buttons,
             "trigger_widget": trigger_widget,
