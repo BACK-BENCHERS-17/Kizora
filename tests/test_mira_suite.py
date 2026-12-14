@@ -788,7 +788,7 @@ def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
 
     # 3. find_dm_contacts discovers matching Dev contacts & generates clickable send buttons
     db_mod.sync_save_tg_account(8063, username="D3VSx", first_name="Dev", business_conn_id="bconn_dev")
-    db_mod.sync_log_chat_message(551100, 551100, "Dev Sharma", "user", "hi", is_business=True, business_conn_id="bconn_dev")
+    db_mod.sync_log_chat_message(551100, 551100, "︎ㅤㅤ⏤ 𝐃 ꫀ ꪜ ↝", "user", "hi", is_business=True, business_conn_id="bconn_dev")
     db_mod.sync_log_chat_message(552200, 552200, "Dev Patel", "user", "yo", is_business=False)
     dm_res = _execute_tool("find_dm_contacts", {"name_query": "dev", "message_text": "Hey Dev!"}, uid=8063, chat_id=8063)
     assert len(dm_res["matches"]) >= 2

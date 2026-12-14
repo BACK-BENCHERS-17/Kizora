@@ -1005,6 +1005,15 @@ def _norm_contact_text(s: str) -> str:
     return "".join(ch for ch in txt if not unicodedata.combining(ch)).lower()
 
 
+def _contact_matches(needle: str, candidate: str) -> bool:
+    if not needle or not candidate:
+        return False
+    norm = _norm_contact_text(candidate)
+    compact = re.sub(r"[^a-z0-9]+", "", norm)
+    n_compact = re.sub(r"[^a-z0-9]+", "", needle)
+    return needle in norm or (bool(n_compact) and n_compact in compact)
+
+
 def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6) -> list[dict]:
     """Find matching DM / Business PM / Bot PM contacts by display name or username."""
     needle = _norm_contact_text(name_query).strip().lstrip("@")
@@ -1023,7 +1032,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
         if not cid or cid < 0:
             continue
         sender = str(row.get("sender") or "").strip()
-        if not sender or needle not in _norm_contact_text(sender):
+        if not _contact_matches(needle, sender):
             continue
         is_biz = bool(row.get("is_business"))
         key = (cid, is_biz)
@@ -1041,7 +1050,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
         uname = str(acc.get("username") or "").strip()
         fname = str(acc.get("first_name") or "").strip()
         label = f"{fname} (@{uname})".strip() if uname else fname
-        if label and needle in _norm_contact_text(label):
+        if _contact_matches(needle, label):
             uid_v = int(acc.get("uid") or 0)
             if uid_v and (uid_v, False) not in by_chat:
                 by_chat[(uid_v, False)] = {
@@ -1060,7 +1069,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
         uname = str(udoc.get("username") or "").strip()
         fname = str(udoc.get("first_name") or "").strip()
         label = f"{fname} (@{uname})".strip() if uname else fname
-        if label and needle in _norm_contact_text(label) and (uid_v, False) not in by_chat:
+        if _contact_matches(needle, label) and (uid_v, False) not in by_chat:
             by_chat[(uid_v, False)] = {
                 "chat_id": uid_v,
                 "uid": uid_v,
