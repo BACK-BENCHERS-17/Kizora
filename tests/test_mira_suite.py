@@ -634,3 +634,44 @@ def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
     assert len(res["pdfs"]) == 1 and res["pdfs"][0]["bytes"].startswith(b"%PDF")
     assert len(res["ui_buttons"]) == 1 and res["ui_buttons"][0]["text"] == "Regenerate"
     assert "Kizora Pro •" not in res["response"]
+
+
+def test_emoji_restraint_dsml_parse_sticker_id_gating_and_self_training():
+    from types import SimpleNamespace
+    from services.ai_router import _extract_dsml_call, _sanitize_model_output
+    from services.memory_service import build_memory_context, extract_and_save_memories
+    from services.pdf_service import generate_text_file
+    from services.tg_ui import AnimatedThinkingCard
+    import bot as bot_mod
+
+    # 1. Direct sticker / bare custom emoji must NOT dump Emoji ID unless explicitly asked
+    assert bot_mod._is_emoji_id_request("", "sticker", ["6125069714277278817"], has_reply=False) is False
+    assert bot_mod._is_emoji_id_request("✨", "text", ["6125069714277278817"], has_reply=False) is False
+    assert bot_mod._is_emoji_id_request("ok", "text", ["6125069714277278817"], has_reply=False) is False
+    assert bot_mod._is_emoji_id_request("iska id batao", "text", ["6125069714277278817"], has_reply=False) is True
+    assert bot_mod._is_emoji_id_request("id", "text", ["6125069714277278817"], has_reply=True) is True
+
+    # 2. DSML inline tool-call parsing & sanitization (prevents raw <｜DSML｜...> leak)
+    dsml_raw = '<｜DSML｜ calls><｜DSML｜ invoke name="fetch_webpage"><｜DSML｜ parameter name="url" string="true">https://example.com</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>'
+    parsed = _extract_dsml_call(dsml_raw)
+    assert parsed == ("fetch_webpage", {"url": "https://example.com"})
+    assert _sanitize_model_output(dsml_raw) == ""
+
+    # 3. AnimatedThinkingCard.stream_finish must NOT force <tg-emoji> at the start of every message
+    sent = []
+    with patch("services.tg_ui.send_rich", side_effect=lambda b, c, txt, **kw: sent.append(txt)):
+        card = AnimatedThinkingCard(None, 123, enabled=False)
+        card.stream_finish("Hello Dev! Here is your clean answer.")
+    assert sent and not sent[0].startswith("<tg-emoji")
+
+    # 4. Invisible Unicode first name fallback
+    u_invis = SimpleNamespace(first_name="\ufe0e\u3164", username="D3VSx")
+    assert bot_mod._safe_display_name(u_invis) == "@D3VSx"
+
+    # 5. Per-account self-training rules & dynamic file creation
+    extract_and_save_memories(7070, "kam emoji use kar aur always reply in hinglish", chat_id=7070)
+    ctx = build_memory_context(7070, "hello", chat_id=7070)
+    assert "[account_rule]" in ctx
+
+    fdoc = generate_text_file("routine.md", "# Daily Plan\n- 06:00 Wake up")
+    assert fdoc["ok"] is True and fdoc["filename"] == "routine.md" and b"Daily Plan" in fdoc["bytes"]

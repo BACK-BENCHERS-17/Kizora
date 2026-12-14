@@ -1637,7 +1637,7 @@ def cmd_start(msg):
     uid  = msg.from_user.id
     sync_get_user(uid)
     lang = ulang(uid)
-    name = msg.from_user.first_name or "there"
+    name = _safe_display_name(msg.from_user, fallback="there")
 
     not_joined = check_fsub(uid, msg.chat.id)
     if not_joined:
@@ -1666,19 +1666,28 @@ def cmd_start(msg):
     )
 
 
+def _safe_display_name(user_obj, fallback: str = "there") -> str:
+    raw = (getattr(user_obj, "first_name", None) or "").strip()
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\u3164\ufe0e\ufe0f<>]+", "", raw).strip()
+    if cleaned:
+        return cleaned
+    uname = (getattr(user_obj, "username", None) or "").strip()
+    return f"@{uname}" if uname else fallback
+
+
 _GREETING_VARIANTS = (
-    lambda name: f"{pe('sparkle')} Hey{', <b>' + name + '</b>' if name and name != 'there' else ''}, welcome back! 👋\n\nWhat are we getting into today?",
-    lambda name: f"{pe('sparkle')} Good to see you again{', <b>' + name + '</b>' if name and name != 'there' else ''}! 👋\n\nFresh start — what do you need today?",
-    lambda name: f"{pe('sparkle')} Hello again{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nWhat would you like to explore or build right now?",
-    lambda name: f"{pe('rocket')} Ready whenever you are{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nAsk anything, drop a site link, send a custom emoji, or start a new topic.",
-    lambda name: f"{pe('think')} Hey{', <b>' + name + '</b>' if name and name != 'there' else ''} — Kizora is tuned in. ✦\n\nWhat’s on your mind today?",
-    lambda name: f"{pe('bolt')} Back in action{', <b>' + name + '</b>' if name and name != 'there' else ''}! ⚡\n\nTell me what you want to check, create, or look up.",
+    lambda name: f"Hey{', <b>' + name + '</b>' if name and name != 'there' else ''}, welcome back! 👋\n\nWhat are we getting into today?",
+    lambda name: f"Good to see you again{', <b>' + name + '</b>' if name and name != 'there' else ''}! 👋\n\nFresh start — what do you need today?",
+    lambda name: f"Hello again{', <b>' + name + '</b>' if name and name != 'there' else ''}! ✨\n\nWhat would you like to explore or build right now?",
+    lambda name: f"Ready whenever you are{', <b>' + name + '</b>' if name and name != 'there' else ''}.\n\nAsk anything, drop a site link, or start a new topic.",
+    lambda name: f"Hey{', <b>' + name + '</b>' if name and name != 'there' else ''} — Kizora is tuned in.\n\nWhat’s on your mind today?",
+    lambda name: f"Back in action{', <b>' + name + '</b>' if name and name != 'there' else ''}.\n\nTell me what you want to check, create, or look up.",
 )
 
 
 def _build_welcome(uid: int, name: str, lang: str) -> str:
-    safe_name = (name or "").replace("<", "").replace(">", "").strip()
-    return random.choice(_GREETING_VARIANTS)(safe_name)
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\u3164\ufe0e\ufe0f<>]+", "", name or "").strip()
+    return random.choice(_GREETING_VARIANTS)(cleaned or "there")
 
 @bot.message_handler(commands=["swv"])
 def cmd_swv(msg):
@@ -2152,17 +2161,24 @@ def _extract_reply_context(msg) -> str:
     return f'[Replying to {r_from}: "{r_txt[:700]}"]'
 
 
-def _is_emoji_id_request(prompt: str, content_type: str, emoji_ids: list[str]) -> bool:
+_EMOJI_ID_ASK_RE = re.compile(
+    r"\b(?:emoji\s*id|sticker\s*id|iska\s*id|give\s*id|get\s*id|what(?:'s| is)\s+(?:the\s+)?id|custom\s*emoji|emoji_id|pack\s*id|find\s*id)\b",
+    re.I,
+)
+
+
+def _is_emoji_id_request(prompt: str, content_type: str, emoji_ids: list[str], has_reply: bool = False) -> bool:
+    """Only show Emoji/Sticker ID card when the user explicitly asks for the ID (never on bare emoji/sticker)."""
     if not emoji_ids:
         return False
-    if content_type == "sticker":
-        return True
     p = (prompt or "").strip().lower()
-    if any(k in p for k in ("emoji id", "id?", "iska id", "give id", "custom emoji", "emoji_id", "sticker id")):
+    if not p:
+        return False
+    if _EMOJI_ID_ASK_RE.search(p):
         return True
-    # Also trigger when message is strictly emoji(s) or <= 2 short tokens alongside custom emoji
-    stripped = re.sub(r"[^\w\s]", "", p).strip()
-    return len(stripped) <= 3
+    if has_reply and re.fullmatch(r"(?:kizora\s+)?(?:id|id\??|iska\s+id|give\s+id|emoji\s*id|sticker\s*id)", p):
+        return True
+    return False
 
 
 if hasattr(bot, "business_message_handler"):
@@ -2176,7 +2192,7 @@ if hasattr(bot, "business_message_handler"):
             if getattr(sender, "is_bot", False):
                 return
 
-            sender_name = sender.first_name or "User"
+            sender_name = _safe_display_name(sender, fallback="User")
             raw_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
             ctype = getattr(msg, "content_type", "text")
             thread_id = getattr(msg, "message_thread_id", None) or 0
@@ -2185,7 +2201,7 @@ if hasattr(bot, "business_message_handler"):
             if raw_text:
                 sync_log_chat_message(msg.chat.id, sender.id, sender_name, "user", raw_text, thread_id=thread_id, is_business=True)
 
-            if _is_emoji_id_request(raw_text, ctype, emoji_ids):
+            if _is_emoji_id_request(raw_text, ctype, emoji_ids, has_reply=bool(getattr(msg, "reply_to_message", None))):
                 details = inspect_custom_emojis(emoji_ids)
                 card_html, card_kb = build_emoji_inspector_card(details)
                 send_rich(bot, msg.chat.id, card_html, reply_to=msg.message_id, reply_markup=card_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
@@ -2213,7 +2229,6 @@ if hasattr(bot, "business_message_handler"):
             if emoji_ids:
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
-            theme = pick_question_theme(raw_text)
             res = run_agent_turn(
                 query=full_query,
                 uid=sender.id,
@@ -2228,7 +2243,6 @@ if hasattr(bot, "business_message_handler"):
             )
             reply_html = res.get("response", "")
             if reply_html:
-                reply_html = enrich_rich_with_emojis(reply_html, icon_key=theme["icon_key"])
                 reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False)
                 send_rich(bot, msg.chat.id, reply_html, reply_to=msg.message_id, reply_markup=reply_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
                 sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True)
@@ -2238,8 +2252,10 @@ if hasattr(bot, "business_message_handler"):
                     try:
                         import io as _io
                         fobj = _io.BytesIO(pdf_doc["bytes"])
-                        fobj.name = pdf_doc.get("filename") or "kizora_document.pdf"
-                        kw = {"caption": f"📄 <b>{pdf_doc.get('title', 'Document')}</b>", "parse_mode": "HTML", "business_connection_id": conn_id}
+                        fname = pdf_doc.get("filename") or "kizora_document.pdf"
+                        fobj.name = fname
+                        icon = "📄" if fname.endswith(".pdf") else "📁"
+                        kw = {"caption": f"{icon} <b>{pdf_doc.get('title', 'Document')}</b>", "parse_mode": "HTML", "business_connection_id": conn_id}
                         if thread_id:
                             kw["message_thread_id"] = int(thread_id)
                         bot.send_document(msg.chat.id, fobj, **kw)
@@ -2578,9 +2594,13 @@ def handle_text(msg):
         return # Commands are handled by their own handlers
 
     if prompt:
-        sync_log_chat_message(msg.chat.id, uid, msg.from_user.first_name or "User", "user", prompt, thread_id=thread_id)
+        sync_log_chat_message(msg.chat.id, uid, _safe_display_name(msg.from_user, "User"), "user", prompt, thread_id=thread_id)
 
-    if _is_emoji_id_request(prompt, content_type, emoji_ids):
+    is_addressed = _is_kizora_addressed(msg, prompt)
+    if not is_pm and not sync_get_chatbot_enabled(msg.chat.id) and not is_addressed:
+        return
+
+    if _is_emoji_id_request(prompt, content_type, emoji_ids, has_reply=bool(getattr(msg, "reply_to_message", None))):
         react_message(bot, msg.chat.id, msg.message_id, "✨")
         details = inspect_custom_emojis(emoji_ids)
         card_html, card_kb = build_emoji_inspector_card(details)
@@ -2904,10 +2924,12 @@ def handle_text(msg):
             limit = sync_get_config(f"{plan}_group_month")
             bot.reply_to(msg, tf("error.group_limit", lang, limit=limit)); return
 
-    first_name = msg.from_user.first_name or "User"
+    first_name = _safe_display_name(msg.from_user, "User")
     username   = msg.from_user.username or "None"
     thread_id  = getattr(msg, "message_thread_id", None) or 0
     bundle     = sync_get_user_bundle(uid, thread_id=thread_id)
+    if is_pm and bundle.get("pm_mention_only") and not is_addressed:
+        return
     priv       = bundle["private_mode"]
     theme      = pick_question_theme(prompt)
 
@@ -3001,8 +3023,10 @@ def handle_text(msg):
             try:
                 import io as _io
                 fobj = _io.BytesIO(pdf_doc["bytes"])
-                fobj.name = pdf_doc.get("filename") or "kizora_document.pdf"
-                kw = {"caption": f"📄 <b>{pdf_doc.get('title', 'Document')}</b>", "parse_mode": "HTML"}
+                fname = pdf_doc.get("filename") or "kizora_document.pdf"
+                fobj.name = fname
+                icon = "📄" if fname.endswith(".pdf") else "📁"
+                kw = {"caption": f"{icon} <b>{pdf_doc.get('title', 'Document')}</b>", "parse_mode": "HTML"}
                 if thread_id:
                     kw["message_thread_id"] = int(thread_id)
                 bot.send_document(msg.chat.id, fobj, **kw)

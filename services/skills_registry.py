@@ -13,6 +13,11 @@ BUILTIN_SKILLS = {
         "description": "Create and deliver downloadable PDF documents, routines, timetables, and reports",
         "instructions": "Call generate_pdf when user requests a PDF, routine file, or timetable. Structure clean headers, content, and tables.",
     },
+    "file_generator": {
+        "name": "file_generator",
+        "description": "Create and send downloadable code, markdown, CSV, JSON, HTML, and text files",
+        "instructions": "Call generate_file when user asks to create a script, CSV, JSON, HTML, or markdown file.",
+    },
     "web_researcher": {
         "name": "web_researcher",
         "description": "Live web, news, crypto & weather research with source links",

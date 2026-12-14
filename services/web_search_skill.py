@@ -29,10 +29,16 @@ _WIKI_HEADERS = {
 
 _WEB_INTENT_RE = re.compile(
     r"\b("
-    r"latest|today|news|price|rate|rate|usd|inr|eur|gbp|gold|crypto|btc|eth|sol|ton|stock|ipo|score|match|"
-    r"live|weather|forecast|temperature|who|when|where|what|release|version|update|review|compare|vs|"
-    r"batao|kya|kaun|kab|kaise|kitna|aaj|khojo|search|find|information|about|details"
+    r"latest|today|tonight|tomorrow|news|price|rate|rates|usd|inr|eur|gbp|gold|silver|petrol|diesel|"
+    r"crypto|btc|eth|sol|ton|stock|nifty|sensex|ipo|score|match|cricket|ipl|"
+    r"live|weather|forecast|temperature|mausam|khabar|taza|bhav|who|when|where|what|release|version|update|review|compare|vs|"
+    r"batao|kya|kaun|kab|kaise|kitna|aaj|kal|khojo|search|find|information|about|details"
     r")\b",
+    re.I,
+)
+
+_DEEP_FETCH_HINT_RE = re.compile(
+    r"\b(gold|silver|rate|price|score|match|ipl|result|latest|today|aaj|release|version|ceo|winner|nifty|sensex)\b",
     re.I,
 )
 
@@ -209,7 +215,9 @@ def _search_fx_live(q: str) -> list[dict]:
     if not any(k in ql for k in ("usd", "dollar", "inr", "rupee", "eur", "gbp", "exchange rate", "currency", "forex")):
         return []
     try:
-        r = _HTTP.get("https://api.frankfurter.app/latest?from=USD&to=INR,EUR,GBP", timeout=3.5)
+        r = _HTTP.get("https://api.frankfurter.dev/v1/latest?from=USD&to=INR,EUR,GBP", timeout=3.5)
+        if r.status_code != 200:
+            r = _HTTP.get("https://api.frankfurter.app/latest?from=USD&to=INR,EUR,GBP", timeout=3.5)
         if r.status_code == 200:
             data = r.json()
             rates = data.get("rates", {})
@@ -224,6 +232,84 @@ def _search_fx_live(q: str) -> list[dict]:
     return []
 
 
+def _search_weather_live(q: str) -> list[dict]:
+    ql = q.lower()
+    if not re.search(r"\b(weather|forecast|temperature|mausam|temp|rain|barish)\b", ql):
+        return []
+    city_m = re.search(
+        r"(?:in|of|at|for|me|ka)\s+([a-zA-Z][a-zA-Z\s]{1,28}?)(?:\s+(?:today|tomorrow|weather|forecast|mausam|temperature|ka|ki|kya|hai)\b|$)",
+        q,
+        re.I,
+    )
+    city = (city_m.group(1).strip() if city_m else "").strip()
+    if not city:
+        for tok in q.split():
+            tl = tok.strip("?,.").lower()
+            if tl not in {"weather", "forecast", "temperature", "mausam", "today", "aaj", "ka", "in", "of", "kya", "hai", "batao", "kizora", "the", "is"} and len(tl) >= 3:
+                city = tok.strip("?,.")
+                break
+    if not city:
+        return []
+    try:
+        geo = _HTTP.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": city, "count": 1, "format": "json"},
+            timeout=3.0,
+        )
+        if geo.status_code != 200:
+            return []
+        locs = (geo.json() or {}).get("results") or []
+        if not locs:
+            return []
+        loc = locs[0]
+        w = _HTTP.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": loc["latitude"],
+                "longitude": loc["longitude"],
+                "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m",
+                "daily": "temperature_2m_max,temperature_2m_min",
+                "timezone": "auto",
+                "forecast_days": 1,
+            },
+            timeout=3.0,
+        )
+        if w.status_code != 200:
+            return []
+        cur = (w.json() or {}).get("current") or {}
+        daily = (w.json() or {}).get("daily") or {}
+        hi = (daily.get("temperature_2m_max") or ["?"])[0]
+        lo = (daily.get("temperature_2m_min") or ["?"])[0]
+        return [{
+            "title": f"Live Weather: {loc.get('name')}, {loc.get('country', '')}",
+            "url": "https://open-meteo.com/",
+            "snippet": (
+                f"Current: {cur.get('temperature_2m')}°C (Feels like {cur.get('apparent_temperature')}°C), "
+                f"Humidity: {cur.get('relative_humidity_2m')}%, Wind: {cur.get('wind_speed_10m')} km/h, "
+                f"Today High/Low: {hi}°C / {lo}°C"
+            ),
+            "source": "Open-Meteo Live",
+        }]
+    except Exception:
+        return []
+
+
+def _fetch_page_excerpt(url: str) -> str:
+    if not url or "news.google.com/rss/articles" in url or "coingecko.com" in url or "frankfurter.app" in url or "open-meteo.com" in url:
+        return ""
+    try:
+        r = _HTTP.get(url, headers=_HEADERS, timeout=2.8)
+        if r.status_code == 200 and "html" in (r.headers.get("content-type", "").lower()):
+            soup = BeautifulSoup(r.text[:80000], "html.parser")
+            for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+                tag.decompose()
+            txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+            return txt[:650]
+    except Exception:
+        pass
+    return ""
+
+
 def run_web_search(query: str, max_results: int = 6) -> dict:
     """Execute multi-engine parallel web search and return structured grounded results."""
     clean_q = clean_search_query(query)
@@ -231,6 +317,7 @@ def run_web_search(query: str, max_results: int = 6) -> dict:
     futures = [
         _WORKERS.submit(_search_crypto_live, clean_q),
         _WORKERS.submit(_search_fx_live, clean_q),
+        _WORKERS.submit(_search_weather_live, clean_q),
         _WORKERS.submit(_search_bing_rss, clean_q, max_results=5),
         _WORKERS.submit(_search_bing_html, clean_q, max_results=4),
         _WORKERS.submit(_search_google_news, clean_q, max_results=4),
@@ -255,6 +342,19 @@ def run_web_search(query: str, max_results: int = 6) -> dict:
             pass
 
     hits = merged[:max_results]
+
+    # Ground top 2 web URLs automatically when live figures/rates/news are requested
+    if hits and _DEEP_FETCH_HINT_RE.search(clean_q):
+        candidates = [h for h in hits if h.get("source") in ("Bing Search", "Bing Web") and h.get("url")][:2]
+        if candidates:
+            page_futs = [(h, _WORKERS.submit(_fetch_page_excerpt, h["url"])) for h in candidates]
+            for h, pf in page_futs:
+                try:
+                    ex = pf.result(timeout=3.2)
+                    if ex and len(ex) > len(h.get("snippet", "")):
+                        h["snippet"] = ex
+                except Exception:
+                    pass
 
     # Format synthesis string for LLM grounding
     formatted_sources = []

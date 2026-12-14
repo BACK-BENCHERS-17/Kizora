@@ -28,6 +28,7 @@ from services.web_search_skill import (
 from services.pdf_service import (
     create_daily_routine_pdf,
     generate_pdf_document,
+    generate_text_file,
 )
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -129,32 +130,37 @@ User: {first_name} (@{username}, ID: {uid}). Active Model Tier: {model_label}.
 {tool_instructions}
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
-- Pure chat-first assistant: understand everything directly from natural conversation (search, domain/DNS/site tables, custom emoji IDs, DM/reply drafting, skills, model/persona switching, topics/threads, reminders, TON, images).
+- Pure chat-first assistant: understand everything directly from natural conversation (search, domain/DNS/site tables, custom emoji IDs, DM/reply drafting, skills, model/persona switching, topics/threads, reminders, TON, PDFs/files, images).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
+- Emoji hygiene (STRICT): Do NOT force an emoji at the start of every message, and do NOT spam emojis. Use 0–2 well-placed emojis ONLY where they genuinely fit natural tone or section clarity; keep routine answers clean.
+- When using animated Kizora custom emojis occasionally where truly fitting, only use verified IDs: <tg-emoji emoji-id="6125069714277278817">✨</tg-emoji>, <tg-emoji emoji-id="6125333674377356258">🔍</tg-emoji>, <tg-emoji emoji-id="6125058354088781157">🌐</tg-emoji>, <tg-emoji emoji-id="6125452408748254251">💻</tg-emoji>, <tg-emoji emoji-id="6124946122298368905">⚡</tg-emoji>.
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
 - Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it"), execute it immediately against the previous turn (like creating the daily routine PDF via generate_pdf) rather than asking clarifying questions repeatedly.
-- Self-improvement & Dynamic Buttons: notice user preferences, corrections, and repeated tasks, and call manage_memory or manage_skill to upgrade yourself. Optionally include one contextual action button via <buttons>[{{"text":"...", "callback_data":"...", "style":"primary"}}]</buttons> ONLY when interactive follow-up buttons genuinely add value (do NOT attach generic thumbs-up/down).
+- File & PDF delivery: When you call generate_pdf or generate_file, Telegram sends the downloadable file attachment automatically. NEVER invent fake local <a href="file.pdf"> links.
+- Per-account self-learning & adaptation: Notice user rules, preferences, corrections, and repeated tasks, and call manage_memory(action='adapt_style', ...), manage_settings(...), or manage_skill(action='create', ...) so Kizora continuously adapts to this specific user's account.
+- Dynamic contextual buttons: Optionally include 1–2 follow-up buttons via <buttons>[{{"text":"...", "callback_data":"...", "style":"primary"}}]</buttons> ONLY when genuinely helpful (never attach generic thumbs-up/down).
 - Autonomous reactions: ONLY when a user message genuinely warrants a reaction (warmth, win, humor, surprise, gratitude — NOT on routine questions), optionally include one <react emoji="🔥"/> tag (e.g. 👍 ❤️ 🔥 🥰 👏 🤔 🤯 🎉 ⚡ 👀 🫡) in your reply; omit <react> otherwise.
 - Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.).
-- NEVER print raw function/tool call brackets like [open_hub_widget()] or <tool_call> or <buttons> tags in final text.
+- NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) in your final reply.
 
 OUTPUT FORMAT (Telegram Rich HTML):
 - Reply ONLY in clean Telegram Rich HTML.
 - Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
 - NEVER use Markdown (**, ##, ```).
-- Cite live web sources using clean <a href="URL">source</a> links."""
+- Cite live web sources using clean <a href="https://...">source</a> links."""
 
 _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
-- web_search(query): Live web, news, crypto & weather search
+- web_search(query): Live web, news, crypto, weather & forex search
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
-- manage_memory(action, fact, category): Save/list/clear memory or adapt style ('save', 'list', 'clear', 'adapt_style')
-- manage_settings(ai_model, persona, private_mode, language): Switch model ('auto:smart'/'auto:fast'/'auto:code'), persona, private mode, or language
+- manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style')
+- manage_settings(ai_model, persona, private_mode, pm_mention_only, language): Switch model, persona, privacy, PM mention-only mode, or language
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
 - manage_topic(action, name, icon_key): Create or rename a Telegram Topic/Thread ('create', 'rename')
 - wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare transfer, or show Stars
-- generate_pdf(title, content, table_headers, table_rows, routine_preset): Create a clean downloadable PDF document or daily routine timetable
+- generate_pdf(title, content, table_headers, table_rows, routine_preset): Create a downloadable PDF document or daily routine timetable
+- generate_file(filename, content, title): Create a downloadable code, markdown, csv, json, html, or text file
 - generate_image(prompt): Create an AI image
 - open_hub_widget(): Display the interactive Kizora Hub widget card"""
 
@@ -210,6 +216,7 @@ _OPENAI_TOOLS = [
                     "ai_model": {"type": "string", "enum": ["auto:smart", "auto:fast", "auto:code"]},
                     "persona": {"type": "string", "enum": ["default", "sarcastic", "anime", "professional", "toxic"]},
                     "private_mode": {"type": "boolean"},
+                    "pm_mention_only": {"type": "boolean", "description": "If true, Kizora only replies in PM when called by name/mention"},
                     "language": {"type": "string"},
                 },
             },
@@ -286,6 +293,22 @@ _OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "generate_file",
+            "description": "Generate and send a downloadable text, code, markdown, csv, json, or html file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "e.g. 'script.py', 'notes.md', 'data.csv'"},
+                    "content": {"type": "string"},
+                    "title": {"type": "string"},
+                },
+                "required": ["filename", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "generate_image",
             "description": "Generate an AI image from a prompt.",
             "parameters": {
@@ -323,7 +346,10 @@ _OPENAI_TOOLS = [
 ]
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
-_BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image|generate_pdf)\([^)]*\)\]", re.I)
+_DSML_BLOCK_RE = re.compile(r"<[｜|]DSML[｜|][^>]*>.*?(?:</[｜|]DSML[｜|][^>]*>|$)", re.S)
+_DSML_INVOKE_RE = re.compile(r"<[｜|]DSML[｜|]\s*invoke\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</[｜|]DSML[｜|]\s*invoke>", re.S)
+_DSML_PARAM_RE = re.compile(r"<[｜|]DSML[｜|]\s*parameter\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter>", re.S)
+_BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image|generate_pdf|generate_file)\([^)]*\)\]", re.I)
 _REACT_TAG_RE = re.compile(r"<react\s+emoji=[\"']([^\"']+)[\"']\s*/?>", re.I)
 _BUTTONS_TAG_RE = re.compile(r"<buttons>\s*(\[.*?\])\s*</buttons>", re.S | re.I)
 _ALLOWED_REACTIONS = {"👍", "❤️", "🔥", "🥰", "👏", "🤔", "🤯", "🎉", "⚡", "👀", "🫡", "😁", "👎"}
@@ -349,20 +375,38 @@ def _extract_buttons_tag(text: str) -> list[dict]:
     try:
         data = json.loads(m.group(1))
         if isinstance(data, list):
-            out = []
-            for item in data[:4]:
-                if isinstance(item, dict) and item.get("text"):
-                    out.append(item)
-            return out
+            return [item for item in data[:4] if isinstance(item, dict) and item.get("text")]
     except Exception:
         pass
     return []
+
+
+def _extract_dsml_call(text: str) -> tuple[str, dict] | None:
+    """Parse DeepSeek <｜DSML｜ invoke ...> inline tool calls if emitted as text."""
+    if not text:
+        return None
+    m = _DSML_INVOKE_RE.search(text)
+    if not m:
+        return None
+    name = m.group(1).strip()
+    body = m.group(2)
+    args: dict = {}
+    for pm in _DSML_PARAM_RE.finditer(body):
+        k = pm.group(1).strip()
+        v = pm.group(2).strip()
+        try:
+            args[k] = json.loads(v)
+        except Exception:
+            args[k] = v
+    return (name, args) if name else None
 
 
 def _sanitize_model_output(text: str) -> str:
     if not text:
         return ""
     s = _TOOL_CALL_RE.sub("", text)
+    s = _DSML_INVOKE_RE.sub("", s)
+    s = _DSML_BLOCK_RE.sub("", s)
     s = _BRACKET_TOOL_RE.sub("", s)
     s = _REACT_TAG_RE.sub("", s)
     s = _BUTTONS_TAG_RE.sub("", s)
@@ -755,6 +799,7 @@ _STAGE_LABELS = {
     "wallet_info": "💎 Checking TON wallet...",
     "generate_image": "🎨 Composing artwork...",
     "generate_pdf": "📄 Building crisp PDF document...",
+    "generate_file": "📁 Building downloadable file...",
     "open_hub_widget": "✨ Opening live hub...",
 }
 
@@ -783,6 +828,9 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             if not fact:
                 return {"saved": False, "reason": "Empty memory."}
             mid = add_memory(uid, fact, category=("style" if action == "adapt_style" else cat), chat_id=chat_id)
+            if action == "adapt_style":
+                from models.db import sync_add_account_rule
+                sync_add_account_rule(uid, fact)
             return {"saved": bool(mid), "id": mid, "fact": fact, "adapted": action == "adapt_style"}
 
         if tool_name == "manage_settings":
@@ -790,6 +838,7 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 sync_set_user_model,
                 sync_set_user_persona,
                 sync_set_private_mode,
+                sync_set_pm_mention_only,
                 sync_update_user,
             )
             changed: dict = {}
@@ -803,6 +852,10 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 pm = bool(args["private_mode"])
                 sync_set_private_mode(uid, pm)
                 changed["private_mode"] = pm
+            if "pm_mention_only" in args and args["pm_mention_only"] is not None:
+                pm_only = bool(args["pm_mention_only"])
+                sync_set_pm_mention_only(uid, pm_only)
+                changed["pm_mention_only"] = pm_only
             if args.get("language"):
                 lang_code = str(args["language"])[:8].lower()
                 sync_update_user(uid, {"lang": lang_code})
@@ -885,6 +938,20 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 "size": pdf_res.get("size"),
                 "title": pdf_res.get("title"),
                 "_pdf_bytes": pdf_res.get("bytes"),
+            }
+
+        if tool_name == "generate_file":
+            f_res = generate_text_file(
+                filename=str(args.get("filename", "kizora_file.txt")),
+                content=str(args.get("content", "")),
+                title=str(args.get("title", "")),
+            )
+            return {
+                "ok": f_res.get("ok"),
+                "filename": f_res.get("filename"),
+                "size": f_res.get("size"),
+                "title": f_res.get("title"),
+                "_pdf_bytes": f_res.get("bytes"),
             }
 
         if tool_name == "open_hub_widget":
@@ -1006,6 +1073,39 @@ def run_agent_turn(
     trigger_widget = False
     active_tools = _OPENAI_TOOLS if (enable_tools and not image_data) else None
 
+    def _collect_side_effects(t_name: str, t_res: dict):
+        nonlocal trigger_widget
+        if t_name == "generate_image" and t_res.get("image_url"):
+            generated_images.append(t_res["image_url"])
+        if t_res.get("_pdf_bytes"):
+            generated_pdfs.append({
+                "filename": t_res.get("filename", "kizora_document.pdf"),
+                "bytes": t_res.pop("_pdf_bytes"),
+                "title": t_res.get("title", "Document"),
+            })
+        if t_res.get("widget_requested"):
+            trigger_widget = True
+        for b in t_res.pop("_ui_buttons", None) or []:
+            ui_buttons.append(b)
+
+    def _finish_response(raw_text: str, lbl: str) -> dict:
+        reaction = _extract_reaction_tag(raw_text)
+        inline_btns = _extract_buttons_tag(raw_text)
+        if inline_btns:
+            ui_buttons.extend(inline_btns)
+        return {
+            "status": "success",
+            "response": _sanitize_model_output(raw_text),
+            "provider": lbl,
+            "tools_used": tools_used,
+            "images": generated_images,
+            "pdfs": generated_pdfs,
+            "ui_buttons": ui_buttons,
+            "trigger_widget": trigger_widget,
+            "reaction": reaction,
+            "private_mode": priv,
+        }
+
     for step in range(3):
         if call_free_llm.__module__ != __name__ or active_tools is None:
             reply_txt, model_label = call_free_llm(messages, model_key=model_key, has_image=bool(image_data and step == 0))
@@ -1034,18 +1134,7 @@ def run_agent_turn(
                 if t_name not in tools_used:
                     tools_used.append(t_name)
                 t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
-                if t_name == "generate_image" and t_res.get("image_url"):
-                    generated_images.append(t_res["image_url"])
-                if t_res.get("_pdf_bytes"):
-                    generated_pdfs.append({
-                        "filename": t_res.get("filename", "kizora_document.pdf"),
-                        "bytes": t_res.pop("_pdf_bytes"),
-                        "title": t_res.get("title", "Document"),
-                    })
-                if t_res.get("widget_requested"):
-                    trigger_widget = True
-                for b in t_res.pop("_ui_buttons", None) or []:
-                    ui_buttons.append(b)
+                _collect_side_effects(t_name, t_res)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{step}"),
@@ -1055,65 +1144,32 @@ def run_agent_turn(
             _emit_status("✨ Writing your answer...")
             continue
 
-        match = _TOOL_CALL_RE.search(reply) if (enable_tools and not image_data) else None
-        if not match:
-            reaction = _extract_reaction_tag(reply)
-            inline_btns = _extract_buttons_tag(reply)
-            if inline_btns:
-                ui_buttons.extend(inline_btns)
-            return {
-                "status": "success",
-                "response": _sanitize_model_output(reply),
-                "provider": model_label,
-                "tools_used": tools_used,
-                "images": generated_images,
-                "pdfs": generated_pdfs,
-                "ui_buttons": ui_buttons,
-                "trigger_widget": trigger_widget,
-                "reaction": reaction,
-                "private_mode": priv,
-            }
+        tool_name = ""
+        tool_args: dict = {}
+        if enable_tools and not image_data:
+            match = _TOOL_CALL_RE.search(reply)
+            if match:
+                try:
+                    call_obj = json.loads(match.group(1))
+                    tool_name = call_obj.get("tool", "")
+                    tool_args = call_obj.get("args") or {}
+                except Exception:
+                    tool_name = ""
+            if not tool_name:
+                dsml = _extract_dsml_call(reply)
+                if dsml:
+                    tool_name, tool_args = dsml
 
-        try:
-            call_obj = json.loads(match.group(1))
-            tool_name = call_obj.get("tool", "")
-            tool_args = call_obj.get("args") or {}
-        except Exception:
-            reaction = _extract_reaction_tag(reply)
-            inline_btns = _extract_buttons_tag(reply)
-            if inline_btns:
-                ui_buttons.extend(inline_btns)
-            return {
-                "status": "success",
-                "response": _sanitize_model_output(reply) or reply,
-                "provider": model_label,
-                "tools_used": tools_used,
-                "images": generated_images,
-                "pdfs": generated_pdfs,
-                "ui_buttons": ui_buttons,
-                "trigger_widget": trigger_widget,
-                "reaction": reaction,
-                "private_mode": priv,
-            }
+        if not tool_name:
+            return _finish_response(reply, model_label)
 
         _emit_status(_STAGE_LABELS.get(tool_name, "⚡ Processing action..."))
         if tool_name not in tools_used:
             tools_used.append(tool_name)
         tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
-        if tool_name == "generate_image" and tool_res.get("image_url"):
-            generated_images.append(tool_res["image_url"])
-        if tool_res.get("_pdf_bytes"):
-            generated_pdfs.append({
-                "filename": tool_res.get("filename", "kizora_document.pdf"),
-                "bytes": tool_res.pop("_pdf_bytes"),
-                "title": tool_res.get("title", "Document"),
-            })
-        if tool_res.get("widget_requested"):
-            trigger_widget = True
-        for b in tool_res.pop("_ui_buttons", None) or []:
-            ui_buttons.append(b)
+        _collect_side_effects(tool_name, tool_res)
 
-        messages.append({"role": "assistant", "content": reply})
+        messages.append({"role": "assistant", "content": _sanitize_model_output(reply) or f"[Called {tool_name}]"})
         messages.append({
             "role": "user",
             "content": f"[TOOL_RESULT {tool_name}]: {json.dumps(tool_res, ensure_ascii=False)[:3200]}\nWrite the final Telegram Rich HTML reply.",
@@ -1121,19 +1177,4 @@ def run_agent_turn(
         _emit_status("✨ Writing your answer...")
 
     final_reply, model_label = call_free_llm(messages, model_key=model_key, has_image=False)
-    reaction = _extract_reaction_tag(final_reply)
-    inline_btns = _extract_buttons_tag(final_reply)
-    if inline_btns:
-        ui_buttons.extend(inline_btns)
-    return {
-        "status": "success",
-        "response": _sanitize_model_output(final_reply) or final_reply,
-        "provider": model_label,
-        "tools_used": tools_used,
-        "images": generated_images,
-        "pdfs": generated_pdfs,
-        "ui_buttons": ui_buttons,
-        "trigger_widget": trigger_widget,
-        "reaction": reaction,
-        "private_mode": priv,
-    }
+    return _finish_response(final_reply, model_label)

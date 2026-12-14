@@ -184,13 +184,33 @@ def generate_pdf_document(
     pdf.output(buf)
     pdf_bytes = buf.getvalue()
 
-    safe_fname = re.sub(r"[^a-zA-Z0-9_-]+", "_", (filename or title or "document").lower()).strip("_") + ".pdf"
+    base_name = re.sub(r"\.pdf$", "", filename or title or "document", flags=re.I)
+    safe_fname = (re.sub(r"[^a-zA-Z0-9_-]+", "_", base_name.lower()).strip("_") or "kizora_document") + ".pdf"
     return {
         "ok": True,
         "filename": safe_fname,
         "bytes": pdf_bytes,
         "size": len(pdf_bytes),
         "title": clean_title,
+    }
+
+
+def generate_text_file(filename: str, content: str, title: str = "") -> dict:
+    """Create a downloadable code/markdown/csv/json/html/text file in memory."""
+    raw_name = (filename or "kizora_note.txt").strip()
+    if "." not in raw_name:
+        raw_name += ".txt"
+    stem, ext = raw_name.rsplit(".", 1)
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem.lower()).strip("_") or "kizora_file"
+    safe_ext = re.sub(r"[^a-zA-Z0-9]+", "", ext.lower())[:8] or "txt"
+    safe_fname = f"{safe_stem}.{safe_ext}"
+    data = (content or "").encode("utf-8")
+    return {
+        "ok": True,
+        "filename": safe_fname,
+        "bytes": data,
+        "size": len(data),
+        "title": title or safe_fname,
     }
 
 

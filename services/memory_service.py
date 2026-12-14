@@ -9,14 +9,22 @@ from models.db import (
     sync_search_memories,
     sync_delete_memory,
     sync_clear_memories,
+    sync_add_account_rule,
+    sync_get_account_rules,
 )
 
 _MEMORY_PATTERNS = [
-    (re.compile(r"\b(?:my name is|call me|i am|i'm)\s+([A-Za-z][A-Za-z0-9 _-]{1,40})", re.I), "identity"),
-    (re.compile(r"\b(?:i live in|i am from|my city is)\s+([A-Za-z0-9 ,_-]{2,50})", re.I), "profile"),
-    (re.compile(r"\b(?:i prefer|my favorite|i love|i like|i hate|i dislike)\s+([^.!?\n]{3,80})", re.I), "preference"),
-    (re.compile(r"\b(?:remember that|note that|don't forget|keep in mind)\s+([^.!?\n]{4,140})", re.I), "note"),
-    (re.compile(r"\b(?:my timezone is|i work as|my job is|my role is)\s+([^.!?\n]{2,80})", re.I), "profile"),
+    (re.compile(r"\b(?:my name is|call me|i am|i'm|mera naam|mujhe .* bol(?:o|na))\s+([A-Za-z][A-Za-z0-9 _-]{1,40})", re.I), "identity"),
+    (re.compile(r"\b(?:i live in|i am from|my city is|main .* se hu)\s+([A-Za-z0-9 ,_-]{2,50})", re.I), "profile"),
+    (re.compile(r"\b(?:i prefer|my favorite|i love|i like|i hate|i dislike|mujhe pasand)\s+([^.!?\n]{3,80})", re.I), "preference"),
+    (re.compile(r"\b(?:remember that|note that|don't forget|keep in mind|yaad rakhna)\s+([^.!?\n]{4,140})", re.I), "note"),
+    (re.compile(r"\b(?:my timezone is|i work as|my job is|my role is|my site is|meri website|my website)\s+([^.!?\n]{2,80})", re.I), "profile"),
+]
+
+_RULE_PATTERNS = [
+    (re.compile(r"\b(?:always reply in|always respond in|reply in|use)\s+(hinglish|hindi|english|short|concise|table|bullet|no emoji|less emoji)\b", re.I), "Response style preference"),
+    (re.compile(r"\b(?:kam emoji|no emojis?|less emojis?|zyada emoji mat|mat use kar.*emoji)\b", re.I), "Use very few or zero emojis unless essential."),
+    (re.compile(r"\b(?:sirf|only when)\s+.*?\bkizora\b.*?(?:reply|respond|bol)", re.I), "Respond only when directly called by name or mentioned."),
 ]
 
 
@@ -60,19 +68,28 @@ def extract_and_save_memories(uid: int, text: str, chat_id: int = 0) -> list[str
                 mid = sync_add_memory(uid, snippet, category=category, chat_id=chat_id)
                 if mid:
                     saved.append(snippet)
+    for rpat, label in _RULE_PATTERNS:
+        m = rpat.search(text)
+        if m:
+            rule_txt = f"{label}: {m.group(0).strip()}"
+            sync_add_account_rule(uid, rule_txt)
+            saved.append(rule_txt)
     return saved
 
 
 def build_memory_context(uid: int, query: str, chat_id: int = 0) -> str:
-    """Format relevant persistent memories for injection into the system prompt."""
+    """Format relevant persistent memories & learned account rules for the system prompt."""
     if is_private_mode(uid):
         return "[PRIVATE MODE ACTIVE: Do not store or reference long-term personal memory.]"
 
+    rules = sync_get_account_rules(uid)
     personal = sync_search_memories(uid, query, chat_id=None, limit=6)
     group_mems = sync_search_memories(uid, query, chat_id=chat_id, limit=4) if chat_id and chat_id != uid else []
 
     seen = set()
     lines = []
+    for r in rules[-6:]:
+        lines.append(f"- [account_rule] {r}")
     for m in personal + group_mems:
         mid = m.get("id")
         if mid in seen:
@@ -83,4 +100,4 @@ def build_memory_context(uid: int, query: str, chat_id: int = 0) -> str:
 
     if not lines:
         return ""
-    return "Persistent User/Group Memory:\n" + "\n".join(lines[:8])
+    return "Persistent User/Group Memory & Account Training:\n" + "\n".join(lines[:10])

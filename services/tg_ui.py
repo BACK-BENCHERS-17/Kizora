@@ -18,22 +18,22 @@ _CUSTOM_EMOJI_SUPPORTED: bool | None = None
 
 # Kizora AI bespoke animated .tgs custom emoji pack (kizora_ai_by_KizoraAi) + AIActions icons
 AI_EMOJIS = {
-    "sparkle": ("6120528507916266343", "✨"),
-    "think":   ("6122730069497489996", "🧠"),
-    "search":  ("6120571526308702475", "🔍"),
-    "globe":   ("6120916631225902038", "🌐"),
-    "code":    ("6123112072478729511", "💻"),
-    "bolt":    ("6120481903226135439", "⚡"),
-    "mascot":  ("6120479802987128164", "🤖"),
-    "rocket":  ("6120479802987128164", "🚀"),
-    "robot":   ("6120479802987128164", "🤖"),
+    "sparkle": ("6125069714277278817", "✨"),
+    "think":   ("6122879203646907643", "🧠"),
+    "search":  ("6125333674377356258", "🔍"),
+    "globe":   ("6125058354088781157", "🌐"),
+    "code":    ("6125452408748254251", "💻"),
+    "bolt":    ("6124946122298368905", "⚡"),
+    "mascot":  ("6122845088721676178", "🤖"),
+    "rocket":  ("6124946122298368905", "🚀"),
+    "robot":   ("6122845088721676178", "🤖"),
     "art":     ("5537511986251694100", "🎨"),
     "lock":    ("5537230721728380949", "🔒"),
     "wallet":  ("5537207975581581325", "💎"),
     "star":    ("5537676191441354763", "⭐"),
     "bell":    ("5535457114983497745", "⏰"),
     "check":   ("5537346136089559052", "✅"),
-    "brain":   ("6122730069497489996", "🧠"),
+    "brain":   ("6122879203646907643", "🧠"),
     "apps":    ("5535007320238456850", "🔗"),
 }
 
@@ -607,15 +607,15 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
 
 _THINKING_TRIGGER_RE = re.compile(
     r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|"
-    r"\b(?:search|latest|news|price|weather|table|compare|code|python|script|debug|bug|fix|draw|generate|image|create|skill|topic|remind|analyze|summarize|explain)\b)",
+    r"\b(?:search|latest|news|weather|table|compare|pdf|script|debug|generate\s+image|analyze|research)\b)",
     re.I,
 )
 
 
 def should_show_thinking(query: str) -> bool:
-    """Show the animated thinking cloud only for research/tools/heavy prompts, keeping casual chat instant."""
+    """Show the animated thinking cloud only for research/tools/heavy prompts, keeping normal chat clean and instant."""
     q = (query or "").strip()
-    if len(q) >= 75 or len(q.split()) >= 12:
+    if len(q) >= 120 or len(q.split()) >= 18:
         return True
     return bool(_THINKING_TRIGGER_RE.search(q))
 
@@ -686,7 +686,7 @@ class AnimatedThinkingCard:
         self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b>\n{trail}</tg-thinking>")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
-        rich = enrich_rich_with_emojis(sanitize_rich_html(final_html), icon_key=self.icon_key)
+        rich = sanitize_rich_html(final_html)
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
         if self.enabled and not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 160:
             plain_preview = re.sub(r"<[^>]+>", "", rich).strip()

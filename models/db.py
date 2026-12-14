@@ -506,6 +506,26 @@ def sync_set_private_mode(uid: int, enabled: bool):
     sync_update_user(uid, {"private_mode": bool(enabled)})
 
 
+def sync_set_pm_mention_only(uid: int, enabled: bool):
+    sync_update_user(uid, {"pm_mention_only": bool(enabled)})
+
+
+def sync_add_account_rule(uid: int, rule: str):
+    r = (rule or "").strip()[:240]
+    if not r:
+        return
+    u = sync_get_user(uid)
+    rules = list(u.get("account_rules") or [])
+    if r not in rules:
+        rules.append(r)
+        sync_update_user(uid, {"account_rules": rules[-20:]})
+
+
+def sync_get_account_rules(uid: int) -> list[str]:
+    u = sync_get_user(uid)
+    return list(u.get("account_rules") or [])
+
+
 def sync_get_user_model(uid: int) -> str:
     user = sync_get_user(uid)
     return user.get("ai_model", "auto:smart")
@@ -880,6 +900,8 @@ def sync_get_user_bundle(uid: int, thread_id: int = 0) -> dict:
         "persona": u.get("persona", "default"),
         "ai_model": u.get("ai_model", "auto:smart"),
         "private_mode": bool(u.get("private_mode", False)),
+        "pm_mention_only": bool(u.get("pm_mention_only", False)),
+        "account_rules": list(u.get("account_rules") or []),
         "credits": int(u.get("credits", 0)),
         "chat_history": hist,
         "banned": bool(u.get("banned", False)),
