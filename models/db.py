@@ -996,9 +996,18 @@ def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 
         return []
 
 
+def _norm_contact_text(s: str) -> str:
+    import unicodedata
+    txt = unicodedata.normalize("NFKD", s or "")
+    # Map common decorative letters in Telegram display names
+    for src, dst in (("ꫀ", "e"), ("ꪜ", "v"), ("ꪊ", "u"), ("ᴀ", "a"), ("ᴋ", "k"), ("ʜ", "h"), ("ᴜ", "u"), ("𝛅", "s"), ("𝚰", "i")):
+        txt = txt.replace(src, dst)
+    return "".join(ch for ch in txt if not unicodedata.combining(ch)).lower()
+
+
 def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6) -> list[dict]:
     """Find matching DM / Business PM / Bot PM contacts by display name or username."""
-    needle = (name_query or "").strip().lstrip("@").lower()
+    needle = _norm_contact_text(name_query).strip().lstrip("@")
     if not needle:
         return []
     db = get_sync_db()
@@ -1014,7 +1023,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
         if not cid or cid < 0:
             continue
         sender = str(row.get("sender") or "").strip()
-        if not sender or needle not in sender.lower():
+        if not sender or needle not in _norm_contact_text(sender):
             continue
         is_biz = bool(row.get("is_business"))
         key = (cid, is_biz)
@@ -1032,7 +1041,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
         uname = str(acc.get("username") or "").strip()
         fname = str(acc.get("first_name") or "").strip()
         label = f"{fname} (@{uname})".strip() if uname else fname
-        if label and needle in label.lower():
+        if label and needle in _norm_contact_text(label):
             uid_v = int(acc.get("uid") or 0)
             if uid_v and (uid_v, False) not in by_chat:
                 by_chat[(uid_v, False)] = {
@@ -1043,6 +1052,23 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
                     "business_conn_id": "",
                     "last_text": "Telegram account",
                 }
+
+    for udoc in list(db.users.find({})):
+        uid_v = int(udoc.get("uid") or 0)
+        if not uid_v:
+            continue
+        uname = str(udoc.get("username") or "").strip()
+        fname = str(udoc.get("first_name") or "").strip()
+        label = f"{fname} (@{uname})".strip() if uname else fname
+        if label and needle in _norm_contact_text(label) and (uid_v, False) not in by_chat:
+            by_chat[(uid_v, False)] = {
+                "chat_id": uid_v,
+                "uid": uid_v,
+                "name": label,
+                "is_business": False,
+                "business_conn_id": "",
+                "last_text": "Telegram PM",
+            }
 
     results = sorted(by_chat.values(), key=lambda x: (not x["is_business"], x["name"].lower()))
     return results[:limit]

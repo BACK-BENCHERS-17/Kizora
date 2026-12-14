@@ -144,7 +144,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Pure chat-first assistant: execute everything directly from natural conversation (search, domain/DNS/site tables, Telegram @username OSINT, custom emoji IDs, DM lookup & send, interactive settings/model toggles, topics/threads with tags, reminders, TON, PDFs/files, FLUX images, LTX videos).
 - Never guess or invent models or fake button callbacks:
   * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
-  * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons!
+  * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons! If no matches exist, ask clearly in plain text (NEVER emit fake XML/placeholder <buttons>!).
   * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
 - If the user asks about a Telegram @username / t.me link (or replies mentioning `@handle`), present all visible public profile details cleanly (Display name, Bio & extracted channels/sites, Photo/visibility note, plus security/handle-reuse caveats and an offer to open unvisited bio URLs). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
 - In Telegram Business PM chats (`business_chat_only`), keep conversation strictly scoped to that Business chat without leaking personal global memory from other chats.
@@ -417,6 +417,7 @@ _DSML_PARAM_RE = re.compile(r"<[｜|]DSML[｜|]\s*parameter\s+name=[\"']([^\"']+
 _BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image|generate_pdf|generate_file)\([^)]*\)\]", re.I)
 _REACT_TAG_RE = re.compile(r"<react\s+emoji=[\"']([^\"']+)[\"']\s*/?>", re.I)
 _BUTTONS_TAG_RE = re.compile(r"<buttons>\s*(\[.*?\])\s*</buttons>", re.S | re.I)
+_BUTTONS_ANY_RE = re.compile(r"<buttons>.*?</buttons>", re.S | re.I)
 _ALLOWED_REACTIONS = {"👍", "❤️", "🔥", "🥰", "👏", "🤔", "🤯", "🎉", "⚡", "👀", "🫡", "😁", "👎"}
 
 
@@ -475,6 +476,7 @@ def _sanitize_model_output(text: str) -> str:
     s = _BRACKET_TOOL_RE.sub("", s)
     s = _REACT_TAG_RE.sub("", s)
     s = _BUTTONS_TAG_RE.sub("", s)
+    s = _BUTTONS_ANY_RE.sub("", s)
     s = re.sub(r"^\s*(?:Kizora\s*AI\s*:\s*)+", "", s, flags=re.I)
     s = re.sub(r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)+\s*(?:\n+|$)", "", s, flags=re.S | re.I)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
