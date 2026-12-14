@@ -417,7 +417,7 @@ def test_rich_widget_and_live_web_search_formatting():
             return _FakeResp(200, "<rss><channel><item><title>Kizora News</title><link>https://example.com</link><description>Latest AI release</description></item></channel></rss>")
         return _FakeResp(404, "")
 
-    with patch("services.ai_router._HTTP") as mock_http:
+    with patch("services.web_search_skill._HTTP") as mock_http:
         mock_http.get.side_effect = _fake_get
         hits = web_search_free("latest AI", max_results=3)
     assert len(hits) >= 1
@@ -565,3 +565,72 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     db_mod.sync_log_chat_message(9911, 8063, "Dev", "user", "reply his all msgs", is_business=True)
     ctx = db_mod.sync_get_recent_chat_context(9911, limit=10)
     assert len(ctx) == 2 and ctx[0]["text"] == "Price please?"
+
+
+def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
+    from types import SimpleNamespace
+    from services.tg_ui import should_show_thinking
+    from services.web_search_skill import clean_search_query, needs_web_search
+    from services.ai_router import _extract_buttons_tag, _sanitize_model_output, run_agent_turn
+    from services.pdf_service import create_daily_routine_pdf
+    import bot as bot_mod
+
+    # Selective animated thinking: False for casual short chat, True for search/complex
+    assert should_show_thinking("hi") is False
+    assert should_show_thinking("ok cool") is False
+    assert should_show_thinking("search gold rate in india today") is True
+    assert should_show_thinking("create a table of my site example.com") is True
+
+    # Antigravity web search skill Hinglish + English detection
+    assert needs_web_search("aaj gold rate kya hai") is True
+    assert needs_web_search("latest iphone 17 release") is True
+    assert clean_search_query("kizora search weather in delhi") == "weather in delhi"
+
+    # Mention gating helper
+    msg_plain = SimpleNamespace(reply_to_message=None)
+    assert bot_mod._is_kizora_addressed(msg_plain, "hello everyone") is False
+    assert bot_mod._is_kizora_addressed(msg_plain, "kizora what is today's news?") is True
+    assert bot_mod._is_kizora_addressed(msg_plain, "@kizoraai help") is True
+
+    # Dynamic buttons tag extraction & clean sanitization
+    raw = 'Here is your plan!\n<buttons>[{"text": "Download PDF", "callback_data": "get_pdf", "style": "primary"}]</buttons><react emoji="🔥"/>'
+    btns = _extract_buttons_tag(raw)
+    assert len(btns) == 1 and btns[0]["text"] == "Download PDF"
+    assert _sanitize_model_output(raw) == "Here is your plan!"
+
+    # PDF engine + agent tool execution for daily routine PDF
+    pdf = create_daily_routine_pdf("Daily Master Routine")
+    assert pdf["ok"] is True and pdf["size"] > 1000 and pdf["bytes"].startswith(b"%PDF")
+
+    fake_msgs = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "tc_pdf",
+                    "type": "function",
+                    "function": {
+                        "name": "generate_pdf",
+                        "arguments": '{"title": "Daily Master Routine", "routine_preset": true}',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": 'Here is your daily routine PDF!<buttons>[{"text": "Regenerate", "callback_data": "kizora_models", "style": "primary"}]</buttons>',
+        },
+    ])
+
+    with patch("services.ai_router.call_llm_message", side_effect=lambda *a, **kw: (next(fake_msgs), "Kizora Pro")):
+        res = run_agent_turn(
+            "daily",
+            uid=8063,
+            history=[{"role": "user", "content": "create a pdf of routine"}, {"role": "assistant", "content": "What kind of routine?"}],
+        )
+    assert res["status"] == "success"
+    assert "generate_pdf" in res["tools_used"]
+    assert len(res["pdfs"]) == 1 and res["pdfs"][0]["bytes"].startswith(b"%PDF")
+    assert len(res["ui_buttons"]) == 1 and res["ui_buttons"][0]["text"] == "Regenerate"
+    assert "Kizora Pro •" not in res["response"]

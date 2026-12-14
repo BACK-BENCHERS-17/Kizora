@@ -67,7 +67,7 @@ from services.tg_ui import (
     buttons_from_tool_specs, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
     feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
     premium_emojis_enabled, react_message, rows_markup, send_rich, send_typing,
-    send_widget, set_premium_emojis_enabled,
+    send_widget, set_premium_emojis_enabled, should_show_thinking,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -2109,6 +2109,36 @@ if hasattr(bot, "business_connection_handler"):
             print(f"[business] Connection handler error: {e}")
 
 
+_BOT_ME_CACHE: dict = {}
+
+
+def _get_bot_identity() -> tuple[int, str]:
+    if not _BOT_ME_CACHE:
+        try:
+            me = bot.get_me()
+            _BOT_ME_CACHE["id"] = getattr(me, "id", 0) or 0
+            _BOT_ME_CACHE["username"] = (getattr(me, "username", "") or "kizoraai").lower()
+        except Exception:
+            _BOT_ME_CACHE["id"] = 0
+            _BOT_ME_CACHE["username"] = "kizoraai"
+    return _BOT_ME_CACHE["id"], _BOT_ME_CACHE["username"]
+
+
+def _is_kizora_addressed(msg, text: str) -> bool:
+    """Return True only when Kizora is called by name, @username, or direct reply."""
+    bot_id, bot_uname = _get_bot_identity()
+    tl = (text or "").lower()
+    if re.search(r"\bkizora(?:ai|bot)?\b", tl):
+        return True
+    if bot_uname and f"@{bot_uname}" in tl:
+        return True
+    rep = getattr(msg, "reply_to_message", None)
+    rep_from = getattr(getattr(rep, "from_user", None), "id", None)
+    if bot_id and rep_from == bot_id:
+        return True
+    return False
+
+
 def _extract_reply_context(msg) -> str:
     rep = getattr(msg, "reply_to_message", None)
     if not rep:
@@ -2164,6 +2194,11 @@ if hasattr(bot, "business_message_handler"):
             if not raw_text:
                 return
 
+            # In Business PM, stay silent unless explicitly invoked by name, @username, reply to Kizora, or reply-drafting command
+            dm_command = bool(re.search(r"\b(reply\s+(?:his|her|their|all|these|this)\s+msgs?)\b", raw_text, re.I))
+            if not _is_kizora_addressed(msg, raw_text) and not dm_command:
+                return
+
             reply_ctx = _extract_reply_context(msg)
             dm_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=20)
             history = [
@@ -2199,6 +2234,17 @@ if hasattr(bot, "business_message_handler"):
                 sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True)
                 if res.get("reaction"):
                     react_message(bot, msg.chat.id, msg.message_id, res["reaction"])
+                for pdf_doc in (res.get("pdfs") or [])[:2]:
+                    try:
+                        import io as _io
+                        fobj = _io.BytesIO(pdf_doc["bytes"])
+                        fobj.name = pdf_doc.get("filename") or "kizora_document.pdf"
+                        kw = {"caption": f"📄 <b>{pdf_doc.get('title', 'Document')}</b>", "parse_mode": "HTML", "business_connection_id": conn_id}
+                        if thread_id:
+                            kw["message_thread_id"] = int(thread_id)
+                        bot.send_document(msg.chat.id, fobj, **kw)
+                    except Exception as _pe:
+                        print(f"[business pdf] error: {_pe}")
         except Exception as e:
             print(f"[business] Message handler error: {e}")
 
@@ -2840,14 +2886,8 @@ def handle_text(msg):
 
     ai_model = "fast"
 
-    is_mentioned = False
     if not is_pm:
-        bot_user = bot.get_me()
-        is_mentioned = (
-            "kizora" in prompt.lower() or 
-            (msg.reply_to_message and msg.reply_to_message.from_user.id == bot_user.id) or
-            (f"@{bot_user.username}" in prompt.lower() if bot_user.username else False)
-        )
+        is_mentioned = _is_kizora_addressed(msg, prompt)
         if not sync_get_chatbot_enabled(msg.chat.id) and not is_mentioned:
             return
 
@@ -2871,6 +2911,7 @@ def handle_text(msg):
     priv       = bundle["private_mode"]
     theme      = pick_question_theme(prompt)
 
+    show_thinking = should_show_thinking(prompt)
     send_typing(msg.chat.id, message_thread_id=thread_id or None)
     card = AnimatedThinkingCard(
         bot,
@@ -2878,10 +2919,20 @@ def handle_text(msg):
         reply_to=msg.message_id,
         message_thread_id=thread_id or None,
         icon_key=theme["icon_key"],
+        enabled=show_thinking,
     )
-    card.start(theme["stage"], icon_key=theme["icon_key"])
+    if show_thinking:
+        card.start(theme["stage"], icon_key=theme["icon_key"])
 
     history = [] if priv else bundle["chat_history"]
+    if not history and not priv:
+        recent_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=12)
+        if recent_logs:
+            history = [
+                {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
+                for r in recent_logs[:-1]
+                if r.get("text")
+            ]
     chosen_model = bundle["ai_model"]
     if not chosen_model.startswith("auto:"):
         chosen_model = "auto:smart"
@@ -2901,7 +2952,7 @@ def handle_text(msg):
             model_key=chosen_model,
             persona=bundle["persona"],
             chat_id=msg.chat.id,
-            on_status=card.update,
+            on_status=(card.update if show_thinking else None),
             private_mode_override=priv,
             message_thread_id=thread_id or None,
         )
@@ -2926,17 +2977,8 @@ def handle_text(msg):
         mk = _month_key()
         sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
 
-        model_label = result.get("provider") or MODEL_CATALOG.get(chosen_model, MODEL_CATALOG["auto:smart"])["label"]
-        tools_used = result.get("tools_used") or []
-        meta_parts = [model_label]
-        if "web_search" in tools_used or "fetch_webpage" in tools_used:
-            meta_parts.append("Live Web")
-        if priv:
-            meta_parts.append("🔒 Private")
-        footer = " • ".join(meta_parts)
         reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=False)
-
-        card.stream_finish(response, footer_html=footer, reply_markup=reply_kb)
+        card.stream_finish(response, footer_html="", reply_markup=reply_kb)
         if result.get("reaction"):
             react_message(bot, msg.chat.id, msg.message_id, result["reaction"])
 
@@ -2954,6 +2996,18 @@ def handle_text(msg):
                 fallback_rich_html=response,
                 message_thread_id=thread_id or None,
             )
+
+        for pdf_doc in (result.get("pdfs") or [])[:2]:
+            try:
+                import io as _io
+                fobj = _io.BytesIO(pdf_doc["bytes"])
+                fobj.name = pdf_doc.get("filename") or "kizora_document.pdf"
+                kw = {"caption": f"📄 <b>{pdf_doc.get('title', 'Document')}</b>", "parse_mode": "HTML"}
+                if thread_id:
+                    kw["message_thread_id"] = int(thread_id)
+                bot.send_document(msg.chat.id, fobj, **kw)
+            except Exception as _pe:
+                print(f"[pdf send] error: {_pe}")
 
         for img_url in (result.get("images") or [])[:2]:
             try:

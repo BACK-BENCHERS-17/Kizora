@@ -360,8 +360,8 @@ def sync_get_chatbot_enabled(group_id=None) -> bool:
     key = f"chatbot_group_{group_id}" if group_id else "chatbot_global"
     doc = db.chatbot_settings.find_one({"key": key})
     if doc is None:
-        return True
-    return bool(doc.get("enabled", True))
+        return False
+    return bool(doc.get("enabled", False))
 
 def sync_set_chatbot_enabled(group_id, enabled: bool):
     db  = get_sync_db()

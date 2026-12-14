@@ -21,6 +21,14 @@ from services.skills_registry import (
     list_all_skills,
     remove_skill,
 )
+from services.web_search_skill import (
+    needs_web_search,
+    run_web_search,
+)
+from services.pdf_service import (
+    create_daily_routine_pdf,
+    generate_pdf_document,
+)
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -125,10 +133,11 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
-- Self-improvement: notice user preferences, corrections, and repeated tasks, and autonomously call manage_memory(action='adapt_style', ...) or manage_skill(action='create', ...) to continuously upgrade yourself.
+- Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it"), execute it immediately against the previous turn (like creating the daily routine PDF via generate_pdf) rather than asking clarifying questions repeatedly.
+- Self-improvement & Dynamic Buttons: notice user preferences, corrections, and repeated tasks, and call manage_memory or manage_skill to upgrade yourself. Optionally include one contextual action button via <buttons>[{{"text":"...", "callback_data":"...", "style":"primary"}}]</buttons> ONLY when interactive follow-up buttons genuinely add value (do NOT attach generic thumbs-up/down).
 - Autonomous reactions: ONLY when a user message genuinely warrants a reaction (warmth, win, humor, surprise, gratitude — NOT on routine questions), optionally include one <react emoji="🔥"/> tag (e.g. 👍 ❤️ 🔥 🥰 👏 🤔 🤯 🎉 ⚡ 👀 🫡) in your reply; omit <react> otherwise.
 - Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.).
-- NEVER print raw function/tool call brackets like [open_hub_widget()] or <tool_call> in your message.
+- NEVER print raw function/tool call brackets like [open_hub_widget()] or <tool_call> or <buttons> tags in final text.
 
 OUTPUT FORMAT (Telegram Rich HTML):
 - Reply ONLY in clean Telegram Rich HTML.
@@ -145,6 +154,7 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
 - manage_topic(action, name, icon_key): Create or rename a Telegram Topic/Thread ('create', 'rename')
 - wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare transfer, or show Stars
+- generate_pdf(title, content, table_headers, table_rows, routine_preset): Create a clean downloadable PDF document or daily routine timetable
 - generate_image(prompt): Create an AI image
 - open_hub_widget(): Display the interactive Kizora Hub widget card"""
 
@@ -258,6 +268,24 @@ _OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "generate_pdf",
+            "description": "Generate and send a downloadable PDF document (e.g., daily routine, study timetable, guide, report, or structured table).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "content": {"type": "string"},
+                    "table_headers": {"type": "array", "items": {"type": "string"}},
+                    "table_rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                    "routine_preset": {"type": "boolean", "description": "Set true for a ready-to-use high-performance daily routine PDF"},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "generate_image",
             "description": "Generate an AI image from a prompt.",
             "parameters": {
@@ -295,13 +323,10 @@ _OPENAI_TOOLS = [
 ]
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
-_BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image)\([^)]*\)\]", re.I)
+_BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image|generate_pdf)\([^)]*\)\]", re.I)
 _REACT_TAG_RE = re.compile(r"<react\s+emoji=[\"']([^\"']+)[\"']\s*/?>", re.I)
+_BUTTONS_TAG_RE = re.compile(r"<buttons>\s*(\[.*?\])\s*</buttons>", re.S | re.I)
 _ALLOWED_REACTIONS = {"👍", "❤️", "🔥", "🥰", "👏", "🤔", "🤯", "🎉", "⚡", "👀", "🫡", "😁", "👎"}
-_LIVE_QUERY_RE = re.compile(
-    r"\b(latest|today|tonight|news|price|rate|usd|inr|crypto|live|weather|forecast|temperature|score|current|now|2026|2027|trending|search|google|update|stock|btc|bitcoin|ton|eth|sol|gold|who|when|release|version)\b",
-    re.I,
-)
 
 
 def _extract_reaction_tag(text: str) -> str:
@@ -315,190 +340,43 @@ def _extract_reaction_tag(text: str) -> str:
     return ""
 
 
+def _extract_buttons_tag(text: str) -> list[dict]:
+    if not text:
+        return []
+    m = _BUTTONS_TAG_RE.search(text)
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(1))
+        if isinstance(data, list):
+            out = []
+            for item in data[:4]:
+                if isinstance(item, dict) and item.get("text"):
+                    out.append(item)
+            return out
+    except Exception:
+        pass
+    return []
+
+
 def _sanitize_model_output(text: str) -> str:
     if not text:
         return ""
     s = _TOOL_CALL_RE.sub("", text)
     s = _BRACKET_TOOL_RE.sub("", s)
     s = _REACT_TAG_RE.sub("", s)
+    s = _BUTTONS_TAG_RE.sub("", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
 def _needs_auto_web_search(query: str) -> bool:
-    q = (query or "").strip()
-    return len(q) >= 4 and bool(_LIVE_QUERY_RE.search(q))
+    return needs_web_search(query)
 
 
 def web_search_free(query: str, max_results: int = 6) -> list[dict]:
-    """Parallel reliable live web search (Bing RSS + Google News RSS + CoinGecko + Wikipedia + DDG IA)."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    def _bing_rss():
-        out = []
-        try:
-            r = _HTTP.get(
-                "https://www.bing.com/search",
-                params={"q": query, "format": "rss"},
-                headers=headers,
-                timeout=5,
-            )
-            if r.status_code == 200 and "<item>" in r.text:
-                root = ET.fromstring(r.text)
-                for item in root.findall(".//item")[:max_results]:
-                    title = (item.findtext("title") or "").strip()
-                    link = (item.findtext("link") or "").strip()
-                    desc = re.sub(r"<[^>]+>", "", (item.findtext("description") or "")).strip()
-                    if title or desc:
-                        out.append({
-                            "title": title[:140],
-                            "url": link,
-                            "snippet": desc[:350],
-                        })
-        except Exception:
-            pass
-        return out
-
-    def _crypto_live():
-        ql = query.lower()
-        coin_map = {
-            "ton": "the-open-network",
-            "toncoin": "the-open-network",
-            "btc": "bitcoin",
-            "bitcoin": "bitcoin",
-            "eth": "ethereum",
-            "ethereum": "ethereum",
-            "sol": "solana",
-            "solana": "solana",
-            "doge": "dogecoin",
-        }
-        ids = list({cid for kw, cid in coin_map.items() if re.search(rf"\b{kw}\b", ql)})
-        if not ids:
-            return []
-        try:
-            r = _HTTP.get(
-                "https://api.coingecko.com/api/v3/simple/price",
-                params={
-                    "ids": ",".join(ids),
-                    "vs_currencies": "usd,inr",
-                    "include_24hr_change": "true",
-                },
-                timeout=4,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                out = []
-                for cid, vals in data.items():
-                    if isinstance(vals, dict) and "usd" in vals:
-                        chg = vals.get("usd_24h_change")
-                        chg_txt = f" (24h: {chg:+.2f}%)" if isinstance(chg, (int, float)) else ""
-                        inr_txt = f" / ₹{vals['inr']}" if "inr" in vals else ""
-                        out.append({
-                            "title": f"Live {cid.replace('-', ' ').title()} Price (CoinGecko)",
-                            "url": f"https://www.coingecko.com/en/coins/{cid}",
-                            "snippet": f"Current price: ${vals['usd']} USD{inr_txt}{chg_txt}",
-                        })
-                return out
-        except Exception:
-            pass
-        return []
-
-    def _ddg_ia():
-        out = []
-        try:
-            r = _HTTP.get(
-                "https://api.duckduckgo.com/",
-                params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1},
-                headers=headers,
-                timeout=4,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("AbstractText"):
-                    out.append({
-                        "title": data.get("Heading") or query,
-                        "url": data.get("AbstractURL") or "",
-                        "snippet": data["AbstractText"][:350],
-                    })
-                for topic in data.get("RelatedTopics", [])[:3]:
-                    if isinstance(topic, dict) and topic.get("Text"):
-                        out.append({
-                            "title": topic["Text"][:80],
-                            "url": topic.get("FirstURL", ""),
-                            "snippet": topic["Text"][:350],
-                        })
-        except Exception:
-            pass
-        return out
-
-    def _news_rss():
-        out = []
-        try:
-            rss_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
-            r = _HTTP.get(rss_url, headers=headers, timeout=5)
-            if r.status_code == 200 and "<item>" in r.text:
-                root = ET.fromstring(r.text)
-                for item in root.findall(".//item")[:4]:
-                    title = (item.findtext("title") or "").strip()
-                    link = (item.findtext("link") or "").strip()
-                    pub = (item.findtext("pubDate") or "").strip()
-                    if title:
-                        out.append({
-                            "title": title[:140],
-                            "url": link,
-                            "snippet": f"News ({pub}): {title}"[:350] if pub else title[:350],
-                        })
-        except Exception:
-            pass
-        return out
-
-    def _wiki():
-        out = []
-        try:
-            r = _HTTP.get(
-                "https://en.wikipedia.org/w/api.php",
-                params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": 3},
-                headers=headers,
-                timeout=4,
-            )
-            if r.status_code == 200:
-                for hit in (r.json().get("query") or {}).get("search", []):
-                    title = hit.get("title", "")
-                    snip = re.sub(r"<[^>]+>", "", hit.get("snippet", ""))
-                    out.append({
-                        "title": f"{title} — Wikipedia",
-                        "url": f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}",
-                        "snippet": snip[:350],
-                    })
-        except Exception:
-            pass
-        return out
-
-    futs = [
-        _SEARCH_POOL.submit(_crypto_live),
-        _SEARCH_POOL.submit(_bing_rss),
-        _SEARCH_POOL.submit(_news_rss),
-        _SEARCH_POOL.submit(_ddg_ia),
-        _SEARCH_POOL.submit(_wiki),
-    ]
-
-    merged: list[dict] = []
-    seen_urls: set[str] = set()
-    for fut in futs:
-        try:
-            for item in fut.result(timeout=6):
-                u = (item.get("url") or "").strip()
-                if u and u in seen_urls:
-                    continue
-                if u:
-                    seen_urls.add(u)
-                if item.get("title") or item.get("snippet"):
-                    merged.append(item)
-        except Exception:
-            pass
-    return merged[:max_results]
+    """Delegate directly to the dedicated Antigravity-style multi-engine web search skill."""
+    res = run_web_search(query, max_results=max_results)
+    return res.get("results", [])
 
 
 _BARE_DOMAIN_RE = re.compile(
@@ -876,6 +754,7 @@ _STAGE_LABELS = {
     "wallet_action": "💎 Checking TON & Stars...",
     "wallet_info": "💎 Checking TON wallet...",
     "generate_image": "🎨 Composing artwork...",
+    "generate_pdf": "📄 Building crisp PDF document...",
     "open_hub_widget": "✨ Opening live hub...",
 }
 
@@ -986,6 +865,28 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             prompt = str(args.get("prompt", "")).strip()
             return generate_image_free(prompt)
 
+        if tool_name == "generate_pdf":
+            title = str(args.get("title", "Kizora Document")).strip()
+            content = str(args.get("content", "")).strip()
+            table_headers = args.get("table_headers")
+            table_rows = args.get("table_rows")
+            if args.get("routine_preset") or ("routine" in title.lower() and not table_rows and not content):
+                pdf_res = create_daily_routine_pdf(title)
+            else:
+                pdf_res = generate_pdf_document(
+                    title=title,
+                    content=content,
+                    table_headers=table_headers if isinstance(table_headers, list) else None,
+                    table_rows=table_rows if isinstance(table_rows, list) else None,
+                )
+            return {
+                "ok": pdf_res.get("ok"),
+                "filename": pdf_res.get("filename"),
+                "size": pdf_res.get("size"),
+                "title": pdf_res.get("title"),
+                "_pdf_bytes": pdf_res.get("bytes"),
+            }
+
         if tool_name == "open_hub_widget":
             return {"widget_requested": True}
 
@@ -1062,10 +963,11 @@ def run_agent_turn(
 
     if enable_tools and not image_data and _needs_auto_web_search(query):
         _emit_status("🔍 Searching live web...")
-        hits = web_search_free(query, max_results=5)
+        sr = run_web_search(query, max_results=6)
+        hits = sr.get("results", [])
         if hits:
             tools_used.append("web_search")
-            live_blocks.append("LIVE WEB SEARCH RESULTS (use & cite these):\n" + json.dumps(hits, ensure_ascii=False)[:2400])
+            live_blocks.append(sr.get("grounded_block", "")[:3000])
 
     live_search_block = "\n\n".join(live_blocks)
 
@@ -1099,6 +1001,7 @@ def run_agent_turn(
         messages.append({"role": "user", "content": query})
 
     generated_images: list[str] = []
+    generated_pdfs: list[dict] = []
     ui_buttons: list[dict] = []
     trigger_widget = False
     active_tools = _OPENAI_TOOLS if (enable_tools and not image_data) else None
@@ -1133,6 +1036,12 @@ def run_agent_turn(
                 t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
                 if t_name == "generate_image" and t_res.get("image_url"):
                     generated_images.append(t_res["image_url"])
+                if t_res.get("_pdf_bytes"):
+                    generated_pdfs.append({
+                        "filename": t_res.get("filename", "kizora_document.pdf"),
+                        "bytes": t_res.pop("_pdf_bytes"),
+                        "title": t_res.get("title", "Document"),
+                    })
                 if t_res.get("widget_requested"):
                     trigger_widget = True
                 for b in t_res.pop("_ui_buttons", None) or []:
@@ -1149,12 +1058,16 @@ def run_agent_turn(
         match = _TOOL_CALL_RE.search(reply) if (enable_tools and not image_data) else None
         if not match:
             reaction = _extract_reaction_tag(reply)
+            inline_btns = _extract_buttons_tag(reply)
+            if inline_btns:
+                ui_buttons.extend(inline_btns)
             return {
                 "status": "success",
                 "response": _sanitize_model_output(reply),
                 "provider": model_label,
                 "tools_used": tools_used,
                 "images": generated_images,
+                "pdfs": generated_pdfs,
                 "ui_buttons": ui_buttons,
                 "trigger_widget": trigger_widget,
                 "reaction": reaction,
@@ -1167,12 +1080,16 @@ def run_agent_turn(
             tool_args = call_obj.get("args") or {}
         except Exception:
             reaction = _extract_reaction_tag(reply)
+            inline_btns = _extract_buttons_tag(reply)
+            if inline_btns:
+                ui_buttons.extend(inline_btns)
             return {
                 "status": "success",
                 "response": _sanitize_model_output(reply) or reply,
                 "provider": model_label,
                 "tools_used": tools_used,
                 "images": generated_images,
+                "pdfs": generated_pdfs,
                 "ui_buttons": ui_buttons,
                 "trigger_widget": trigger_widget,
                 "reaction": reaction,
@@ -1185,6 +1102,12 @@ def run_agent_turn(
         tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id)
         if tool_name == "generate_image" and tool_res.get("image_url"):
             generated_images.append(tool_res["image_url"])
+        if tool_res.get("_pdf_bytes"):
+            generated_pdfs.append({
+                "filename": tool_res.get("filename", "kizora_document.pdf"),
+                "bytes": tool_res.pop("_pdf_bytes"),
+                "title": tool_res.get("title", "Document"),
+            })
         if tool_res.get("widget_requested"):
             trigger_widget = True
         for b in tool_res.pop("_ui_buttons", None) or []:
@@ -1199,12 +1122,16 @@ def run_agent_turn(
 
     final_reply, model_label = call_free_llm(messages, model_key=model_key, has_image=False)
     reaction = _extract_reaction_tag(final_reply)
+    inline_btns = _extract_buttons_tag(final_reply)
+    if inline_btns:
+        ui_buttons.extend(inline_btns)
     return {
         "status": "success",
         "response": _sanitize_model_output(final_reply) or final_reply,
         "provider": model_label,
         "tools_used": tools_used,
         "images": generated_images,
+        "pdfs": generated_pdfs,
         "ui_buttons": ui_buttons,
         "trigger_widget": trigger_widget,
         "reaction": reaction,

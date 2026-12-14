@@ -11,3 +11,4 @@ pyyaml
 cryptography
 apscheduler
 python-dotenv
+fpdf2

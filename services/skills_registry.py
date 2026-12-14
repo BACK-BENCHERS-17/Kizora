@@ -3,6 +3,16 @@
 from models.db import sync_delete_skill, sync_list_skills, sync_save_skill
 
 BUILTIN_SKILLS = {
+    "antigravity_web_search": {
+        "name": "antigravity_web_search",
+        "description": "Multi-engine grounded live search with cited source links",
+        "instructions": "Use web_search for live facts, current prices, news, weather, or updates, and cite clean <a href=\"URL\">[1]</a> source links.",
+    },
+    "pdf_generator": {
+        "name": "pdf_generator",
+        "description": "Create and deliver downloadable PDF documents, routines, timetables, and reports",
+        "instructions": "Call generate_pdf when user requests a PDF, routine file, or timetable. Structure clean headers, content, and tables.",
+    },
     "web_researcher": {
         "name": "web_researcher",
         "description": "Live web, news, crypto & weather research with source links",

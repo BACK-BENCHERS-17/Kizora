@@ -16,23 +16,24 @@ _TG_HTTP = httpx.Client(
 _BG_UI_POOL = ThreadPoolExecutor(max_workers=4)
 _CUSTOM_EMOJI_SUPPORTED: bool | None = None
 
-# Official Telegram AIActions pack + crisp iOS Unicode icons
+# Kizora AI bespoke animated .tgs custom emoji pack (kizora_ai_by_KizoraAi) + AIActions icons
 AI_EMOJIS = {
-    "sparkle": ("5535034915403333642", "✨"),
-    "think":   ("5534958190107557910", "🧠"),
-    "search":  ("5535088426400874513", "🔍"),
-    "bolt":    ("5537353471893700616", "⚡"),
-    "globe":   ("5535365052359507996", "🌐"),
-    "code":    ("5537244684667060232", "⌘"),
+    "sparkle": ("6120528507916266343", "✨"),
+    "think":   ("6122730069497489996", "🧠"),
+    "search":  ("6120571526308702475", "🔍"),
+    "globe":   ("6120916631225902038", "🌐"),
+    "code":    ("6123112072478729511", "💻"),
+    "bolt":    ("6120481903226135439", "⚡"),
+    "mascot":  ("6120479802987128164", "🤖"),
+    "rocket":  ("6120479802987128164", "🚀"),
+    "robot":   ("6120479802987128164", "🤖"),
     "art":     ("5537511986251694100", "🎨"),
-    "rocket":  ("5535248817659576336", "🚀"),
     "lock":    ("5537230721728380949", "🔒"),
     "wallet":  ("5537207975581581325", "💎"),
     "star":    ("5537676191441354763", "⭐"),
     "bell":    ("5535457114983497745", "⏰"),
     "check":   ("5537346136089559052", "✅"),
-    "robot":   ("5535151270362349597", "✦"),
-    "brain":   ("5537651753077440526", "🧠"),
+    "brain":   ("6122730069497489996", "🧠"),
     "apps":    ("5535007320238456850", "🔗"),
 }
 
@@ -604,8 +605,23 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
     return rows_markup(rows) if rows else None
 
 
+_THINKING_TRIGGER_RE = re.compile(
+    r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|"
+    r"\b(?:search|latest|news|price|weather|table|compare|code|python|script|debug|bug|fix|draw|generate|image|create|skill|topic|remind|analyze|summarize|explain)\b)",
+    re.I,
+)
+
+
+def should_show_thinking(query: str) -> bool:
+    """Show the animated thinking cloud only for research/tools/heavy prompts, keeping casual chat instant."""
+    q = (query or "").strip()
+    if len(q) >= 75 or len(q.split()) >= 12:
+        return True
+    return bool(_THINKING_TRIGGER_RE.search(q))
+
+
 class AnimatedThinkingCard:
-    """Zero-latency Bot API 10.x live self-updating draft + progressive text stream + topic support."""
+    """Selective Bot API 10.x live self-updating draft using Kizora's animated custom emojis."""
 
     def __init__(
         self,
@@ -615,6 +631,7 @@ class AnimatedThinkingCard:
         business_connection_id: str = None,
         message_thread_id: int = None,
         icon_key: str = "think",
+        enabled: bool = True,
     ):
         self.bot = bot
         self.chat_id = chat_id
@@ -622,12 +639,13 @@ class AnimatedThinkingCard:
         self.business_connection_id = business_connection_id
         self.message_thread_id = message_thread_id
         self.icon_key = icon_key or "think"
+        self.enabled = bool(enabled)
         self.draft_id = max(1, int((reply_to or time.time()) % 2147483647))
         self._stages: list[str] = []
         self._last_update = 0.0
 
     def _push_draft(self, html_body: str):
-        if self.business_connection_id or int(self.chat_id) <= 0:
+        if not self.enabled or self.business_connection_id or int(self.chat_id) <= 0:
             return
         _BG_UI_POOL.submit(
             send_rich_draft,
@@ -639,13 +657,17 @@ class AnimatedThinkingCard:
         )
 
     def start(self, label: str = "Thinking...", icon_key: str = None):
+        if not self.enabled:
+            return
         if icon_key:
             self.icon_key = icon_key
         self._stages = [label]
         self._last_update = time.time()
-        self._push_draft(f"<tg-thinking>{pe(self.icon_key)} <b>Kizora AI</b> — {label}</tg-thinking>")
+        self._push_draft(f"<tg-thinking>{pe('mascot')} {pe(self.icon_key)} <b>Kizora</b> — {label}</tg-thinking>")
 
     def update(self, stage_label: str, icon_key: str = None):
+        if not self.enabled:
+            return
         if icon_key:
             self.icon_key = icon_key
         stage = (stage_label or "").strip()
@@ -658,22 +680,22 @@ class AnimatedThinkingCard:
             return
         self._last_update = now
         trail = "\n".join(
-            f"{'▸' if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
+            f"{pe(self.icon_key) if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
             for idx, s in enumerate(self._stages[-4:])
         )
-        self._push_draft(f"<tg-thinking>{pe(self.icon_key)} <b>Kizora AI</b>\n{trail}</tg-thinking>")
+        self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b>\n{trail}</tg-thinking>")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
         rich = enrich_rich_with_emojis(sanitize_rich_html(final_html), icon_key=self.icon_key)
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
-        if not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 140:
+        if self.enabled and not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 160:
             plain_preview = re.sub(r"<[^>]+>", "", rich).strip()
             if len(plain_preview) > 90:
                 cut = max(45, len(plain_preview) // 2)
                 send_rich_draft(
                     self.chat_id,
                     self.draft_id,
-                    f"{pe(self.icon_key)} {plain_preview[:cut]} ▌",
+                    f"{pe('mascot')} {plain_preview[:cut]} ▌",
                     can_stop=True,
                     message_thread_id=self.message_thread_id,
                 )
