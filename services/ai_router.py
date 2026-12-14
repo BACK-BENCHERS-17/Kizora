@@ -126,6 +126,11 @@ PERSONAS = {
 
 _BASE_SYSTEM_TEMPLATE = """{persona_base}
 User: {first_name} (@{username}, ID: {uid}). Active Model Tier: {model_label}.
+Available Models (EXACT LIST — never invent fake model names like 'Kizora Smart'):
+- Kizora Pro (auto:smart): Flagship reasoning, live search & tool execution
+- Kizora Flash (auto:fast): Instant sub-second responses
+- Kizora Code (auto:code): Engineering, debugging & structured tools
+- Kizora Vision (auto:vision): Image analysis, OCR & visual reasoning
 
 {memory_block}
 
@@ -136,18 +141,21 @@ User: {first_name} (@{username}, ID: {uid}). Active Model Tier: {model_label}.
 {tool_instructions}
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
-- Pure chat-first assistant: understand everything directly from natural conversation (search, domain/DNS/site tables, custom emoji IDs, DM/reply drafting, skills, model/persona switching, topics/threads, reminders, TON, PDFs/files, images).
+- Pure chat-first assistant: execute everything directly from natural conversation (search, domain/DNS/site tables, Telegram @username OSINT, custom emoji IDs, DM lookup & send, interactive settings/model toggles, topics/threads with tags, reminders, TON, PDFs/files, FLUX images, LTX videos).
+- Never guess or invent models or fake button callbacks:
+  * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
+  * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons!
+  * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
 - If the user asks about a Telegram @username / t.me link (or replies mentioning `@handle`), present all visible public profile details cleanly (Display name, Bio & extracted channels/sites, Photo/visibility note, plus security/handle-reuse caveats and an offer to open unvisited bio URLs). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
 - In Telegram Business PM chats (`business_chat_only`), keep conversation strictly scoped to that Business chat without leaking personal global memory from other chats.
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - Emoji hygiene (STRICT): NEVER start your reply with a standalone emoji or <tg-emoji> icon line. Keep body text clean; use 0–2 normal inline emojis ONLY if genuinely helpful.
-- Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("check ro" / "check akro" = "check karo", referring to items/domains discussed in the previous turn).
+- Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
-- Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it"), execute it immediately against the previous turn (like creating the daily routine PDF via generate_pdf) rather than asking clarifying questions repeatedly.
+- Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it", "button me bhejo"), execute it immediately against the previous turn rather than asking clarifying questions repeatedly.
 - File & PDF delivery: When you call generate_pdf or generate_file, Telegram sends the downloadable file attachment automatically. NEVER invent fake local <a href="file.pdf"> links.
 - Per-account self-learning & adaptation: Notice user rules, preferences, corrections, and repeated tasks, and call manage_memory(action='adapt_style', ...), manage_settings(...), or manage_skill(action='create', ...) so Kizora continuously adapts to this specific user's account.
-- Dynamic contextual buttons: Optionally include 1–2 follow-up buttons via <buttons>[{{"text":"...", "callback_data":"...", "style":"primary"}}]</buttons> ONLY when genuinely helpful (never attach generic thumbs-up/down).
 - Autonomous reactions: ONLY when a user message genuinely warrants a reaction (warmth, win, humor, surprise, gratitude — NOT on routine questions), optionally include one <react emoji="🔥"/> tag (e.g. 👍 ❤️ 🔥 🥰 👏 🤔 🤯 🎉 ⚡ 👀 🫡) in your reply; omit <react> otherwise.
 - Mirror the user's language and vibe automatically (English, Hindi, Hinglish, etc.).
 - NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) in your final reply.
@@ -161,12 +169,13 @@ OUTPUT FORMAT (Telegram Rich HTML):
 _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - web_search(query): Live web, news, crypto, weather & forex search
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
+- find_dm_contacts(name_query, message_text): Search matching PM/DM contacts by name and show clickable send buttons
+- inspect_telegram_profile(username): Look up public Telegram @username profile, display name, bio, photo & links
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
 - manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style')
-- manage_settings(ai_model, persona, private_mode, pm_mention_only, business_mode, business_auto_reply, language): Switch model, persona, privacy, PM mention-only mode, Business PM mode ('branded'|'ghost'|'private'), auto-reply, or language
-- inspect_telegram_profile(username): Look up public Telegram @username profile, display name, bio, photo & links
+- manage_settings(action, ai_model, persona, private_mode, pm_mention_only, business_mode, business_auto_reply, language): Show clickable model/persona/business mode toggles ('show_models', 'show_personas', 'show_business_modes') or update settings ('update')
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
-- manage_topic(action, name, icon_key): Create or rename a Telegram Topic/Thread ('create', 'rename')
+- manage_topic(action, name, tag, icon_key): Create, rename, or list Telegram Topics/Threads with tags & icons ('create', 'rename', 'list')
 - wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare transfer, or show Stars
 - generate_pdf(title, content, table_headers, table_rows, routine_preset): Create a downloadable PDF document or daily routine timetable
 - generate_file(filename, content, title): Create a downloadable code, markdown, csv, json, html, or text file
@@ -230,12 +239,28 @@ _OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "manage_settings",
-            "description": "Switch Kizora's AI model, persona, Private Mode, or language automatically from chat.",
+            "name": "find_dm_contacts",
+            "description": "Search known PM/Business DM chats matching a contact name (e.g. 'dev') and render clickable selection buttons to send them a message.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "ai_model": {"type": "string", "enum": ["auto:smart", "auto:fast", "auto:code"]},
+                    "name_query": {"type": "string"},
+                    "message_text": {"type": "string", "description": "Optional message text to send once user picks the contact"},
+                },
+                "required": ["name_query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_settings",
+            "description": "Update settings OR display real interactive toggle buttons for models ('show_models'), personas ('show_personas'), or Business PM modes ('show_business_modes').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["update", "show_models", "show_personas", "show_business_modes"]},
+                    "ai_model": {"type": "string", "enum": ["auto:smart", "auto:fast", "auto:code", "auto:vision"]},
                     "persona": {"type": "string", "enum": ["default", "sarcastic", "anime", "professional", "toxic"]},
                     "private_mode": {"type": "boolean"},
                     "pm_mention_only": {"type": "boolean", "description": "If true, Kizora only replies in PM when called by name/mention"},
@@ -267,15 +292,16 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "manage_topic",
-            "description": "Create or rename a Telegram Topic/Thread in threaded private chats or forum supergroups.",
+            "description": "Create, rename, or list Telegram Topics/Threads with semantic tags & custom emoji icons.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["create", "rename"]},
+                    "action": {"type": "string", "enum": ["create", "rename", "list"]},
                     "name": {"type": "string"},
-                    "icon_key": {"type": "string", "enum": ["sparkle", "search", "code", "globe", "art", "wallet", "bell"]},
+                    "tag": {"type": "string", "description": "Short topic category tag like 'Code', 'Research', 'Business', 'Crypto', 'Reminders'"},
+                    "icon_key": {"type": "string", "enum": ["sparkle", "search", "code", "globe", "art", "wallet", "bell", "bolt"]},
                 },
-                "required": ["action", "name"],
+                "required": ["action"],
             },
         },
     },
@@ -882,8 +908,30 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 sync_add_account_rule(uid, fact)
             return {"saved": bool(mid), "id": mid, "fact": fact, "adapted": action == "adapt_style"}
 
+        if tool_name == "find_dm_contacts":
+            from models.db import sync_find_known_contacts, sync_save_action_token
+            nq = str(args.get("name_query", "")).strip()
+            msg_txt = str(args.get("message_text", "")).strip() or "Hey!"
+            matches = sync_find_known_contacts(nq, owner_uid=uid, limit=6)
+            btns = []
+            for c in matches:
+                tag = "Business" if c.get("is_business") else "PM"
+                label = f"{c['name']} ({tag})"
+                tok = sync_save_action_token(uid, {
+                    "action": "send_dm",
+                    "target_chat_id": c["chat_id"],
+                    "conn_id": c.get("business_conn_id", ""),
+                    "target_name": c["name"],
+                    "text": msg_txt,
+                })
+                btns.append({"text": label[:32], "callback_data": tok, "style": "primary" if c.get("is_business") else None})
+            return {"query": nq, "matches": matches, "draft_text": msg_txt, "_ui_buttons": btns}
+
         if tool_name == "manage_settings":
             from models.db import (
+                sync_get_business_chat_mode,
+                sync_get_user_model,
+                sync_get_user_persona,
                 sync_set_user_model,
                 sync_set_user_persona,
                 sync_set_private_mode,
@@ -891,6 +939,37 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 sync_set_business_chat_mode,
                 sync_update_user,
             )
+            act = str(args.get("action", "")).strip().lower()
+            if act == "show_models":
+                cur_m = sync_get_user_model(uid)
+                btns = [
+                    {
+                        "text": f"{'✓ ' if k == cur_m else ''}{info['label']}",
+                        "callback_data": f"set_model_{k}",
+                        "style": "primary" if k == cur_m else None,
+                    }
+                    for k, info in MODEL_CATALOG.items()
+                ]
+                return {"active_model": cur_m, "models": MODEL_CATALOG, "_ui_buttons": btns}
+            if act == "show_personas":
+                cur_p = sync_get_user_persona(uid)
+                btns = [
+                    {
+                        "text": f"{'✓ ' if p == cur_p else ''}{p.capitalize()}",
+                        "callback_data": f"set_persona_{p}",
+                        "style": "primary" if p == cur_p else None,
+                    }
+                    for p in PERSONAS
+                ]
+                return {"active_persona": cur_p, "personas": list(PERSONAS.keys()), "_ui_buttons": btns}
+            if act == "show_business_modes":
+                cur_bm = sync_get_business_chat_mode(chat_id or uid)["mode"]
+                btns = [
+                    {"text": f"{'✓ ' if m == cur_bm else ''}{m.capitalize()}", "callback_data": f"bizmode_{m}", "style": "primary" if m == cur_bm else None}
+                    for m in ("branded", "ghost", "private")
+                ]
+                return {"active_business_mode": cur_bm, "_ui_buttons": btns}
+
             changed: dict = {}
             if args.get("ai_model") in MODEL_CATALOG:
                 sync_set_user_model(uid, args["ai_model"])
@@ -931,13 +1010,17 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             return schedule_from_text(uid, chat_id or uid, when, task)
 
         if tool_name == "manage_topic":
+            from models.db import sync_list_topics_meta
             from services.tg_ui import create_topic, edit_topic
             action = str(args.get("action", "create")).strip().lower()
+            if action == "list":
+                return {"topics": sync_list_topics_meta(chat_id or uid)}
             name = str(args.get("name", "Kizora Topic")).strip()
+            tag = str(args.get("tag", "")).strip()
             icon_key = str(args.get("icon_key", "sparkle")).strip()
             if action == "rename" and message_thread_id:
-                return edit_topic(chat_id or uid, int(message_thread_id), name=name, icon_key=icon_key)
-            return create_topic(chat_id or uid, name=name, icon_key=icon_key)
+                return edit_topic(chat_id or uid, int(message_thread_id), name=name, icon_key=icon_key, tag=tag)
+            return create_topic(chat_id or uid, name=name, icon_key=icon_key, tag=tag)
 
         if tool_name in ("wallet_info", "wallet_action"):
             from services.wallet_service import (

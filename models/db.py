@@ -960,13 +960,14 @@ def sync_log_chat_message(
     text: str,
     thread_id: int = 0,
     is_business: bool = False,
+    business_conn_id: str = "",
 ):
     """Persist every DM, Group, Topic & Business message to DB so full context is never lost."""
     if not text:
         return
     try:
         db = get_sync_db()
-        db.chat_logs.insert_one({
+        doc: dict = {
             "chat_id": int(chat_id),
             "uid": int(uid),
             "sender": (sender_name or "User")[:64],
@@ -975,7 +976,10 @@ def sync_log_chat_message(
             "thread_id": int(thread_id or 0),
             "is_business": bool(is_business),
             "ts": datetime.now(timezone.utc).isoformat(),
-        })
+        }
+        if business_conn_id:
+            doc["business_conn_id"] = str(business_conn_id)
+        db.chat_logs.insert_one(doc)
     except Exception:
         pass
 
@@ -983,15 +987,120 @@ def sync_log_chat_message(
 def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 24, is_business: bool | None = None) -> list[dict]:
     try:
         db = get_sync_db()
-        q: dict = {"chat_id": int(chat_id)}
-        if thread_id:
-            q["thread_id"] = int(thread_id)
+        q: dict = {"chat_id": int(chat_id), "thread_id": int(thread_id or 0)}
         if is_business is not None:
             q["is_business"] = bool(is_business)
         rows = list(db.chat_logs.find(q).sort("ts", 1))
         return rows[-limit:]
     except Exception:
         return []
+
+
+def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6) -> list[dict]:
+    """Find matching DM / Business PM / Bot PM contacts by display name or username."""
+    needle = (name_query or "").strip().lstrip("@").lower()
+    if not needle:
+        return []
+    db = get_sync_db()
+    by_chat: dict[tuple[int, bool], dict] = {}
+
+    owner_conn = ""
+    if owner_uid:
+        own_acc = db.tg_accounts.find_one({"uid": int(owner_uid)}) or {}
+        owner_conn = own_acc.get("business_conn_id", "") or ""
+
+    for row in list(db.chat_logs.find({"role": "user"})):
+        cid = int(row.get("chat_id") or 0)
+        if not cid or cid < 0:
+            continue
+        sender = str(row.get("sender") or "").strip()
+        if not sender or needle not in sender.lower():
+            continue
+        is_biz = bool(row.get("is_business"))
+        key = (cid, is_biz)
+        conn_id = row.get("business_conn_id", "") or (owner_conn if is_biz else "")
+        by_chat[key] = {
+            "chat_id": cid,
+            "uid": int(row.get("uid") or cid),
+            "name": sender,
+            "is_business": is_biz,
+            "business_conn_id": conn_id,
+            "last_text": str(row.get("text") or "")[:60],
+        }
+
+    for acc in list(db.tg_accounts.find({})):
+        uname = str(acc.get("username") or "").strip()
+        fname = str(acc.get("first_name") or "").strip()
+        label = f"{fname} (@{uname})".strip() if uname else fname
+        if label and needle in label.lower():
+            uid_v = int(acc.get("uid") or 0)
+            if uid_v and (uid_v, False) not in by_chat:
+                by_chat[(uid_v, False)] = {
+                    "chat_id": uid_v,
+                    "uid": uid_v,
+                    "name": label,
+                    "is_business": False,
+                    "business_conn_id": "",
+                    "last_text": "Telegram account",
+                }
+
+    results = sorted(by_chat.values(), key=lambda x: (not x["is_business"], x["name"].lower()))
+    return results[:limit]
+
+
+def sync_save_action_token(uid: int, payload: dict) -> str:
+    """Persist a short callback token for serverless interactive buttons."""
+    import uuid
+    tok = "kact_" + uuid.uuid4().hex[:10]
+    get_sync_db().pending_actions.update_one(
+        {"uid": int(uid), "action": tok},
+        {"$set": {"uid": int(uid), "action": tok, "data": payload, "ts": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    return tok
+
+
+def sync_get_action_token(tok: str) -> dict | None:
+    if not tok:
+        return None
+    doc = get_sync_db().pending_actions.find_one({"action": str(tok)})
+    if not doc:
+        return None
+    out = dict(doc.get("data") or {})
+    out["_uid"] = doc.get("uid")
+    return out
+
+
+def sync_save_topic_meta(chat_id: int, thread_id: int, name: str, tag: str = "", icon_key: str = "sparkle"):
+    if not chat_id or not thread_id:
+        return
+    get_sync_db().config.update_one(
+        {"key": f"topic:{int(chat_id)}:{int(thread_id)}"},
+        {"$set": {
+            "key": f"topic:{int(chat_id)}:{int(thread_id)}",
+            "chat_id": int(chat_id),
+            "thread_id": int(thread_id),
+            "name": name[:128],
+            "tag": (tag or "")[:32],
+            "icon_key": icon_key or "sparkle",
+            "updated": datetime.now(timezone.utc).isoformat(),
+        }},
+        upsert=True,
+    )
+
+
+def sync_list_topics_meta(chat_id: int) -> list[dict]:
+    rows = list(get_sync_db().config.find({"chat_id": int(chat_id)}))
+    out = []
+    for r in rows:
+        if str(r.get("key", "")).startswith("topic:"):
+            out.append({
+                "thread_id": r.get("thread_id"),
+                "name": r.get("name", ""),
+                "tag": r.get("tag", ""),
+                "icon_key": r.get("icon_key", "sparkle"),
+            })
+    return out
 
 
 def sync_save_skill(uid: int, name: str, description: str, instructions: str, scope: str = "user") -> dict:

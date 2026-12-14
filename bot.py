@@ -48,7 +48,7 @@ from models.db import (
     sync_get_chat_history, sync_add_chat_history, sync_clear_chat_history,
     sync_log_group_message, sync_get_group_messages, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
     sync_get_business_owner, sync_get_business_chat_mode, sync_set_business_chat_mode,
-    sync_log_chat_message, sync_get_recent_chat_context,
+    sync_log_chat_message, sync_get_recent_chat_context, sync_get_action_token,
     sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
     sync_get_fsub_channels, sync_add_fsub_channel, sync_remove_fsub_channel,
     sync_fsub_enabled, sync_set_fsub_enabled,
@@ -926,6 +926,94 @@ def handle_callback(call):
         else:
             answer("Unknown model")
         return
+
+    if d.startswith("bizmode_"):
+        mode = d[len("bizmode_"):]
+        if mode in ("branded", "ghost", "private"):
+            sync_set_business_chat_mode(call.message.chat.id, mode=mode)
+            answer(f"Business mode: {mode}")
+            btns = [
+                {"text": f"{'✓ ' if m == mode else ''}{m.capitalize()}", "callback_data": f"bizmode_{m}", "style": "primary" if m == mode else None}
+                for m in ("branded", "ghost", "private")
+            ]
+            edit_rich(
+                bot,
+                call.message.chat.id,
+                call.message.message_id,
+                f"<h3>Business PM Mode</h3>\n<p>Active mode: <b>{mode}</b></p>",
+                buttons_from_tool_specs(btns, uid=uid),
+            )
+        else:
+            answer("Unknown mode")
+        return
+
+    if d.startswith("kact_"):
+        act = sync_get_action_token(d)
+        if not act:
+            answer("Action expired — please ask Kizora again.")
+            return
+        atype = act.get("action")
+        if atype == "send_dm":
+            target_cid = int(act.get("target_chat_id") or 0)
+            target_conn = act.get("conn_id") or ""
+            target_name = act.get("target_name") or "Contact"
+            msg_text = str(act.get("text") or "").strip()
+            if not target_cid or not msg_text:
+                answer("Missing target or text")
+                return
+            try:
+                if target_conn:
+                    send_rich(bot, target_cid, msg_text, business_connection_id=target_conn)
+                    sync_log_chat_message(target_cid, 0, "Kizora AI", "assistant", msg_text, is_business=True, business_conn_id=target_conn)
+                else:
+                    send_rich(bot, target_cid, msg_text)
+                answer(f"Sent to {target_name}!")
+                edit_rich(
+                    bot,
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"Sent to <b>{target_name}</b>:\n<blockquote>{msg_text}</blockquote>",
+                    None,
+                )
+            except Exception as ex:
+                answer("Cannot send directly")
+                edit_rich(
+                    bot,
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"Could not deliver directly to <b>{target_name}</b> ({ex}).\n\nCopy-ready message:\n<pre><code>{msg_text}</code></pre>",
+                    buttons_from_tool_specs([{"text": "Copy Message", "copy_text": msg_text, "style": "primary"}], uid=uid),
+                )
+            return
+
+        if atype == "run_prompt":
+            p_txt = str(act.get("prompt") or "").strip()
+            if not p_txt:
+                answer("Empty action")
+                return
+            answer("Working on it...")
+            tid = getattr(call.message, "message_thread_id", None) or 0
+            b = sync_get_user_bundle(uid, thread_id=tid)
+            res = run_agent_turn(
+                query=p_txt,
+                uid=uid,
+                first_name=_safe_display_name(call.from_user, "User"),
+                username=call.from_user.username or "None",
+                history=[] if b["private_mode"] else b["chat_history"],
+                model_key=b["ai_model"] if b["ai_model"].startswith("auto:") else "auto:smart",
+                persona=b["persona"],
+                chat_id=call.message.chat.id,
+                private_mode_override=b["private_mode"],
+                message_thread_id=tid or None,
+            )
+            r_html = res.get("response", "")
+            if r_html:
+                from services.tg_ui import strip_leading_emojis
+                r_html = strip_leading_emojis(r_html)
+                r_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=uid)
+                send_rich(bot, call.message.chat.id, r_html, reply_markup=r_kb, message_thread_id=tid or None)
+                _send_generated_media(call.message.chat.id, res, thread_id=tid)
+            return
 
     if d in ("kizora_memory", "mira_memory"):
         answer()
@@ -2274,7 +2362,7 @@ if hasattr(bot, "business_message_handler"):
             emoji_ids = extract_custom_emoji_ids(msg)
 
             if raw_text:
-                sync_log_chat_message(msg.chat.id, sender.id, sender_name, "user", raw_text, thread_id=thread_id, is_business=True)
+                sync_log_chat_message(msg.chat.id, sender.id, sender_name, "user", raw_text, thread_id=thread_id, is_business=True, business_conn_id=conn_id)
 
             if _is_emoji_id_request(raw_text, ctype, emoji_ids, has_reply=bool(getattr(msg, "reply_to_message", None))):
                 details = inspect_custom_emojis(emoji_ids)
@@ -2346,7 +2434,7 @@ if hasattr(bot, "business_message_handler"):
                 from services.tg_ui import strip_leading_emojis
                 reply_html = strip_leading_emojis(reply_html)
                 mode = biz_cfg.get("mode", "branded")
-                reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False)
+                reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=owner_uid)
                 if mode == "private" and owner_uid:
                     send_rich(bot, owner_uid, f"<b>Kizora Business DM ({sender_name})</b>\n\n{reply_html}", reply_markup=reply_kb)
                     _send_generated_media(owner_uid, res, thread_id=0)
@@ -3120,7 +3208,7 @@ def handle_text(msg):
         mk = _month_key()
         sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
 
-        reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=False)
+        reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=False, uid=uid)
         card.stream_finish(response, footer_html="", reply_markup=reply_kb)
         if result.get("reaction"):
             react_message(bot, msg.chat.id, msg.message_id, result["reaction"])

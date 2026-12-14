@@ -7,7 +7,7 @@ import time
 import httpx
 
 import config
-from models.db import sync_get_config, sync_set_config
+from models.db import sync_get_config, sync_save_action_token, sync_save_topic_meta, sync_set_config
 
 _TG_HTTP = httpx.Client(
     timeout=10.0,
@@ -196,10 +196,41 @@ def send_typing(chat_id: int, action: str = "typing", message_thread_id: int = N
     _BG_UI_POOL.submit(_api_call, "sendChatAction", payload)
 
 
-def create_topic(chat_id: int, name: str, icon_key: str = "sparkle") -> dict:
-    """Create a Telegram Forum Topic (supergroup or Bot API private threaded mode)."""
-    payload: dict = {"chat_id": chat_id, "name": (name or "New Topic")[:128]}
-    emoji_id = AI_EMOJIS.get(icon_key, ("", ""))[0]
+_TAG_ICON_MAP = {
+    "search": "search",
+    "research": "search",
+    "code": "code",
+    "dev": "code",
+    "coding": "code",
+    "web": "globe",
+    "domain": "globe",
+    "dns": "globe",
+    "art": "art",
+    "design": "art",
+    "media": "art",
+    "crypto": "wallet",
+    "ton": "wallet",
+    "finance": "wallet",
+    "reminder": "bell",
+    "schedule": "bell",
+    "business": "bolt",
+    "dm": "bolt",
+}
+
+
+def create_topic(chat_id: int, name: str, icon_key: str = "sparkle", tag: str = "") -> dict:
+    """Create a Telegram Forum Topic (supergroup or Bot API private threaded mode) with verified icon & tag."""
+    clean_tag = (tag or "").strip().strip("[]")
+    ikey = (icon_key or "").strip().lower()
+    if ikey not in AI_EMOJIS and clean_tag.lower() in _TAG_ICON_MAP:
+        ikey = _TAG_ICON_MAP[clean_tag.lower()]
+    if ikey not in AI_EMOJIS:
+        ikey = "sparkle"
+
+    clean_name = (name or "New Topic").strip()
+    full_name = f"[{clean_tag}] {clean_name}" if (clean_tag and f"[{clean_tag.lower()}]" not in clean_name.lower()) else clean_name
+    payload: dict = {"chat_id": chat_id, "name": full_name[:128]}
+    emoji_id = AI_EMOJIS.get(ikey, ("", ""))[0]
     if emoji_id and premium_emojis_enabled():
         payload["icon_custom_emoji_id"] = emoji_id
     res = _api_call("createForumTopic", payload)
@@ -207,21 +238,32 @@ def create_topic(chat_id: int, name: str, icon_key: str = "sparkle") -> dict:
         payload.pop("icon_custom_emoji_id", None)
         res = _api_call("createForumTopic", payload)
     if res.get("ok") and isinstance(res.get("result"), dict):
+        tid = res["result"].get("message_thread_id")
+        final_name = res["result"].get("name", payload["name"])
+        if tid:
+            sync_save_topic_meta(chat_id, int(tid), final_name, tag=clean_tag, icon_key=ikey)
         return {
             "ok": True,
-            "message_thread_id": res["result"].get("message_thread_id"),
-            "name": res["result"].get("name", payload["name"]),
+            "message_thread_id": tid,
+            "name": final_name,
+            "tag": clean_tag,
+            "icon_key": ikey,
         }
     return {"ok": False, "error": res.get("description", "Topics require threaded mode or forum supergroup.")}
 
 
-def edit_topic(chat_id: int, message_thread_id: int, name: str = None, icon_key: str = None) -> dict:
+def edit_topic(chat_id: int, message_thread_id: int, name: str = None, icon_key: str = None, tag: str = "") -> dict:
+    clean_tag = (tag or "").strip().strip("[]")
     payload: dict = {"chat_id": chat_id, "message_thread_id": int(message_thread_id)}
     if name:
-        payload["name"] = name[:128]
-    if icon_key and icon_key in AI_EMOJIS and premium_emojis_enabled():
-        payload["icon_custom_emoji_id"] = AI_EMOJIS[icon_key][0]
+        full_name = f"[{clean_tag}] {name.strip()}" if (clean_tag and f"[{clean_tag.lower()}]" not in name.lower()) else name.strip()
+        payload["name"] = full_name[:128]
+    ikey = (icon_key or "").strip().lower()
+    if ikey and ikey in AI_EMOJIS and premium_emojis_enabled():
+        payload["icon_custom_emoji_id"] = AI_EMOJIS[ikey][0]
     res = _api_call("editForumTopic", payload)
+    if res.get("ok") and name:
+        sync_save_topic_meta(chat_id, int(message_thread_id), payload["name"], tag=clean_tag, icon_key=ikey or "sparkle")
     return {"ok": bool(res.get("ok")), "error": res.get("description", "")}
 
 
@@ -594,8 +636,14 @@ def feedback_markup() -> dict:
     return rows_markup([feedback_row()])
 
 
-def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = False):
-    """Build a compact 2-per-row Bot API 10.x Rich InlineKeyboardMarkup from agent tool button specs."""
+_KNOWN_CB_PREFIXES = (
+    "set_model_", "set_persona_", "ton_net_", "buy_", "star_buy_",
+    "kizora_", "mira_", "bizmode_", "kact_", "menu_", "cb_",
+)
+
+
+def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = False, uid: int = 0):
+    """Build a compact 2-per-row Bot API 10.x Rich InlineKeyboardMarkup with guaranteed working callbacks."""
     clean: list[dict] = []
     seen: set[str] = set()
     for sp in (specs or [])[:6]:
@@ -603,13 +651,23 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
         if not txt or txt in seen:
             continue
         seen.add(txt)
+        cb = sp.get("callback_data")
+        url = sp.get("url")
+        cp = sp.get("copy_text")
+        prompt_action = sp.get("prompt")
+        if prompt_action and not url and not cp:
+            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": str(prompt_action)[:500]})
+        elif cb and not cb.startswith(_KNOWN_CB_PREFIXES):
+            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": txt})
+        elif not cb and not url and not cp:
+            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": txt})
         clean.append(
             btn(
                 txt,
-                url=sp.get("url"),
-                callback_data=sp.get("callback_data"),
+                url=url,
+                callback_data=cb,
                 style=sp.get("style"),
-                copy_text=sp.get("copy_text"),
+                copy_text=cp,
                 emoji_key=sp.get("emoji_key"),
             )
         )

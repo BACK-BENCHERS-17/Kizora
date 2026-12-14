@@ -762,3 +762,47 @@ def test_business_pm_modes_isolated_history_osint_and_flux_video():
         vid = generate_video_ltx("neon mascot waving", download_bytes=False)
     assert img["status"] == "success" and "pollinations" not in img["image_url"]
     assert vid["status"] == "success" and vid["video_url"].endswith(".mp4")
+
+
+def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
+    from services.ai_router import _execute_tool
+    from services.tg_ui import buttons_from_tool_specs, create_topic
+
+    # 1. Exact Model Catalog toggles via manage_settings(action='show_models')
+    m_res = _execute_tool("manage_settings", {"action": "show_models"}, uid=8063, chat_id=8063)
+    m_btns = m_res.get("_ui_buttons", [])
+    labels = [b["text"] for b in m_btns]
+    assert any("Kizora Pro" in x for x in labels)
+    assert any("Kizora Flash" in x for x in labels)
+    assert any("Kizora Code" in x for x in labels)
+    assert not any("Smart" in x for x in labels)
+    assert any(b.get("callback_data") == "set_model_auto:fast" for b in m_btns)
+
+    # 2. Prompt-backed dynamic buttons mint real kact_* DB tokens
+    mk = buttons_from_tool_specs([{"text": "Switch Hindi", "prompt": "reply in hindi", "style": "primary"}], uid=8063)
+    cb = mk["inline_keyboard"][0][0]["callback_data"]
+    assert cb.startswith("kact_")
+    tok_data = db_mod.sync_get_action_token(cb)
+    assert tok_data and tok_data["action"] == "run_prompt" and tok_data["prompt"] == "reply in hindi"
+
+    # 3. find_dm_contacts discovers matching Dev contacts & generates clickable send buttons
+    db_mod.sync_save_tg_account(8063, username="D3VSx", first_name="Dev", business_conn_id="bconn_dev")
+    db_mod.sync_log_chat_message(551100, 551100, "Dev Sharma", "user", "hi", is_business=True, business_conn_id="bconn_dev")
+    db_mod.sync_log_chat_message(552200, 552200, "Dev Patel", "user", "yo", is_business=False)
+    dm_res = _execute_tool("find_dm_contacts", {"name_query": "dev", "message_text": "Hey Dev!"}, uid=8063, chat_id=8063)
+    assert len(dm_res["matches"]) >= 2
+    dm_cb = dm_res["_ui_buttons"][0]["callback_data"]
+    assert dm_cb.startswith("kact_")
+    dm_act = db_mod.sync_get_action_token(dm_cb)
+    assert dm_act and dm_act["action"] == "send_dm" and dm_act["text"] == "Hey Dev!"
+
+    # 4. Topic tags, icons, and strict thread_id=0 vs topic isolation
+    with patch("services.tg_ui._api_call", return_value={"ok": True, "result": {"message_thread_id": 88, "name": "[Code] API Fixes"}}):
+        t_res = create_topic(8063, "API Fixes", icon_key="code", tag="Code")
+    assert t_res["ok"] and t_res["tag"] == "Code" and t_res["icon_key"] == "code"
+    assert len(db_mod.sync_list_topics_meta(8063)) == 1
+
+    db_mod.sync_log_chat_message(8063, 8063, "Dev", "user", "main chat msg", thread_id=0, is_business=False)
+    db_mod.sync_log_chat_message(8063, 8063, "Dev", "user", "topic 88 msg", thread_id=88, is_business=False)
+    assert [r["text"] for r in db_mod.sync_get_recent_chat_context(8063, thread_id=0)] == ["main chat msg"]
+    assert [r["text"] for r in db_mod.sync_get_recent_chat_context(8063, thread_id=88)] == ["topic 88 msg"]
