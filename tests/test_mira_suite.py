@@ -1119,4 +1119,27 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
     assert any(m == "answerGuestQuery" for m, _ in api_calls)
     assert any(m == "editMessageText" and p.get("inline_message_id") == "inl_guest_77" and "Guest OK" in str(p.get("rich_message", {}).get("html", "")) for m, p in api_calls)
 
+    # 4. Bot API 10.4 send_ephemeral_rich + Bot API 10.0 getUserPersonalChatMessages
+    from services.tg_ui import send_ephemeral_rich
+    from services.web_search_skill import inspect_telegram_profile
+    eph_calls = []
+    with patch("services.tg_ui._api_call", side_effect=lambda m, p: eph_calls.append((m, dict(p))) or {"ok": True, "result": {"message_id": 1}}):
+        send_ephemeral_rich(None, "cbq_grp_99", "<h3>💎 Private Wallet</h3>", chat_id=-100777)
+    assert eph_calls[0][0] == "sendRichMessage"
+    assert eph_calls[0][1]["ephemeral_message_parameters"]["callback_query_id"] == "cbq_grp_99"
+
+    def fake_http_get(url, **kw):
+        if "t.me/" in url:
+            return SimpleNamespace(status_code=200, text='<div class="tgme_page_title">KHUSHI</div><div class="tgme_page_description">Channel</div>')
+        if "getChat" in url:
+            return SimpleNamespace(json=lambda: {"ok": True, "result": {"id": 8867, "type": "private", "username": "xorib", "personal_chat": {"title": "Eeden"}}})
+        if "getUserPersonalChatMessages" in url:
+            return SimpleNamespace(json=lambda: {"ok": True, "result": [{"text": "Post 1 from personal channel"}]})
+        return SimpleNamespace(json=lambda: {"ok": False})
+
+    with patch("services.web_search_skill._HTTP.get", side_effect=fake_http_get):
+        prof = inspect_telegram_profile("xorib", bot_token="fake_tok", deep=False, known_uid=8867)
+    assert prof["telegram_api"]["personal_chat_recent_posts"] == ["Post 1 from personal channel"]
+
+
 

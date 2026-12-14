@@ -67,7 +67,7 @@ from services.tg_ui import (
     AnimatedThinkingCard, answer_guest_query, btn, build_emoji_inspector_card, build_kizora_hub_widget,
     buttons_from_tool_specs, edit_inline_rich, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
     feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
-    premium_emojis_enabled, react_message, rows_markup, send_rich, send_typing,
+    premium_emojis_enabled, react_message, rows_markup, send_ephemeral_rich, send_rich, send_typing,
     send_widget, set_premium_emojis_enabled, should_show_thinking, to_classic_html,
 )
 from services.wallet_service import (
@@ -1138,7 +1138,11 @@ def handle_callback(call):
         kb = rows_markup([
             [btn("Clear Memory", callback_data="kizora_memory_clear", style="danger"), btn("Back", callback_data="menu_back")],
         ])
-        edit_rich(bot, call.message.chat.id, call.message.message_id, "\n".join(lines), kb)
+        mem_html = "\n".join(lines)
+        if call.message and call.message.chat.type != "private":
+            send_ephemeral_rich(bot, call.id, mem_html, chat_id=call.message.chat.id, reply_markup=kb)
+        else:
+            edit_rich(bot, call.message.chat.id, call.message.message_id, mem_html, kb)
         return
 
     if d in ("kizora_memory_clear", "mira_memory_clear"):
@@ -1188,10 +1192,7 @@ def handle_callback(call):
             [btn("🧪 Testnet", callback_data="ton_net_testnet"), btn("🌐 Mainnet", callback_data="ton_net_mainnet")],
             [btn("◀️ Back", callback_data="menu_back")],
         ])
-        edit_rich(
-            bot,
-            call.message.chat.id,
-            call.message.message_id,
+        wallet_html = (
             f"{pe('wallet')} <h3>TON Wallet</h3>\n"
             f"<table bordered striped compact>"
             f"<tr><th>Network</th><td><b>{w['network'].upper()}</b></td></tr>"
@@ -1199,9 +1200,12 @@ def handle_callback(call):
             f"<tr><th>Tx Cap</th><td><code>{w['max_tx_ton']} TON</code></td></tr>"
             f"</table>\n"
             f"<p>Address: <code>{w['address']}</code></p>"
-            f"<footer>Send intent: /tonsend &lt;address&gt; &lt;amount&gt;</footer>",
-            kb,
+            f"<footer>Send intent: /tonsend &lt;address&gt; &lt;amount&gt;</footer>"
         )
+        if call.message and call.message.chat.type != "private":
+            send_ephemeral_rich(bot, call.id, wallet_html, chat_id=call.message.chat.id, reply_markup=kb)
+        else:
+            edit_rich(bot, call.message.chat.id, call.message.message_id, wallet_html, kb)
         return
 
     if d.startswith("ton_net_"):
@@ -1231,15 +1235,15 @@ def handle_callback(call):
     if d in ("kizora_stars", "mira_stars"):
         answer()
         plan = sync_get_user(uid).get("plan", "free")
-        edit_rich(
-            bot,
-            call.message.chat.id,
-            call.message.message_id,
+        stars_html = (
             f"{pe('star')} <h3>Kizora Plans &amp; Stars Store</h3>\n"
             f"<p>Current Plan: <b>{plan.upper()}</b> · Instant activation via Telegram Stars (XTR):</p>\n"
-            f"{_build_plans_text(plan)}",
-            _stars_store_markup(include_back=True),
+            f"{_build_plans_text(plan)}"
         )
+        if call.message and call.message.chat.type != "private":
+            send_ephemeral_rich(bot, call.id, stars_html, chat_id=call.message.chat.id, reply_markup=_stars_store_markup(include_back=True))
+        else:
+            edit_rich(bot, call.message.chat.id, call.message.message_id, stars_html, _stars_store_markup(include_back=True))
         return
 
     if d.startswith(("star_buy_", "buy_")):
@@ -1867,6 +1871,25 @@ def _peek_pending(uid: int) -> dict:
         return sync_peek_pending(uid)
     except Exception:
         return None
+
+@bot.message_handler(content_types=["write_access_allowed"])
+def handle_write_access_allowed(msg):
+    """Greet users invited via Bot API 10.5 https://t.me/botinvite/KizoraAi or WriteAccessAllowed."""
+    uid = msg.from_user.id
+    sync_get_user(uid)
+    name = _safe_display_name(msg.from_user, fallback="there")
+    waa = getattr(msg, "write_access_allowed", None)
+    inviter = getattr(waa, "inviter", None) if waa else None
+    inv_name = _safe_display_name(inviter, fallback="") if inviter else ""
+    note = f" (invited by <b>{inv_name}</b>)" if inv_name else ""
+    send_rich(
+        bot,
+        msg.chat.id,
+        f"{pe('sparkle')} <b>Welcome to Kizora AI, {name}</b>{note}!\n\n"
+        f"Ask anything in natural text — live web search, domain/DNS tables, TON analytics, PDFs, FLUX images, or Stars upgrades.",
+        effect_key="party",
+    )
+
 
 @bot.message_handler(commands=["start","help"])
 def cmd_start(msg):

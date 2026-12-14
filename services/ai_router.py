@@ -187,7 +187,8 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — ALWAYS visually structured, NEVER flat plain text):
 - Reply ONLY in clean Telegram Rich HTML.
 - Use rich visual layout whenever helpful: <h3><tg-emoji emoji-id="...">✨</tg-emoji> Title</h3> headings, <table bordered striped><tr><th>...</th></tr>...</table> for structured profiles/PMs/technicals/comparisons, <details><summary>...</summary>...</details> or <blockquote expandable> for secondary details/sources, <ul><li> bullets, and a concise <footer>...</footer> note.
-- Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
+- Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <tg-math>, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
+- If Telegram profile inspection includes `personal_chat_recent_posts`, include key recent posts/highlights from their pinned personal channel cleanly.
 - NEVER use Markdown (**, ##, ```).
 - Cite live web sources using clean <a href="https://...">source</a> links."""
 

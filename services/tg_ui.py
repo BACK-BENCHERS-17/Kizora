@@ -657,6 +657,39 @@ def send_rich(
         return bot.send_message(chat_id, plain[:4096], **kwargs)
 
 
+def send_ephemeral_rich(
+    bot,
+    callback_query_id: str,
+    text: str,
+    chat_id: int = None,
+    reply_markup=None,
+    replace: bool = False,
+):
+    """Send a Bot API 10.4 Ephemeral Rich Message visible only to the user who tapped the button."""
+    if not callback_query_id:
+        return send_rich(bot, chat_id, text, reply_markup=reply_markup) if chat_id else None
+    rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
+    rich_html = strip_tg_emoji(rich_html) if _CUSTOM_EMOJI_SUPPORTED is False else upgrade_emojis_to_premium(rich_html)
+    payload: dict = {
+        "rich_message": {"html": rich_html[:32000]},
+        "ephemeral_message_parameters": {
+            "callback_query_id": str(callback_query_id),
+            "replace_callback_query_message": bool(replace),
+        },
+    }
+    if chat_id:
+        payload["chat_id"] = int(chat_id)
+    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    if mk:
+        payload["reply_markup"] = mk
+    res = _api_call("sendRichMessage", payload)
+    if res.get("ok"):
+        return _DictMsg(res.get("result", {}))
+    if chat_id:
+        return send_rich(bot, chat_id, text, reply_markup=reply_markup)
+    return None
+
+
 def edit_rich(
     bot,
     chat_id: int,

@@ -555,7 +555,27 @@ def inspect_telegram_profile(username: str = "", bot_token: str = "", deep: bool
                     }
                 if res.get("ton_wallet_card"):
                     api_info["ton_wallet_card"] = res["ton_wallet_card"].get("address", "")
+                if res.get("rating") and isinstance(res["rating"], dict):
+                    api_info["rating"] = res["rating"]
                 out["telegram_api"] = api_info
+                api_uid = int(known_uid or (res.get("id") if res.get("type") == "private" else 0) or 0)
+                if api_uid > 0 and res.get("personal_chat"):
+                    try:
+                        rp_msgs = _HTTP.get(
+                            f"https://api.telegram.org/bot{bot_token}/getUserPersonalChatMessages",
+                            params={"user_id": api_uid, "limit": 5},
+                            timeout=4.0,
+                        ).json()
+                        if rp_msgs.get("ok") and isinstance(rp_msgs.get("result"), list):
+                            posts = []
+                            for pm in rp_msgs["result"][:5]:
+                                ptxt = (pm.get("text") or pm.get("caption") or "").strip()
+                                if ptxt:
+                                    posts.append(ptxt[:180])
+                            if posts:
+                                api_info["personal_chat_recent_posts"] = posts
+                    except Exception:
+                        pass
                 if not out["display_name"] and api_info["title"]:
                     out["display_name"] = api_info["title"]
                 if not out["bio"] and api_info["bio"]:
