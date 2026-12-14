@@ -116,10 +116,60 @@ def strip_leading_emojis(html_text: str) -> str:
 def sanitize_rich_html(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
-    text = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    # Preserve fenced code blocks safely while converting stray Markdown tables/headings/bullets
+    code_blocks: list[str] = []
+
+    def _hold_code(m):
+        code_blocks.append(m.group(0))
+        return f"@@KCODE_{len(code_blocks) - 1}@@"
+
+    s = re.sub(r"<pre[^>]*>.*?</pre>", _hold_code, text, flags=re.S | re.I)
+    s = re.sub(r"```([a-zA-Z0-9_+-]*)\n?(.*?)```", lambda m: _hold_code_raw(m, code_blocks), s, flags=re.S)
+    s = re.sub(r"^#{1,3}\s+(.+)$", r"<h3>\1</h3>", s, flags=re.M)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", s)
+
+    # Convert Markdown pipe tables into <table bordered striped>
+    lines = s.splitlines()
+    out_lines: list[str] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip().startswith("|") and "|" in lines[i].strip()[1:] and i + 1 < len(lines) and re.match(r"^\s*\|[\s:\-|]+\|\s*$", lines[i + 1]):
+            headers = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+            th_html = "".join(f"<th>{h}</th>" for h in headers)
+            rows_html = [f"<tr>{th_html}</tr>"]
+            i += 2
+            while i < len(lines) and lines[i].strip().startswith("|") and "|" in lines[i].strip()[1:]:
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                td_html = "".join(f"<td>{c}</td>" for c in cells)
+                rows_html.append(f"<tr>{td_html}</tr>")
+                i += 1
+            out_lines.append(f'<table bordered striped>{"".join(rows_html)}</table>')
+            continue
+        if re.match(r"^\s*-\s+(.+)$", lines[i]):
+            li_items = []
+            while i < len(lines) and re.match(r"^\s*-\s+(.+)$", lines[i]):
+                item_txt = re.sub(r"^\s*-\s+", "", lines[i]).strip()
+                li_items.append(f"<li>{item_txt}</li>")
+                i += 1
+            out_lines.append(f"<ul>{''.join(li_items)}</ul>")
+            continue
+        out_lines.append(lines[i])
+        i += 1
+
+    s = "\n".join(out_lines)
+    for idx, blk in enumerate(code_blocks):
+        s = s.replace(f"@@KCODE_{idx}@@", blk)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _hold_code_raw(m, store: list[str]) -> str:
+    lang = (m.group(1) or "").strip()
+    body = (m.group(2) or "").strip()
+    html_blk = f'<pre><code class="language-{lang}">{body}</code></pre>' if lang else f"<pre><code>{body}</code></pre>"
+    store.append(html_blk)
+    return f"@@KCODE_{len(store) - 1}@@"
 
 
 def to_classic_html(rich_html: str) -> str:

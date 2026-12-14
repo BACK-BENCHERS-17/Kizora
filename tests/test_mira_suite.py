@@ -947,3 +947,10 @@ def test_thinking_in_place_edit_and_market_technicals():
     shrunk = _shrink_messages_for_413([{"role": "system", "content": "S" * 6000}] + [{"role": "user", "content": "u"}] * 7)
     assert len(shrunk) <= 6 and len(shrunk[0]["content"]) < 5300
 
+    from services.tg_ui import sanitize_rich_html
+    md_sample = "### Channels\n| Name | Subs |\n|---|---|\n| @devoraix | 1730 |\n- item one\n- item two"
+    rich_out = sanitize_rich_html(md_sample)
+    assert "<h3>Channels</h3>" in rich_out
+    assert "<table bordered striped><tr><th>Name</th><th>Subs</th></tr><tr><td>@devoraix</td><td>1730</td></tr></table>" in rich_out
+    assert "<ul><li>item one</li><li>item two</li></ul>" in rich_out
+
