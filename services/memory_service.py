@@ -77,14 +77,14 @@ def extract_and_save_memories(uid: int, text: str, chat_id: int = 0) -> list[str
     return saved
 
 
-def build_memory_context(uid: int, query: str, chat_id: int = 0) -> str:
+def build_memory_context(uid: int, query: str, chat_id: int = 0, chat_only: bool = False) -> str:
     """Format relevant persistent memories & learned account rules for the system prompt."""
     if is_private_mode(uid):
         return "[PRIVATE MODE ACTIVE: Do not store or reference long-term personal memory.]"
 
-    rules = sync_get_account_rules(uid)
-    personal = sync_search_memories(uid, query, chat_id=None, limit=6)
-    group_mems = sync_search_memories(uid, query, chat_id=chat_id, limit=4) if chat_id and chat_id != uid else []
+    rules = [] if chat_only else sync_get_account_rules(uid)
+    personal = [] if chat_only else sync_search_memories(uid, query, chat_id=None, limit=6)
+    group_mems = sync_search_memories(uid, query, chat_id=chat_id, limit=6) if (chat_id and (chat_only or chat_id != uid)) else []
 
     seen = set()
     lines = []

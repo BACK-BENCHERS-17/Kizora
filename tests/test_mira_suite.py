@@ -698,3 +698,67 @@ def test_emoji_restraint_dsml_parse_sticker_id_gating_and_self_training():
     assert pg_doc["thread_histories"]["66180"][0]["content"] == "web search"
     db_mod.sync_add_chat_history(8867, "user", "web search", thread_id=66180)
     assert db_mod.sync_get_user_bundle(8867, thread_id=66180)["chat_history"][0]["content"] == "web search"
+
+
+def test_business_pm_modes_isolated_history_osint_and_flux_video():
+    from services.memory_service import add_memory, build_memory_context
+    from services.web_search_skill import extract_telegram_handles, inspect_telegram_profile
+    from services.media_gen import generate_image_flux, generate_video_ltx
+
+    # 1. Business PM history & memory isolation (never leaks personal memory or Bot PM chat logs)
+    add_memory(8063, "My personal secret pin is 4455", category="note", chat_id=0)
+    add_memory(8063, "Client asked about payment gateway", category="note", chat_id=998811)
+    biz_mem = build_memory_context(8063, "secret pin payment", chat_id=998811, chat_only=True)
+    assert "4455" not in biz_mem
+    assert "payment gateway" in biz_mem
+
+    db_mod.sync_log_chat_message(998811, 8063, "Dev", "user", "Bot PM private note", is_business=False)
+    db_mod.sync_log_chat_message(998811, 1002, "Client", "user", "Business DM hello", is_business=True)
+    biz_ctx = db_mod.sync_get_recent_chat_context(998811, limit=10, is_business=True)
+    bot_ctx = db_mod.sync_get_recent_chat_context(998811, limit=10, is_business=False)
+    assert [r["text"] for r in biz_ctx] == ["Business DM hello"]
+    assert [r["text"] for r in bot_ctx] == ["Bot PM private note"]
+
+    # 2. Business owner mapping + 3 response modes (branded / ghost / private)
+    db_mod.sync_save_tg_account(8063, username="D3VSx", first_name="Dev", business_conn_id="bconn_1")
+    owner = db_mod.sync_get_business_owner("bconn_1")
+    assert owner and owner["uid"] == 8063 and owner["first_name"] == "Dev"
+
+    assert db_mod.sync_get_business_chat_mode(998811)["mode"] == "branded"
+    db_mod.sync_set_business_chat_mode(998811, mode="ghost", auto_reply=True)
+    m = db_mod.sync_get_business_chat_mode(998811)
+    assert m["mode"] == "ghost" and m["auto_reply"] is True
+
+    # 3. Public Telegram @username OSINT extraction
+    assert extract_telegram_handles("@KizoraAi @Silent_Shell_X check") == ["Silent_Shell_X"]
+
+    class _FakeResp:
+        def __init__(self, code=200, text="", data=None):
+            self.status_code = code
+            self.text = text
+            self._data = data or {}
+        def json(self):
+            return self._data
+
+    sample_html = (
+        '<div class="tgme_page_title">D P X</div>'
+        '<div class="tgme_page_description">Owner @Dpx_PayGate https://dpxpaygate.in</div>'
+        '<img class="tgme_page_photo_image" src="https://cdn.example.com/a.jpg"/>'
+    )
+    with patch("services.web_search_skill._HTTP") as mh:
+        mh.get.return_value = _FakeResp(200, sample_html)
+        prof = inspect_telegram_profile("@Silent_Shell_X")
+    assert prof["display_name"] == "D P X"
+    assert "@Dpx_PayGate" in prof["bio_handles"]
+    assert "https://dpxpaygate.in" in prof["bio_links"]
+    assert prof["has_photo"] is True
+
+    # 4. FLUX Image & LTX Video (zero Pollinations URL)
+    with patch("services.media_gen._call_gradio_sse", side_effect=[
+        [{"url": "https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/file=img.webp"}],
+        [{"video": {"url": "https://lightricks-ltx-video-distilled.hf.space/gradio_api/file=vid.mp4"}}],
+    ]):
+        img = generate_image_flux("neon mascot", download_bytes=False)
+        vid = generate_video_ltx("neon mascot waving", download_bytes=False)
+    assert img["status"] == "success" and "pollinations" not in img["image_url"]
+    assert vid["status"] == "success" and vid["video_url"].endswith(".mp4")

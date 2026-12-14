@@ -22,8 +22,14 @@ from services.skills_registry import (
     remove_skill,
 )
 from services.web_search_skill import (
+    extract_telegram_handles,
+    inspect_telegram_profile,
     needs_web_search,
     run_web_search,
+)
+from services.media_gen import (
+    generate_image_flux,
+    generate_video_ltx,
 )
 from services.pdf_service import (
     create_daily_routine_pdf,
@@ -131,6 +137,8 @@ User: {first_name} (@{username}, ID: {uid}). Active Model Tier: {model_label}.
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Pure chat-first assistant: understand everything directly from natural conversation (search, domain/DNS/site tables, custom emoji IDs, DM/reply drafting, skills, model/persona switching, topics/threads, reminders, TON, PDFs/files, images).
+- If the user asks about a Telegram @username / t.me link (or replies mentioning `@handle`), present all visible public profile details cleanly (Display name, Bio & extracted channels/sites, Photo/visibility note, plus security/handle-reuse caveats and an offer to open unvisited bio URLs). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
+- In Telegram Business PM chats (`business_chat_only`), keep conversation strictly scoped to that Business chat without leaking personal global memory from other chats.
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - Emoji hygiene (STRICT): NEVER start your reply with a standalone emoji or <tg-emoji> icon line. Keep body text clean; use 0–2 normal inline emojis ONLY if genuinely helpful.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("check ro" / "check akro" = "check karo", referring to items/domains discussed in the previous turn).
@@ -155,13 +163,15 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
 - manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style')
-- manage_settings(ai_model, persona, private_mode, pm_mention_only, language): Switch model, persona, privacy, PM mention-only mode, or language
+- manage_settings(ai_model, persona, private_mode, pm_mention_only, business_mode, business_auto_reply, language): Switch model, persona, privacy, PM mention-only mode, Business PM mode ('branded'|'ghost'|'private'), auto-reply, or language
+- inspect_telegram_profile(username): Look up public Telegram @username profile, display name, bio, photo & links
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
 - manage_topic(action, name, icon_key): Create or rename a Telegram Topic/Thread ('create', 'rename')
 - wallet_action(action, network, to_address, amount_ton): Check TON balance, switch testnet/mainnet, prepare transfer, or show Stars
 - generate_pdf(title, content, table_headers, table_rows, routine_preset): Create a downloadable PDF document or daily routine timetable
 - generate_file(filename, content, title): Create a downloadable code, markdown, csv, json, html, or text file
-- generate_image(prompt): Create an AI image
+- generate_image(prompt): Create an AI image (FLUX.1)
+- generate_video(prompt, duration_sec): Create a short AI video clip (LTX-Video)
 - open_hub_widget(): Display the interactive Kizora Hub widget card"""
 
 _OPENAI_TOOLS = [
@@ -174,6 +184,18 @@ _OPENAI_TOOLS = [
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_telegram_profile",
+            "description": "Inspect public Telegram @username / t.me profile details (display name, bio, photo availability, linked channels/sites).",
+            "parameters": {
+                "type": "object",
+                "properties": {"username": {"type": "string"}},
+                "required": ["username"],
             },
         },
     },
@@ -217,6 +239,8 @@ _OPENAI_TOOLS = [
                     "persona": {"type": "string", "enum": ["default", "sarcastic", "anime", "professional", "toxic"]},
                     "private_mode": {"type": "boolean"},
                     "pm_mention_only": {"type": "boolean", "description": "If true, Kizora only replies in PM when called by name/mention"},
+                    "business_mode": {"type": "string", "enum": ["branded", "ghost", "private"], "description": "Business PM mode: branded ('Kizora for Owner'), ghost (as owner), or private (whisper to owner DM)"},
+                    "business_auto_reply": {"type": "boolean", "description": "In Business PM, reply to every incoming DM automatically without mention"},
                     "language": {"type": "string"},
                 },
             },
@@ -310,10 +334,25 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "generate_image",
-            "description": "Generate an AI image from a prompt.",
+            "description": "Generate a high-res AI image from a prompt.",
             "parameters": {
                 "type": "object",
                 "properties": {"prompt": {"type": "string"}},
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_video",
+            "description": "Generate an AI MP4 video clip from a text prompt.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "duration_sec": {"type": "integer", "description": "1 to 4 seconds"},
+                },
                 "required": ["prompt"],
             },
         },
@@ -520,9 +559,11 @@ def fetch_webpage_text(url: str) -> dict:
 
 
 def generate_image_free(prompt: str, width: int = 1024, height: int = 1024) -> dict:
-    encoded = urllib.parse.quote(prompt.strip()[:500])
-    url = f"{config.POLLINATIONS_IMAGE}/{encoded}?width={width}&height={height}&nologo=true&enhance=true"
-    return {"status": "success", "image_url": url, "provider": "pollinations"}
+    return generate_image_flux(prompt, width=width, height=height, download_bytes=True)
+
+
+def generate_video_free(prompt: str, duration_sec: int = 2) -> dict:
+    return generate_video_ltx(prompt, duration_sec=duration_sec, download_bytes=True)
 
 
 def _call_openai_compat(
@@ -789,28 +830,34 @@ def call_free_llm(
 
 
 _STAGE_LABELS = {
-    "web_search": "🔍 Searching live web...",
-    "fetch_webpage": "🌐 Inspecting domain & site...",
-    "manage_memory": "🧠 Updating memory...",
-    "save_memory": "🧠 Saving memory...",
-    "manage_settings": "⚙️ Adapting Kizora settings...",
-    "manage_reminders": "⏰ Managing reminders...",
-    "create_reminder": "⏰ Scheduling reminder...",
-    "manage_topic": "🗂 Managing chat topic...",
-    "wallet_action": "💎 Checking TON & Stars...",
-    "wallet_info": "💎 Checking TON wallet...",
-    "generate_image": "🎨 Composing artwork...",
-    "generate_pdf": "📄 Building crisp PDF document...",
-    "generate_file": "📁 Building downloadable file...",
-    "open_hub_widget": "✨ Opening live hub...",
+    "web_search": "Searching live web...",
+    "fetch_webpage": "Inspecting domain & site...",
+    "inspect_telegram_profile": "Inspecting Telegram profile...",
+    "manage_memory": "Updating memory...",
+    "save_memory": "Saving memory...",
+    "manage_settings": "Adapting Kizora settings...",
+    "manage_reminders": "Managing reminders...",
+    "create_reminder": "Scheduling reminder...",
+    "manage_topic": "Managing chat topic...",
+    "wallet_action": "Checking TON & Stars...",
+    "wallet_info": "Checking TON wallet...",
+    "generate_image": "Creating FLUX artwork...",
+    "generate_video": "Generating AI video...",
+    "generate_pdf": "Building PDF document...",
+    "generate_file": "Building downloadable file...",
+    "open_hub_widget": "Opening live hub...",
 }
 
 
-def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None) -> dict:
+def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False) -> dict:
     try:
         if tool_name == "web_search":
             q = str(args.get("query", "")).strip()
             return {"query": q, "results": web_search_free(q, max_results=6)}
+
+        if tool_name == "inspect_telegram_profile":
+            uname = str(args.get("username", "")).strip()
+            return inspect_telegram_profile(uname, bot_token=config.BOT_TOKEN)
 
         if tool_name == "fetch_webpage":
             return fetch_webpage_text(str(args.get("url", "")))
@@ -841,6 +888,7 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 sync_set_user_persona,
                 sync_set_private_mode,
                 sync_set_pm_mention_only,
+                sync_set_business_chat_mode,
                 sync_update_user,
             )
             changed: dict = {}
@@ -858,6 +906,12 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 pm_only = bool(args["pm_mention_only"])
                 sync_set_pm_mention_only(uid, pm_only)
                 changed["pm_mention_only"] = pm_only
+            if args.get("business_mode") in ("branded", "ghost", "private") and chat_id:
+                sync_set_business_chat_mode(chat_id, mode=args["business_mode"])
+                changed["business_mode"] = args["business_mode"]
+            if "business_auto_reply" in args and args["business_auto_reply"] is not None and chat_id:
+                sync_set_business_chat_mode(chat_id, auto_reply=bool(args["business_auto_reply"]))
+                changed["business_auto_reply"] = bool(args["business_auto_reply"])
             if args.get("language"):
                 lang_code = str(args["language"])[:8].lower()
                 sync_update_user(uid, {"lang": lang_code})
@@ -918,7 +972,20 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
 
         if tool_name == "generate_image":
             prompt = str(args.get("prompt", "")).strip()
-            return generate_image_free(prompt)
+            res = generate_image_free(prompt)
+            b = res.pop("bytes", None)
+            if b:
+                res["_image_bytes"] = b
+            return res
+
+        if tool_name == "generate_video":
+            prompt = str(args.get("prompt", "")).strip()
+            dur = int(args.get("duration_sec", 2) or 2)
+            res = generate_video_free(prompt, duration_sec=dur)
+            b = res.pop("bytes", None)
+            if b:
+                res["_video_bytes"] = b
+            return res
 
         if tool_name == "generate_pdf":
             title = str(args.get("title", "Kizora Document")).strip()
@@ -994,8 +1061,9 @@ def run_agent_turn(
     on_status: Optional[Callable[[str], None]] = None,
     private_mode_override: Optional[bool] = None,
     message_thread_id: int = None,
+    business_chat_only: bool = False,
 ) -> dict:
-    """Run a fast Kizora AI turn with context memory, proactive domain/web search, topics & native tools."""
+    """Run a fast Kizora AI turn with context memory, Telegram profile OSINT, web search, topics & native tools."""
     def _emit_status(stage: str):
         if on_status:
             try:
@@ -1004,18 +1072,32 @@ def run_agent_turn(
                 pass
 
     priv = is_private_mode(uid) if private_mode_override is None else bool(private_mode_override)
-    if not priv:
+    if not priv and not business_chat_only:
         extract_and_save_memories(uid, query, chat_id=chat_id)
 
     memory_block = (
         ""
         if priv
-        else build_memory_context(uid, query, chat_id=chat_id)
+        else build_memory_context(uid, query, chat_id=chat_id, chat_only=business_chat_only)
     )
     skills_block = build_skills_prompt_block(uid, query)
 
     live_blocks: list[str] = []
     tools_used: list[str] = []
+    tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
+    if tg_handles:
+        _emit_status("Inspecting Telegram profile...")
+        hfuts = [_SEARCH_POOL.submit(inspect_telegram_profile, h, config.BOT_TOKEN) for h in tg_handles]
+        profiles = []
+        for f in hfuts:
+            try:
+                profiles.append(f.result(timeout=7))
+            except Exception:
+                pass
+        if profiles:
+            tools_used.append("inspect_telegram_profile")
+            live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL INSPECTION (verified t.me & Bot API data):\n" + json.dumps(profiles, ensure_ascii=False)[:3200])
+
     domains = _extract_domains_from_query(query) if (enable_tools and not image_data) else []
     if domains:
         _emit_status("🌐 Checking domain DNS & live pages...")
@@ -1069,7 +1151,8 @@ def run_agent_turn(
     else:
         messages.append({"role": "user", "content": query})
 
-    generated_images: list[str] = []
+    generated_images: list = []
+    generated_videos: list[dict] = []
     generated_pdfs: list[dict] = []
     ui_buttons: list[dict] = []
     trigger_widget = False
@@ -1077,8 +1160,19 @@ def run_agent_turn(
 
     def _collect_side_effects(t_name: str, t_res: dict):
         nonlocal trigger_widget
-        if t_name == "generate_image" and t_res.get("image_url"):
-            generated_images.append(t_res["image_url"])
+        if t_name == "generate_image" and (t_res.get("image_url") or t_res.get("_image_bytes")):
+            img_b = t_res.pop("_image_bytes", None)
+            if img_b:
+                generated_images.append({"url": t_res.get("image_url", ""), "bytes": img_b, "filename": t_res.get("filename", "kizora_image.webp")})
+            elif t_res.get("image_url"):
+                generated_images.append(t_res["image_url"])
+        if t_name == "generate_video" and (t_res.get("video_url") or t_res.get("_video_bytes")):
+            vid_b = t_res.pop("_video_bytes", None)
+            generated_videos.append({
+                "url": t_res.get("video_url", ""),
+                "bytes": vid_b,
+                "filename": t_res.get("filename", "kizora_video.mp4"),
+            })
         if t_res.get("_pdf_bytes"):
             generated_pdfs.append({
                 "filename": t_res.get("filename", "kizora_document.pdf"),
@@ -1101,6 +1195,7 @@ def run_agent_turn(
             "provider": lbl,
             "tools_used": tools_used,
             "images": generated_images,
+            "videos": generated_videos,
             "pdfs": generated_pdfs,
             "ui_buttons": ui_buttons,
             "trigger_widget": trigger_widget,

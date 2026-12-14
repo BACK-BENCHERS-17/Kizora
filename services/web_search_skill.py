@@ -387,3 +387,92 @@ WEB_SEARCH_SKILL_SPEC = {
     "description": "Multi-engine grounded web, news, crypto, weather & FX search with cited source links",
     "instructions": "Call web_search for real-time news, prices, weather, updates or facts. Always ground your reply in facts and cite clickable <a href=\"URL\">[1]</a> links.",
 }
+
+
+_TG_MENTION_RE = re.compile(r"(?:https?://(?:t\.me|telegram\.me)/|@)([a-zA-Z][a-zA-Z0-9_]{3,31})\b", re.I)
+_BOT_SELF_HANDLES = {"kizoraai", "kizorabot", "mira", "botfather"}
+
+
+def extract_telegram_handles(query: str) -> list[str]:
+    """Return non-bot Telegram @usernames or t.me/handles mentioned in a query."""
+    found: list[str] = []
+    for m in _TG_MENTION_RE.finditer(query or ""):
+        uname = m.group(1).strip()
+        if uname.lower() in _BOT_SELF_HANDLES:
+            continue
+        if uname not in found:
+            found.append(uname)
+    return found[:3]
+
+
+def inspect_telegram_profile(username: str, bot_token: str = "") -> dict:
+    """Inspect a public Telegram @username / channel / bot via t.me preview + Bot API getChat."""
+    uname = (username or "").strip().lstrip("@")
+    if "t.me/" in uname:
+        uname = uname.split("t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0]
+    if not re.fullmatch(r"[a-zA-Z0-9_]{4,32}", uname):
+        return {"error": f"Invalid Telegram username: {username}"}
+
+    out: dict = {
+        "username": f"@{uname}",
+        "url": f"https://t.me/{uname}",
+        "display_name": "",
+        "bio": "",
+        "extra": "",
+        "has_photo": False,
+        "bio_links": [],
+        "bio_handles": [],
+        "telegram_api": {},
+    }
+
+    try:
+        r = _HTTP.get(f"https://t.me/{uname}", headers=_HEADERS, timeout=6.0)
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.text, "html.parser")
+            t_el = soup.select_one(".tgme_page_title")
+            e_el = soup.select_one(".tgme_page_extra")
+            d_el = soup.select_one(".tgme_page_description")
+            p_el = soup.select_one(".tgme_page_photo_image")
+
+            display_name = t_el.get_text(" ", strip=True) if t_el else ""
+            extra = e_el.get_text(" ", strip=True) if e_el else ""
+            bio = d_el.get_text(" ", strip=True) if d_el else ""
+
+            generic_placeholder = f"if you have telegram, you can contact @{uname}".lower()
+            if bio.lower().startswith(generic_placeholder) or "you can contact @" in bio.lower() and "right away" in bio.lower():
+                out["public_preview_available"] = False
+                bio = ""
+            else:
+                out["public_preview_available"] = bool(display_name or bio or extra)
+
+            out["display_name"] = display_name
+            out["extra"] = extra
+            out["bio"] = bio
+            out["has_photo"] = bool(p_el and p_el.get("src"))
+
+            if bio:
+                out["bio_handles"] = [f"@{h}" for h in re.findall(r"@([a-zA-Z0-9_]{4,32})", bio)]
+                out["bio_links"] = re.findall(r"https?://[^\s<>'\"]+", bio)
+    except Exception as e:
+        out["preview_error"] = str(e)
+
+    if bot_token:
+        try:
+            r2 = _HTTP.get(f"https://api.telegram.org/bot{bot_token}/getChat", params={"chat_id": f"@{uname}"}, timeout=4.5)
+            j2 = r2.json()
+            if j2.get("ok") and isinstance(j2.get("result"), dict):
+                res = j2["result"]
+                out["telegram_api"] = {
+                    "id": res.get("id"),
+                    "type": res.get("type"),
+                    "title": res.get("title") or res.get("first_name") or "",
+                    "bio": res.get("bio") or res.get("description") or "",
+                }
+                if not out["display_name"] and out["telegram_api"]["title"]:
+                    out["display_name"] = out["telegram_api"]["title"]
+                if not out["bio"] and out["telegram_api"]["bio"]:
+                    out["bio"] = out["telegram_api"]["bio"]
+        except Exception:
+            pass
+
+    return out

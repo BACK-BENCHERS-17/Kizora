@@ -379,9 +379,9 @@ async def kizora_agent_chat(req: AgentChatRequest):
         req.chat_id or req.uid,
         True,
     )
+    res = dict(res)
     if res.get("pdfs"):
         import base64
-        res = dict(res)
         res["pdfs"] = [
             {
                 "filename": p.get("filename"),
@@ -390,6 +390,28 @@ async def kizora_agent_chat(req: AgentChatRequest):
                 "base64": base64.b64encode(p["bytes"]).decode("ascii") if isinstance(p.get("bytes"), (bytes, bytearray)) else "",
             }
             for p in res["pdfs"]
+        ]
+    if res.get("images"):
+        res["images"] = [
+            {
+                "url": im.get("url", ""),
+                "filename": im.get("filename", "kizora_image.webp"),
+                "size": len(im["bytes"]) if isinstance(im.get("bytes"), (bytes, bytearray)) else 0,
+            }
+            if isinstance(im, dict)
+            else im
+            for im in res["images"]
+        ]
+    if res.get("videos"):
+        res["videos"] = [
+            {
+                "url": v.get("url", ""),
+                "filename": v.get("filename", "kizora_video.mp4"),
+                "size": len(v["bytes"]) if isinstance(v.get("bytes"), (bytes, bytearray)) else 0,
+            }
+            if isinstance(v, dict)
+            else v
+            for v in res["videos"]
         ]
     return res
 

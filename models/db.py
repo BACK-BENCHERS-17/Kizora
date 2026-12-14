@@ -767,6 +767,7 @@ def sync_save_tg_account(
     username: str = "",
     auto_reply: bool = False,
     business_conn_id: str = "",
+    first_name: str = "",
 ):
     update_doc = {
         "uid": int(uid),
@@ -778,10 +779,45 @@ def sync_save_tg_account(
         update_doc["phone"] = phone
     if username:
         update_doc["username"] = username
+    if first_name:
+        update_doc["first_name"] = first_name
     if business_conn_id:
         update_doc["business_conn_id"] = business_conn_id
     update_doc["auto_reply"] = bool(auto_reply)
     get_sync_db().tg_accounts.update_one({"uid": int(uid)}, {"$set": update_doc}, upsert=True)
+
+
+def sync_get_business_owner(business_conn_id: str) -> dict | None:
+    if not business_conn_id:
+        return None
+    doc = get_sync_db().tg_accounts.find_one({"business_conn_id": str(business_conn_id)})
+    if doc:
+        doc["id"] = str(doc.pop("_id"))
+    return doc
+
+
+def sync_get_business_chat_mode(chat_id: int) -> dict:
+    """Return Business PM mode for a specific chat: mode ('branded'|'ghost'|'private') & auto_reply."""
+    doc = get_sync_db().chatbot_settings.find_one({"chat_id": int(chat_id), "scope": "business"})
+    if not doc:
+        return {"mode": "branded", "auto_reply": False}
+    return {
+        "mode": doc.get("mode", "branded"),
+        "auto_reply": bool(doc.get("auto_reply", False)),
+    }
+
+
+def sync_set_business_chat_mode(chat_id: int, mode: str = None, auto_reply: bool = None):
+    updates: dict = {"chat_id": int(chat_id), "scope": "business", "updated": datetime.now(timezone.utc)}
+    if mode in ("branded", "ghost", "private"):
+        updates["mode"] = mode
+    if auto_reply is not None:
+        updates["auto_reply"] = bool(auto_reply)
+    get_sync_db().chatbot_settings.update_one(
+        {"chat_id": int(chat_id), "scope": "business"},
+        {"$set": updates},
+        upsert=True,
+    )
 
 
 def sync_get_tg_account(uid: int) -> dict | None:
@@ -944,12 +980,14 @@ def sync_log_chat_message(
         pass
 
 
-def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 24) -> list[dict]:
+def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 24, is_business: bool | None = None) -> list[dict]:
     try:
         db = get_sync_db()
         q: dict = {"chat_id": int(chat_id)}
         if thread_id:
             q["thread_id"] = int(thread_id)
+        if is_business is not None:
+            q["is_business"] = bool(is_business)
         rows = list(db.chat_logs.find(q).sort("ts", 1))
         return rows[-limit:]
     except Exception:

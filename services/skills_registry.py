@@ -18,6 +18,16 @@ BUILTIN_SKILLS = {
         "description": "Create and send downloadable code, markdown, CSV, JSON, HTML, and text files",
         "instructions": "Call generate_file when user asks to create a script, CSV, JSON, HTML, or markdown file.",
     },
+    "telegram_profile_osint": {
+        "name": "telegram_profile_osint",
+        "description": "Inspect public Telegram @username profiles, bios, channels, links, and handle caveats",
+        "instructions": "Use inspect_telegram_profile on @handles/t.me links; report display name, bio, photo availability, links/handles, and handle-reuse caveats clearly without fabricating private details.",
+    },
+    "media_creator": {
+        "name": "media_creator",
+        "description": "Generate high-res FLUX AI images and LTX-Video AI MP4 clips",
+        "instructions": "Use generate_image for artwork/photos and generate_video for short AI video clips.",
+    },
     "web_researcher": {
         "name": "web_researcher",
         "description": "Live web, news, crypto & weather research with source links",
