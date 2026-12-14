@@ -127,6 +127,9 @@ async def telegram_webhook(
     bot_mod = _get_bot_module()
     update = telebot.types.Update.de_json(raw_bytes.decode("utf-8"))
     if update:
+        from models.db import sync_claim_webhook_update
+        if not sync_claim_webhook_update(getattr(update, "update_id", 0)):
+            return {"ok": True, "dedup": True}
         print(f"[webhook] update_id={update.update_id}", flush=True)
         try:
             await asyncio.to_thread(bot_mod.bot.process_new_updates, [update])

@@ -235,14 +235,14 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "inspect_telegram_profile",
-            "description": "Deep inspect public Telegram @username / t.me profile details (display name, bio, linked channels/bots, bio websites, personal channel, profile audio, photo/video count) and optionally send the public profile photo/video.",
+            "description": "Deep inspect public Telegram @username / t.me profile details (display name, bio, linked channels/bots, bio websites, personal channel, profile audio, photo/video count) and optionally send the public profile photo(s)/video.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "username": {"type": "string"},
-                    "send_media": {"type": "boolean", "description": "Set true when user asks to send the profile photo or video"},
+                    "username": {"type": "string", "description": "Telegram @username (or leave empty to inspect caller's own profile)"},
+                    "send_media": {"type": "boolean", "description": "Set true when user asks to send the profile photo(s) or video"},
+                    "send_all": {"type": "boolean", "description": "Set true when user asks for ALL profile photos/images"},
                 },
-                "required": ["username"],
             },
         },
     },
@@ -766,8 +766,8 @@ def _call_aihorde_text(messages: list[dict]) -> Optional[str]:
             f"{AIHORDE_API_URL}/generate/text/async",
             headers={"apikey": "0000000000", "Client-Agent": "KizoraAI:1.0"},
             json={
-                "prompt": prompt[-3000:],
-                "params": {"max_context_length": 4096, "max_length": 420, "temperature": 0.65},
+                "prompt": prompt[-3800:],
+                "params": {"max_context_length": 4096, "max_length": 700, "temperature": 0.65},
             },
             timeout=6,
         )
@@ -820,20 +820,27 @@ def _call_pollinations_text(messages: list[dict], model: str = "openai") -> Opti
 
 
 def _shrink_messages_for_413(messages: list[dict]) -> list[dict]:
-    """Compact system/history messages so Groq/Pollinations never fail with 413 Payload Too Large."""
+    """Compact system/history messages while ALWAYS preserving live verified data blocks."""
     if not messages:
         return messages
     sys_msg = dict(messages[0])
     sc = str(sys_msg.get("content") or "")
     if len(sc) > 5200:
-        sys_msg["content"] = sc[:5200] + "\n[truncated for length]"
+        # Preserve grounded VERIFIED LIVE / PUBLIC TELEGRAM / ACCOUNT CONNECTED sections if present
+        m_live = re.search(
+            r"((?:VERIFIED LIVE MARKET|PUBLIC TELEGRAM PROFILE|LIVE DOMAIN|ACCOUNT CONNECTED PM|GROUNDED LIVE WEB)[\s\S]{0,2800})",
+            sc,
+        )
+        live_part = ("\n\n" + m_live.group(1)) if m_live else ""
+        head_cap = max(1800, 5000 - len(live_part))
+        sys_msg["content"] = sc[:head_cap] + live_part + "\n[compacted]"
     tail = []
     for m in messages[-5:]:
         if m is messages[0]:
             continue
         mc = m.get("content")
-        if isinstance(mc, str) and len(mc) > 1600:
-            mc = mc[:1600] + "..."
+        if isinstance(mc, str) and len(mc) > 1500:
+            mc = mc[:1500] + "..."
         tail.append({**m, "content": mc})
     return [sys_msg] + tail
 
@@ -1001,18 +1008,24 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
 
         if tool_name == "inspect_telegram_profile":
             uname = str(args.get("username", "")).strip()
-            prof = inspect_telegram_profile(uname, bot_token=config.BOT_TOKEN, deep=True)
-            if args.get("send_media"):
-                if prof.get("video_url"):
+            k_uid = uid if not uname else 0
+            prof = inspect_telegram_profile(uname, bot_token=config.BOT_TOKEN, deep=True, known_uid=k_uid)
+            if args.get("send_media") or args.get("send_all"):
+                if prof.get("video_url") and not args.get("send_all"):
                     prof["_video_url"] = prof["video_url"]
                     prof["caption"] = f"Profile video for {prof.get('username', uname)}"
+                elif prof.get("profile_photo_file_ids") and args.get("send_all"):
+                    prof["_image_urls"] = list(prof["profile_photo_file_ids"][:12])
+                    prof["caption"] = f"Profile photos for {prof.get('username', uname)} ({len(prof['_image_urls'])})"
                 elif prof.get("profile_photo_file_id") or prof.get("photo_url"):
                     prof["_image_url"] = prof.get("profile_photo_file_id") or prof.get("photo_url")
-                    prof["caption"] = f"Current profile photo for {prof.get('username', uname)} (Telegram exposes static photo; no public profile video file)"
+                    prof["caption"] = f"Current profile photo for {prof.get('username', uname)}"
             if prof.get("photo_url"):
                 prof["photo_url"] = "[available]"
             if prof.get("profile_photo_file_id"):
                 prof["profile_photo_file_id"] = "[file_id_available]"
+            if prof.get("profile_photo_file_ids"):
+                prof["profile_photo_file_ids"] = f"[{len(prof['profile_photo_file_ids'])} file_ids ready]"
             return prof
 
         if tool_name == "fetch_webpage":
@@ -1321,17 +1334,58 @@ def run_agent_turn(
         tools_used.append("find_dm_contacts")
         live_blocks.append("ACCOUNT CONNECTED PM / BUSINESS DM STATS (verified database records):\n" + json.dumps(pm_info, ensure_ascii=False)[:2800])
 
+    is_self_profile_ask = bool(
+        enable_tools and not image_data and re.search(
+            r"\b(?:about\s+me|tell\s+(?:me\s+)?about\s+me|who\s+am\s+i|my\s+(?:profile|details|info|account|bio|pics?|photos?|imgs?)|"
+            r"mere\s+bare\s+me|meri\s+prof[a-z]*|mine\s+prof[a-z]*|me\s+on\s+telegram)\b",
+            query,
+            re.I,
+        )
+    )
+    wants_media_send = bool(
+        re.search(
+            r"\b(send|bhejo|show|give|dedo)\b.*\b(?:all\s*\d*\s*)?(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media)\b|"
+            r"\b(?:profile\s*(?:video|photo|pic|dp|imgs?))\b|\ball\s*\d*\s*(?:imgs?|photos?|pics?)\b",
+            query,
+            re.I,
+        )
+    )
+    want_all_photos = bool(re.search(r"\b(?:all|sab|sabhi|\d+\s*(?:imgs?|photos?|pics?))\b", query, re.I))
+
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
-    if not tg_handles and enable_tools and not image_data and history and re.search(r"\b(profile|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full)\b", query, re.I):
+    target_uid_hint = 0
+    if is_self_profile_ask:
+        if username and username.lower() not in ("none", "null"):
+            tg_handles = [username.lstrip("@")]
+        target_uid_hint = int(uid or 0)
+    elif not tg_handles and enable_tools and not image_data and history and (
+        wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full)\b", query, re.I)
+    ):
         for hm in reversed(history[-6:]):
             cand = extract_telegram_handles(str(hm.get("content", "")))
             if cand:
                 tg_handles = cand[:1]
                 break
+        if not tg_handles and wants_media_send and username and username.lower() not in ("none", "null"):
+            tg_handles = [username.lstrip("@")]
+            target_uid_hint = int(uid or 0)
 
-    if tg_handles:
-        _emit_status(f"Deep-inspecting Telegram {', '.join('@' + h for h in tg_handles[:2])} & linked entities...")
-        hfuts = [_SEARCH_POOL.submit(inspect_telegram_profile, h, config.BOT_TOKEN, True) for h in tg_handles]
+    if tg_handles or target_uid_hint:
+        lbl = ", ".join("@" + h for h in tg_handles[:2]) if tg_handles else f"UID {target_uid_hint}"
+        _emit_status(f"Deep-inspecting Telegram {lbl} & linked entities...")
+        if tg_handles:
+            hfuts = [
+                _SEARCH_POOL.submit(
+                    inspect_telegram_profile,
+                    h,
+                    config.BOT_TOKEN,
+                    True,
+                    (target_uid_hint if idx == 0 and target_uid_hint else 0),
+                )
+                for idx, h in enumerate(tg_handles)
+            ]
+        else:
+            hfuts = [_SEARCH_POOL.submit(inspect_telegram_profile, "", config.BOT_TOKEN, True, target_uid_hint)]
         profiles = []
         for f in hfuts:
             try:
@@ -1340,7 +1394,7 @@ def run_agent_turn(
                 pass
         if profiles:
             tools_used.append("inspect_telegram_profile")
-            # Strip oversized cdn5 photo_url strings from prompt JSON to avoid LLM token bloat
+            # Strip oversized photo URLs & long file_id lists from prompt JSON to avoid LLM token bloat
             slim_profiles = []
             for pr in profiles:
                 cp = dict(pr)
@@ -1348,17 +1402,30 @@ def run_agent_turn(
                     cp["photo_url"] = "[available]"
                 if cp.get("profile_photo_file_id"):
                     cp["profile_photo_file_id"] = "[file_id_available]"
+                if cp.get("profile_photo_file_ids"):
+                    cp["profile_photo_file_ids"] = f"[{len(cp['profile_photo_file_ids'])} photos ready]"
                 slim_profiles.append(cp)
             live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(slim_profiles, ensure_ascii=False)[:3200])
-            if re.search(r"\b(send|bhejo|show|give|dedo)\b.*\b(video|photo|pic|pfp|dp|avatar|media)\b|\b(profile\s*(?:video|photo|pic|dp))\b", query, re.I):
+            if wants_media_send:
                 for pr in profiles[:1]:
-                    if pr.get("video_url"):
+                    all_ids = pr.get("profile_photo_file_ids") or []
+                    if pr.get("video_url") and not want_all_photos:
                         generated_videos.append({"url": pr["video_url"], "filename": f"{pr.get('username', 'profile').lstrip('@')}_video.mp4", "caption": f"Profile video for {pr.get('username')}"})
+                        live_blocks.append(f"SYSTEM MEDIA ATTACHED: Profile video for {pr.get('username')} is attached for Telegram delivery in this reply.")
+                    elif want_all_photos and all_ids:
+                        pick_ids = all_ids[:12]
+                        for idx_p, fid in enumerate(pick_ids):
+                            generated_images.append({
+                                "url": fid,
+                                "caption": f"Profile photos for {pr.get('username')} ({len(pick_ids)} of {pr.get('total_profile_photos', len(all_ids))})" if idx_p == 0 else "",
+                            })
+                        live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached {len(pick_ids)} profile photo(s) of {pr.get('username')} for immediate Telegram delivery — DO NOT say you cannot send images; confirm delivery clearly!")
                     elif pr.get("profile_photo_file_id") or pr.get("photo_url"):
                         generated_images.append({
                             "url": pr.get("profile_photo_file_id") or pr.get("photo_url"),
-                            "caption": f"Profile photo for {pr.get('username')} (Telegram exposed {pr.get('total_profile_photos', 1)} static photo(s); no animated video stream available)",
+                            "caption": f"Profile photo for {pr.get('username')} ({pr.get('total_profile_photos', 1)} static photo(s) exposed)",
                         })
+                        live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached profile photo of {pr.get('username')} for immediate Telegram delivery — confirm clearly!")
 
     domains = _extract_domains_from_query(query) if (enable_tools and not image_data) else []
     if domains:
@@ -1474,6 +1541,11 @@ def run_agent_turn(
                         "filename": fname,
                         "caption": t_res.get("caption", "Generated by Kizora AI"),
                     })
+            elif t_res.get("image_urls") or t_res.get("_image_urls"):
+                cap = t_res.get("caption", "")
+                for idx_u, img_u in enumerate(list(t_res.get("image_urls") or t_res.get("_image_urls") or [])[:12]):
+                    if img_u and not any((isinstance(x, dict) and x.get("url") == img_u) or x == img_u for x in generated_images):
+                        generated_images.append({"url": img_u, "caption": cap if idx_u == 0 else ""})
             elif t_res.get("image_url") or t_res.get("_image_url"):
                 img_u = t_res.get("image_url") or t_res.get("_image_url")
                 if not any((isinstance(x, dict) and x.get("url") == img_u) or x == img_u for x in generated_images):

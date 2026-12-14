@@ -1248,3 +1248,53 @@ def sync_delete_skill(uid: int, name: str) -> bool:
     slug = re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_")
     res = db.skills.delete_one({"uid": int(uid), "name": slug})
     return getattr(res, "deleted_count", 0) > 0
+
+
+_LOCAL_UPDATES_LOCK = None
+_LOCAL_SEEN_UPDATES: set[int] = set()
+
+
+def sync_claim_webhook_update(update_id: int) -> bool:
+    """Atomically claim a Telegram webhook update_id across workers so retries never spawn duplicate AI runs."""
+    global _LOCAL_UPDATES_LOCK
+    if not update_id:
+        return True
+    uid_int = int(update_id)
+    if _LOCAL_UPDATES_LOCK is None:
+        import threading
+        _LOCAL_UPDATES_LOCK = threading.Lock()
+
+    with _LOCAL_UPDATES_LOCK:
+        if uid_int in _LOCAL_SEEN_UPDATES:
+            return False
+        if len(_LOCAL_SEEN_UPDATES) > 2000:
+            _LOCAL_SEEN_UPDATES.clear()
+        _LOCAL_SEEN_UPDATES.add(uid_int)
+
+    try:
+        db = get_sync_db()
+        col = db.webhook_updates
+        pg_db = getattr(col, "_db", None)
+        if pg_db is not None and hasattr(pg_db, "_run_sql"):
+            doc_json = json.dumps({"update_id": uid_int, "ts": datetime.now(timezone.utc).isoformat()})
+            def _claim(conn):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO kizora_docs (collection, doc_id, doc)
+                        VALUES ('webhook_updates', %s, %s::jsonb)
+                        ON CONFLICT (collection, doc_id) DO NOTHING
+                        RETURNING doc_id
+                        """,
+                        (str(uid_int), doc_json),
+                    )
+                    return cur.fetchone() is not None
+            return bool(pg_db._run_sql(_claim))
+
+        existing = col.find_one({"update_id": uid_int})
+        if existing:
+            return False
+        col.insert_one({"update_id": uid_int, "ts": datetime.now(timezone.utc).isoformat()})
+        return True
+    except Exception:
+        return True

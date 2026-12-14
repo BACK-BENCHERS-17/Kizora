@@ -161,6 +161,7 @@ class _FakeDB:
         self.chat_logs = _FakeCollection()
         self.skills = _FakeCollection()
         self.pending_actions = _FakeCollection()
+        self.webhook_updates = _FakeCollection()
 
 
 @pytest.fixture(autouse=True)
@@ -953,4 +954,26 @@ def test_thinking_in_place_edit_and_market_technicals():
     assert "<h3>Channels</h3>" in rich_out
     assert "<table bordered striped><tr><th>Name</th><th>Subs</th></tr><tr><td>@devoraix</td><td>1730</td></tr></table>" in rich_out
     assert "<ul><li>item one</li><li>item two</li></ul>" in rich_out
+
+    # Atomic webhook update deduplication prevents duplicate retries on slow queries
+    assert db_mod.sync_claim_webhook_update(888001) is True
+    assert db_mod.sync_claim_webhook_update(888001) is False
+
+    from fastapi.testclient import TestClient
+    import importlib
+    cgpt = importlib.import_module("c-gpt")
+    wclient = TestClient(cgpt.app)
+    with patch("bot.bot.process_new_updates") as mock_proc:
+        r_dup1 = wclient.post("/api/telegram/webhook", json={"update_id": 888002})
+        r_dup2 = wclient.post("/api/telegram/webhook", json={"update_id": 888002})
+        assert r_dup1.status_code == 200 and r_dup2.status_code == 200
+        assert r_dup2.json().get("dedup") is True
+        assert mock_proc.call_count == 1
+
+    # _shrink_messages_for_413 keeps grounded live market block intact
+    shrunk_live = _shrink_messages_for_413([
+        {"role": "system", "content": ("X" * 4500) + "\n\nVERIFIED LIVE MARKET DATA\nGRAM=$0.77 ADX=44.4\n" + ("Y" * 1000)},
+        {"role": "user", "content": "hi"},
+    ])
+    assert "VERIFIED LIVE MARKET DATA" in shrunk_live[0]["content"]
 

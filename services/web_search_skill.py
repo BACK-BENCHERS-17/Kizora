@@ -441,15 +441,19 @@ def _shallow_site_info(url_or_host: str) -> dict:
         return {"host": host, "dns_resolved": True, "error": str(e)}
 
 
-def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = True, known_uid: int = 0) -> dict:
+def inspect_telegram_profile(username: str = "", bot_token: str = "", deep: bool = True, known_uid: int = 0) -> dict:
     """Inspect a public Telegram @username / channel / bot via t.me preview, Bot API getChat, profile photos & linked bio entities."""
     uname = (username or "").strip().lstrip("@")
     if "t.me/" in uname:
         uname = uname.split("t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0]
-    if not re.fullmatch(r"[a-zA-Z0-9_]{4,32}", uname):
+    if uname.lower() in ("", "none", "null"):
+        uname = ""
+    if uname and not re.fullmatch(r"[a-zA-Z0-9_]{4,32}", uname):
         return {"error": f"Invalid Telegram username: {username}"}
+    if not uname and not known_uid:
+        return {"error": "Telegram username or user ID required"}
 
-    if not known_uid and deep:
+    if not known_uid and uname and deep:
         try:
             from models.db import sync_lookup_uid_by_username
             known_uid = sync_lookup_uid_by_username(uname)
@@ -457,8 +461,8 @@ def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = Tr
             known_uid = 0
 
     out: dict = {
-        "username": f"@{uname}",
-        "url": f"https://t.me/{uname}",
+        "username": f"@{uname}" if uname else f"id:{known_uid}",
+        "url": f"https://t.me/{uname}" if uname else "",
         "display_name": "",
         "bio": "",
         "extra": "",
@@ -468,47 +472,49 @@ def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = Tr
         "has_video": False,
         "bio_links": [],
         "bio_handles": [],
+        "profile_photo_file_ids": [],
         "telegram_api": {},
     }
 
-    try:
-        r = _HTTP.get(f"https://t.me/{uname}", headers=_HEADERS, timeout=6.0)
-        if r.status_code == 200:
-            soup = BeautifulSoup(r.text, "html.parser")
-            t_el = soup.select_one(".tgme_page_title")
-            e_el = soup.select_one(".tgme_page_extra")
-            d_el = soup.select_one(".tgme_page_description")
-            p_el = soup.select_one(".tgme_page_photo_image")
-            v_el = soup.select_one(".tgme_page_photo video source, .tgme_page_photo video, video source, video")
+    if uname:
+        try:
+            r = _HTTP.get(f"https://t.me/{uname}", headers=_HEADERS, timeout=6.0)
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.text, "html.parser")
+                t_el = soup.select_one(".tgme_page_title")
+                e_el = soup.select_one(".tgme_page_extra")
+                d_el = soup.select_one(".tgme_page_description")
+                p_el = soup.select_one(".tgme_page_photo_image")
+                v_el = soup.select_one(".tgme_page_photo video source, .tgme_page_photo video, video source, video")
 
-            display_name = t_el.get_text(" ", strip=True) if t_el else ""
-            extra = e_el.get_text(" ", strip=True) if e_el else ""
-            bio = d_el.get_text(" ", strip=True) if d_el else ""
+                display_name = t_el.get_text(" ", strip=True) if t_el else ""
+                extra = e_el.get_text(" ", strip=True) if e_el else ""
+                bio = d_el.get_text(" ", strip=True) if d_el else ""
 
-            generic_placeholder = f"if you have telegram, you can contact @{uname}".lower()
-            if bio.lower().startswith(generic_placeholder) or ("you can contact @" in bio.lower() and "right away" in bio.lower()):
-                out["public_preview_available"] = False
-                bio = ""
-            else:
-                out["public_preview_available"] = bool(display_name or bio or extra)
+                generic_placeholder = f"if you have telegram, you can contact @{uname}".lower()
+                if bio.lower().startswith(generic_placeholder) or ("you can contact @" in bio.lower() and "right away" in bio.lower()):
+                    out["public_preview_available"] = False
+                    bio = ""
+                else:
+                    out["public_preview_available"] = bool(display_name or bio or extra)
 
-            out["display_name"] = display_name
-            out["extra"] = extra
-            out["bio"] = bio
-            photo_src = (p_el.get("src") or "").strip() if p_el else ""
-            video_src = (v_el.get("src") or "").strip() if v_el else ""
-            out["photo_url"] = photo_src
-            out["video_url"] = video_src
-            out["has_photo"] = bool(photo_src)
-            out["has_video"] = bool(video_src)
+                out["display_name"] = display_name
+                out["extra"] = extra
+                out["bio"] = bio
+                photo_src = (p_el.get("src") or "").strip() if p_el else ""
+                video_src = (v_el.get("src") or "").strip() if v_el else ""
+                out["photo_url"] = photo_src
+                out["video_url"] = video_src
+                out["has_photo"] = bool(photo_src)
+                out["has_video"] = bool(video_src)
 
-            if bio:
-                out["bio_handles"] = list(dict.fromkeys(f"@{h}" for h in re.findall(r"@([a-zA-Z0-9_]{4,32})", bio)))
-                urls = re.findall(r"https?://[^\s<>'\"]+", bio)
-                domains = [d for d in _DOMAIN_TOKEN_RE.findall(bio) if not any(d.lower() in u.lower() for u in urls)]
-                out["bio_links"] = list(dict.fromkeys(urls + domains))
-    except Exception as e:
-        out["preview_error"] = str(e)
+                if bio:
+                    out["bio_handles"] = list(dict.fromkeys(f"@{h}" for h in re.findall(r"@([a-zA-Z0-9_]{4,32})", bio)))
+                    urls = re.findall(r"https?://[^\s<>'\"]+", bio)
+                    domains = [d for d in _DOMAIN_TOKEN_RE.findall(bio) if not any(d.lower() in u.lower() for u in urls)]
+                    out["bio_links"] = list(dict.fromkeys(urls + domains))
+        except Exception as e:
+            out["preview_error"] = str(e)
 
     if bot_token:
         chat_ref: str | int = int(known_uid) if known_uid else f"@{uname}"
@@ -517,6 +523,10 @@ def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = Tr
             j2 = r2.json()
             if j2.get("ok") and isinstance(j2.get("result"), dict):
                 res = j2["result"]
+                if not uname and res.get("username"):
+                    uname = str(res["username"])
+                    out["username"] = f"@{uname}"
+                    out["url"] = f"https://t.me/{uname}"
                 api_info = {
                     "id": res.get("id"),
                     "type": res.get("type"),
@@ -550,6 +560,12 @@ def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = Tr
                     out["display_name"] = api_info["title"]
                 if not out["bio"] and api_info["bio"]:
                     out["bio"] = api_info["bio"]
+                if not out["bio_handles"] and out["bio"]:
+                    out["bio_handles"] = list(dict.fromkeys(f"@{h}" for h in re.findall(r"@([a-zA-Z0-9_]{4,32})", out["bio"])))
+                if not out["bio_links"] and out["bio"]:
+                    urls = re.findall(r"https?://[^\s<>'\"]+", out["bio"])
+                    domains = [d for d in _DOMAIN_TOKEN_RE.findall(out["bio"]) if not any(d.lower() in u.lower() for u in urls)]
+                    out["bio_links"] = list(dict.fromkeys(urls + domains))
         except Exception:
             pass
 
@@ -557,16 +573,17 @@ def inspect_telegram_profile(username: str, bot_token: str = "", deep: bool = Tr
             try:
                 rp = _HTTP.get(
                     f"https://api.telegram.org/bot{bot_token}/getUserProfilePhotos",
-                    params={"user_id": int(known_uid), "limit": 5},
+                    params={"user_id": int(known_uid), "limit": 20},
                     timeout=4.5,
                 ).json()
                 if rp.get("ok") and isinstance(rp.get("result"), dict):
                     photos = rp["result"].get("photos") or []
                     out["total_profile_photos"] = rp["result"].get("total_count", len(photos))
                     out["has_photo"] = out["has_photo"] or bool(photos)
-                    if photos and photos[0]:
-                        # Biggest resolution file_id is last in each size array
-                        out["profile_photo_file_id"] = photos[0][-1].get("file_id", "")
+                    all_fids = [p_sizes[-1]["file_id"] for p_sizes in photos if p_sizes and p_sizes[-1].get("file_id")]
+                    out["profile_photo_file_ids"] = all_fids
+                    if all_fids:
+                        out["profile_photo_file_id"] = all_fids[0]
             except Exception:
                 pass
 
