@@ -24,9 +24,9 @@ AI_EMOJIS = {
     "globe":   ("6125058354088781157", "🌐"),
     "code":    ("6125452408748254251", "💻"),
     "bolt":    ("6124946122298368905", "⚡"),
-    "mascot":  ("6122845088721676178", "🤖"),
+    "mascot":  ("6123007051938409030", "🤖"),
     "rocket":  ("6124946122298368905", "🚀"),
-    "robot":   ("6122845088721676178", "🤖"),
+    "robot":   ("6123007051938409030", "🤖"),
     "art":     ("5537511986251694100", "🎨"),
     "lock":    ("5537230721728380949", "🔒"),
     "wallet":  ("5537207975581581325", "💎"),
@@ -70,6 +70,20 @@ def pe(name: str, fallback: str = "") -> str:
 
 def strip_tg_emoji(html_text: str) -> str:
     return _TG_EMOJI_RE.sub(r"\1", html_text or "")
+
+
+_LEADING_EMOJI_RE = re.compile(
+    r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)+\s*(?:\n+|$)",
+    re.S | re.I,
+)
+
+
+def strip_leading_emojis(html_text: str) -> str:
+    """Remove standalone leading emojis or <tg-emoji> prefixes from the very start of a message."""
+    s = (html_text or "").strip()
+    s = re.sub(r"^\s*<tg-emoji[^>]*>.*?</tg-emoji>\s*", "", s, flags=re.S | re.I)
+    s = _LEADING_EMOJI_RE.sub("", s).strip()
+    return s
 
 
 def sanitize_rich_html(text: str) -> str:
@@ -663,7 +677,7 @@ class AnimatedThinkingCard:
             self.icon_key = icon_key
         self._stages = [label]
         self._last_update = time.time()
-        self._push_draft(f"<tg-thinking>{pe('mascot')} {pe(self.icon_key)} <b>Kizora</b> — {label}</tg-thinking>")
+        self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b> — {label}</tg-thinking>")
 
     def update(self, stage_label: str, icon_key: str = None):
         if not self.enabled:
@@ -680,13 +694,13 @@ class AnimatedThinkingCard:
             return
         self._last_update = now
         trail = "\n".join(
-            f"{pe(self.icon_key) if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
+            f"{pe('mascot') if idx == len(self._stages[-4:]) - 1 else '✓'} {s}"
             for idx, s in enumerate(self._stages[-4:])
         )
         self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b>\n{trail}</tg-thinking>")
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
-        rich = sanitize_rich_html(final_html)
+        rich = strip_leading_emojis(sanitize_rich_html(final_html))
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
         if self.enabled and not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 160:
             plain_preview = re.sub(r"<[^>]+>", "", rich).strip()

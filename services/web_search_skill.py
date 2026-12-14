@@ -32,7 +32,7 @@ _WEB_INTENT_RE = re.compile(
     r"latest|today|tonight|tomorrow|news|price|rate|rates|usd|inr|eur|gbp|gold|silver|petrol|diesel|"
     r"crypto|btc|eth|sol|ton|stock|nifty|sensex|ipo|score|match|cricket|ipl|"
     r"live|weather|forecast|temperature|mausam|khabar|taza|bhav|who|when|where|what|release|version|update|review|compare|vs|"
-    r"batao|kya|kaun|kab|kaise|kitna|aaj|kal|khojo|search|find|information|about|details"
+    r"batao|kya|kaun|kab|kaise|kitna|aaj|kal|khojo|sea+rch|serch|seach|find|information|about|details"
     r")\b",
     re.I,
 )
@@ -44,7 +44,7 @@ _DEEP_FETCH_HINT_RE = re.compile(
 
 _FILLER_PREFIX_RE = re.compile(
     r"^(?:hey\s+)?(?:kizora|bot|ai)?\s*(?:can\s+you\s+)?(?:please\s+)?"
-    r"(?:search|find|check|tell\s+me|batao|mujhe\s+batao|dhoondho|khojo|look\s+up|what\s+is|who\s+is|info\s+on)?\s*",
+    r"(?:sea+rch|serch|seach|find|check|tell\s+me|batao|mujhe\s+batao|dhoondho|khojo|look\s+up|what\s+is|who\s+is|info\s+on)?\s*",
     re.I,
 )
 

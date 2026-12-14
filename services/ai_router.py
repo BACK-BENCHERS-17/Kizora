@@ -132,8 +132,8 @@ User: {first_name} (@{username}, ID: {uid}). Active Model Tier: {model_label}.
 AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Pure chat-first assistant: understand everything directly from natural conversation (search, domain/DNS/site tables, custom emoji IDs, DM/reply drafting, skills, model/persona switching, topics/threads, reminders, TON, PDFs/files, images).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
-- Emoji hygiene (STRICT): Do NOT force an emoji at the start of every message, and do NOT spam emojis. Use 0–2 well-placed emojis ONLY where they genuinely fit natural tone or section clarity; keep routine answers clean.
-- When using animated Kizora custom emojis occasionally where truly fitting, only use verified IDs: <tg-emoji emoji-id="6125069714277278817">✨</tg-emoji>, <tg-emoji emoji-id="6125333674377356258">🔍</tg-emoji>, <tg-emoji emoji-id="6125058354088781157">🌐</tg-emoji>, <tg-emoji emoji-id="6125452408748254251">💻</tg-emoji>, <tg-emoji emoji-id="6124946122298368905">⚡</tg-emoji>.
+- Emoji hygiene (STRICT): NEVER start your reply with a standalone emoji or <tg-emoji> icon line. Keep body text clean; use 0–2 normal inline emojis ONLY if genuinely helpful.
+- Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("check ro" / "check akro" = "check karo", referring to items/domains discussed in the previous turn).
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
 - Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it"), execute it immediately against the previous turn (like creating the daily routine PDF via generate_pdf) rather than asking clarifying questions repeatedly.
@@ -410,6 +410,8 @@ def _sanitize_model_output(text: str) -> str:
     s = _BRACKET_TOOL_RE.sub("", s)
     s = _REACT_TAG_RE.sub("", s)
     s = _BUTTONS_TAG_RE.sub("", s)
+    s = re.sub(r"^\s*(?:Kizora\s*AI\s*:\s*)+", "", s, flags=re.I)
+    s = re.sub(r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)+\s*(?:\n+|$)", "", s, flags=re.S | re.I)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 

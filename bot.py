@@ -2218,7 +2218,10 @@ if hasattr(bot, "business_message_handler"):
             reply_ctx = _extract_reply_context(msg)
             dm_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=20)
             history = [
-                {"role": "assistant" if row.get("role") == "assistant" else "user", "content": f"{row.get('sender', 'User')}: {row.get('text', '')}"}
+                {
+                    "role": "assistant" if row.get("role") == "assistant" else "user",
+                    "content": row.get("text", "") if row.get("role") == "assistant" else f"{row.get('sender', 'User')}: {row.get('text', '')}",
+                }
                 for row in dm_logs[:-1]
                 if row.get("text")
             ]
@@ -2243,6 +2246,8 @@ if hasattr(bot, "business_message_handler"):
             )
             reply_html = res.get("response", "")
             if reply_html:
+                from services.tg_ui import strip_leading_emojis
+                reply_html = strip_leading_emojis(reply_html)
                 reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False)
                 send_rich(bot, msg.chat.id, reply_html, reply_to=msg.message_id, reply_markup=reply_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
                 sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True)

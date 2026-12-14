@@ -114,12 +114,19 @@ class _FakeCollection:
                     target[k] = target.get(k, 0) + v
         if "$push" in update:
             for k, spec in update["$push"].items():
-                arr = target.setdefault(k, [])
+                if "." in k:
+                    top, sub = k.split(".", 1)
+                    parent = target.setdefault(top, {})
+                    arr = parent.setdefault(sub, [])
+                    container, field_key = parent, sub
+                else:
+                    arr = target.setdefault(k, [])
+                    container, field_key = target, k
                 if isinstance(spec, dict) and "$each" in spec:
                     arr.extend(spec["$each"])
                     sl = spec.get("$slice")
                     if isinstance(sl, int) and sl < 0:
-                        target[k] = arr[sl:]
+                        container[field_key] = arr[sl:]
 
     def delete_one(self, query):
         for i, d in enumerate(self.docs):
@@ -675,3 +682,19 @@ def test_emoji_restraint_dsml_parse_sticker_id_gating_and_self_training():
 
     fdoc = generate_text_file("routine.md", "# Daily Plan\n- 06:00 Wake up")
     assert fdoc["ok"] is True and fdoc["filename"] == "routine.md" and b"Daily Plan" in fdoc["bytes"]
+
+    # 6. Thread history nesting in PgDatabase + typo web search + leading emoji strip
+    from services.web_search_skill import clean_search_query, needs_web_search
+    from services.tg_ui import strip_leading_emojis
+    from models.pg_store import _apply_update
+
+    assert needs_web_search("seaarch iflexvault") is True
+    assert clean_search_query("seaarch iflexvault") == "iflexvault"
+    assert strip_leading_emojis('<tg-emoji emoji-id="6122879203646907643">🧠</tg-emoji>\nHello') == "Hello"
+    assert strip_leading_emojis("🧠\nLook here") == "Look here"
+
+    pg_doc = {"uid": 8867}
+    _apply_update(pg_doc, {"$push": {"thread_histories.66180": {"$each": [{"role": "user", "content": "web search"}], "$slice": -20}}})
+    assert pg_doc["thread_histories"]["66180"][0]["content"] == "web search"
+    db_mod.sync_add_chat_history(8867, "user", "web search", thread_id=66180)
+    assert db_mod.sync_get_user_bundle(8867, thread_id=66180)["chat_history"][0]["content"] == "web search"

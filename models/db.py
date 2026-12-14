@@ -461,18 +461,21 @@ def _hist_field(thread_id: int = 0) -> str:
     return f"thread_histories.{int(thread_id)}" if thread_id else "chat_history"
 
 
-def sync_get_chat_history(uid: int, limit: int = 10, thread_id: int = 0) -> list:
+def sync_get_chat_history(uid: int, limit: int = 20, thread_id: int = 0) -> list:
     db = get_sync_db()
     field = _hist_field(thread_id)
     user = db.users.find_one({"uid": uid}, {field: 1})
     if not user:
         return []
     if thread_id:
-        return (user.get("thread_histories") or {}).get(str(int(thread_id)), [])[-limit:]
+        tid = str(int(thread_id))
+        nested = (user.get("thread_histories") or {}).get(tid)
+        hist = nested if nested is not None else user.get(field, [])
+        return (hist or [])[-limit:]
     return user.get("chat_history", [])[-limit:]
 
 
-def sync_add_chat_history(uid: int, role: str, content: str, limit: int = 10, thread_id: int = 0):
+def sync_add_chat_history(uid: int, role: str, content: str, limit: int = 20, thread_id: int = 0):
     db = get_sync_db()
     field = _hist_field(thread_id)
     db.users.update_one(
@@ -890,7 +893,10 @@ def sync_get_user_bundle(uid: int, thread_id: int = 0) -> dict:
     """Single-query fast user bundle for serverless low-latency turns."""
     u = sync_get_user(uid)
     if thread_id:
-        hist = (u.get("thread_histories") or {}).get(str(int(thread_id)), [])
+        tid = str(int(thread_id))
+        hist = (u.get("thread_histories") or {}).get(tid)
+        if hist is None:
+            hist = u.get(f"thread_histories.{tid}", [])
     else:
         hist = u.get("chat_history", [])
     return {

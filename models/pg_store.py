@@ -114,15 +114,25 @@ def _apply_update(target: dict, update: dict) -> dict:
                 target[k] = int(target.get(k, 0) or 0) + int(v)
     if "$push" in update:
         for k, spec in update["$push"].items():
-            arr = target.setdefault(k, [])
+            if "." in k:
+                top, sub = k.split(".", 1)
+                parent = target.setdefault(top, {})
+                if not isinstance(parent, dict):
+                    parent = {}
+                    target[top] = parent
+                container, field_key = parent, sub
+            else:
+                container, field_key = target, k
+
+            arr = container.setdefault(field_key, [])
             if not isinstance(arr, list):
                 arr = []
-                target[k] = arr
+                container[field_key] = arr
             if isinstance(spec, dict) and "$each" in spec:
                 arr.extend(copy.deepcopy(spec["$each"]))
                 sl = spec.get("$slice")
                 if isinstance(sl, int) and sl < 0:
-                    target[k] = arr[sl:]
+                    container[field_key] = arr[sl:]
             else:
                 arr.append(copy.deepcopy(spec))
     return target
