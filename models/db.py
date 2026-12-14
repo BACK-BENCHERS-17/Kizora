@@ -961,6 +961,8 @@ def sync_log_chat_message(
     thread_id: int = 0,
     is_business: bool = False,
     business_conn_id: str = "",
+    owner_uid: int = 0,
+    chat_title: str = "",
 ):
     """Persist every DM, Group, Topic & Business message to DB so full context is never lost."""
     if not text:
@@ -979,9 +981,91 @@ def sync_log_chat_message(
         }
         if business_conn_id:
             doc["business_conn_id"] = str(business_conn_id)
+        if owner_uid:
+            doc["owner_uid"] = int(owner_uid)
+        if chat_title:
+            doc["chat_title"] = str(chat_title)[:64]
         db.chat_logs.insert_one(doc)
     except Exception:
         pass
+
+
+_CRM_TOPIC_PATTERNS = (
+    (re.compile(r"\b(?:pay|payment|upi|fampay|gateway|qr|price|rate|plan|buy|stars|ton|inr|rs|amount|checkout|invoice)\b", re.I), "Payments & Pricing"),
+    (re.compile(r"\b(?:api|bot|code|script|webhook|domain|site|web|app|bug|error|github|vercel|server|deploy)\b", re.I), "Tech / Dev / API"),
+    (re.compile(r"\b(?:music|song|video|reel|download|pdf|image|photo|thumbnail)\b", re.I), "Media & Content"),
+    (re.compile(r"\b(?:help|support|issue|problem|fix|check|kaise|kya|batao|collab|business|deal|client)\b", re.I), "Support & Inquiries"),
+)
+
+
+def _detect_inquiry_topics(text: str) -> list[str]:
+    found = [lbl for pat, lbl in _CRM_TOPIC_PATTERNS if pat.search(text or "")]
+    return found or ["General Chat"]
+
+
+def sync_upsert_business_client_meta(
+    owner_uid: int,
+    chat_id: int,
+    partner_name: str,
+    last_message: str,
+    partner_username: str = "",
+    conn_id: str = "",
+):
+    """Persist structured per-client Business PM summary & detected inquiry topics for the owner."""
+    if not owner_uid or not chat_id or int(chat_id) == int(owner_uid):
+        return
+    try:
+        db = get_sync_db()
+        key = f"crm:{int(owner_uid)}:{int(chat_id)}"
+        existing = db.business_crm.find_one({"key": key}) or {}
+        topics = list(existing.get("topics") or [])
+        for tp in _detect_inquiry_topics(last_message):
+            if tp not in topics:
+                topics.append(tp)
+        msg_count = int(existing.get("msg_count") or 0) + 1
+        db.business_crm.update_one(
+            {"key": key},
+            {
+                "$set": {
+                    "key": key,
+                    "owner_uid": int(owner_uid),
+                    "chat_id": int(chat_id),
+                    "partner_name": (partner_name or existing.get("partner_name") or f"User {chat_id}")[:64],
+                    "partner_username": (partner_username or existing.get("partner_username") or "")[:64],
+                    "last_message": str(last_message or "")[:240],
+                    "topics": topics[-6:],
+                    "msg_count": msg_count,
+                    "business_conn_id": conn_id or existing.get("business_conn_id", ""),
+                    "last_ts": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+    except Exception:
+        pass
+
+
+def sync_list_business_crm(owner_uid: int, limit: int = 15) -> list[dict]:
+    if not owner_uid:
+        return []
+    try:
+        rows = [
+            {
+                "chat_id": int(r.get("chat_id") or 0),
+                "partner_name": r.get("partner_name", "User"),
+                "partner_username": r.get("partner_username", ""),
+                "topics": r.get("topics") or [],
+                "last_message": r.get("last_message", ""),
+                "msg_count": int(r.get("msg_count") or 0),
+                "last_ts": r.get("last_ts", ""),
+                "business_conn_id": r.get("business_conn_id", ""),
+            }
+            for r in list(get_sync_db().business_crm.find({"owner_uid": int(owner_uid)}))
+        ]
+        rows.sort(key=lambda x: x.get("last_ts", ""), reverse=True)
+        return rows[:limit]
+    except Exception:
+        return []
 
 
 def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 24, is_business: bool | None = None) -> list[dict]:
@@ -1035,12 +1119,21 @@ def sync_lookup_uid_by_username(username: str) -> int:
 
 
 def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
-    """Return exact count & list of connected Business DMs and tracked bot PM chats for an account."""
+    """Return exact count & list of connected Business DMs, CRM topics, and tracked PM chats for an account."""
     db = get_sync_db()
     owner_conn = ""
+    known_conns: set[str] = set()
     if owner_uid:
         own_acc = db.tg_accounts.find_one({"uid": int(owner_uid)}) or {}
         owner_conn = own_acc.get("business_conn_id", "") or ""
+        if owner_conn:
+            known_conns.add(owner_conn)
+
+    biz_owner_map: dict[str, int] = {}
+    for acc in list(db.tg_accounts.find({})):
+        bc = str(acc.get("business_conn_id") or "")
+        if bc and acc.get("uid"):
+            biz_owner_map[bc] = int(acc["uid"])
 
     biz_chats: dict[int, dict] = {}
     pm_chats: dict[int, dict] = {}
@@ -1051,22 +1144,41 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
             continue
         is_biz = bool(row.get("is_business"))
         row_conn = str(row.get("business_conn_id") or "")
+        row_owner = int(row.get("owner_uid") or 0)
         sender = str(row.get("sender") or "User").strip()
+        chat_title = str(row.get("chat_title") or "").strip()
         role = str(row.get("role") or "user")
-        txt = str(row.get("text") or "")[:65]
+        txt = str(row.get("text") or "")[:90]
         ts = str(row.get("ts") or "")
+        row_uid = int(row.get("uid") or cid)
+
         if is_biz:
-            if owner_conn and row_conn and row_conn != owner_conn:
+            belongs = False
+            if not owner_uid:
+                belongs = True
+            elif row_owner:
+                belongs = (row_owner == int(owner_uid))
+            elif row_conn and row_conn in known_conns:
+                belongs = True
+            elif row_conn and row_conn in biz_owner_map:
+                belongs = (biz_owner_map[row_conn] == int(owner_uid))
+            elif row_uid == int(owner_uid):
+                belongs = True
+            if not belongs:
                 continue
+
             entry = biz_chats.get(cid)
-            best_name = sender if (role == "user" and sender != "Kizora AI") else (entry["name"] if entry else f"Chat {cid}")
+            partner_sender = sender if (role == "user" and sender != "Kizora AI" and row_uid != int(owner_uid or 0)) else ""
+            best_name = chat_title or partner_sender or (entry["name"] if entry and entry["name"] not in ("@xorib", "User") else "") or sender or f"Chat {cid}"
+            last_user_txt = (txt if role == "user" else (entry.get("last_user_text", "") if entry else ""))
             biz_chats[cid] = {
                 "chat_id": cid,
-                "uid": int(row.get("uid") or cid) if role == "user" else (entry["uid"] if entry else cid),
+                "uid": row_uid if (role == "user" and row_uid != int(owner_uid or 0)) else (entry["uid"] if entry else cid),
                 "name": best_name,
                 "is_business": True,
-                "business_conn_id": row_conn or owner_conn,
+                "business_conn_id": owner_conn or row_conn,
                 "last_text": txt,
+                "last_user_text": last_user_txt,
                 "last_ts": ts,
                 "message_count": (entry["message_count"] + 1) if entry else 1,
             }
@@ -1074,24 +1186,34 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
             entry = pm_chats.get(cid)
             pm_chats[cid] = {
                 "chat_id": cid,
-                "uid": int(row.get("uid") or cid),
-                "name": sender,
+                "uid": row_uid,
+                "name": chat_title or sender,
                 "is_business": False,
                 "business_conn_id": "",
                 "last_text": txt,
+                "last_user_text": txt,
                 "last_ts": ts,
                 "message_count": (entry["message_count"] + 1) if entry else 1,
             }
+
+    crm_rows = sync_list_business_crm(owner_uid, limit=25) if owner_uid else []
+    crm_by_cid = {r["chat_id"]: r for r in crm_rows if r.get("chat_id")}
+    for cid, cinfo in biz_chats.items():
+        if cid in crm_by_cid:
+            cinfo["topics"] = crm_by_cid[cid].get("topics") or []
+            if crm_by_cid[cid].get("partner_name"):
+                cinfo["name"] = crm_by_cid[cid]["partner_name"]
 
     biz_list = sorted(biz_chats.values(), key=lambda x: x.get("last_ts", ""), reverse=True)
     pm_list = sorted(pm_chats.values(), key=lambda x: x.get("last_ts", ""), reverse=True)
     combined = (biz_list + pm_list)[:limit]
     return {
-        "business_connected": bool(owner_conn),
+        "business_connected": bool(owner_conn or biz_list),
         "total_business_pms": len(biz_list),
         "total_other_pms": len(pm_list),
         "total_tracked_pms": len(biz_list) + len(pm_list),
         "contacts": combined,
+        "client_crm": crm_rows[:12],
         "limitation_note": (
             "Telegram Bot API exposes Business DMs active after connecting Kizora (not pre-connection personal inbox history)."
         ),
@@ -1115,12 +1237,12 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
         cid = int(row.get("chat_id") or 0)
         if not cid or cid < 0:
             continue
-        sender = str(row.get("sender") or "").strip()
+        sender = str(row.get("chat_title") or row.get("sender") or "").strip()
         if not _contact_matches(needle, sender):
             continue
         is_biz = bool(row.get("is_business"))
         key = (cid, is_biz)
-        conn_id = row.get("business_conn_id", "") or (owner_conn if is_biz else "")
+        conn_id = owner_conn or row.get("business_conn_id", "") if is_biz else ""
         by_chat[key] = {
             "chat_id": cid,
             "uid": int(row.get("uid") or cid),
@@ -1129,6 +1251,21 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
             "business_conn_id": conn_id,
             "last_text": str(row.get("text") or "")[:60],
         }
+
+    if owner_uid:
+        for crm in sync_list_business_crm(owner_uid, limit=30):
+            cname = f"{crm.get('partner_name', '')} @{crm.get('partner_username', '')}".strip()
+            if _contact_matches(needle, cname):
+                cid = int(crm.get("chat_id") or 0)
+                if cid and (cid, True) not in by_chat:
+                    by_chat[(cid, True)] = {
+                        "chat_id": cid,
+                        "uid": cid,
+                        "name": crm.get("partner_name") or f"User {cid}",
+                        "is_business": True,
+                        "business_conn_id": owner_conn or crm.get("business_conn_id", ""),
+                        "last_text": crm.get("last_message", "")[:60],
+                    }
 
     for acc in list(db.tg_accounts.find({})):
         uname = str(acc.get("username") or "").strip()

@@ -19,6 +19,7 @@ _MEMORY_PATTERNS = [
     (re.compile(r"\b(?:i prefer|my favorite|i love|i like|i hate|i dislike|mujhe pasand)\s+([^.!?\n]{3,80})", re.I), "preference"),
     (re.compile(r"\b(?:remember that|note that|don't forget|keep in mind|yaad rakhna)\s+([^.!?\n]{4,140})", re.I), "note"),
     (re.compile(r"\b(?:my timezone is|i work as|my job is|my role is|my site is|meri website|my website)\s+([^.!?\n]{2,80})", re.I), "profile"),
+    (re.compile(r"\b(?:my business is|hamara kaam|hamari company|my company|i sell|we build|clients? (?:come|message|ask) (?:for|about)|mera business)\s+([^.!?\n]{3,120})", re.I), "business"),
 ]
 
 _RULE_PATTERNS = [
@@ -53,6 +54,29 @@ def delete_memory(uid: int, memory_id: str) -> bool:
 
 def clear_memories(uid: int) -> int:
     return sync_clear_memories(uid)
+
+
+def save_owner_business_snapshot(uid: int, profile: dict) -> str:
+    """Persist verified owner business/brand details (bio, links, channels) cleanly into business memory."""
+    if not uid or not isinstance(profile, dict) or is_private_mode(uid):
+        return ""
+    parts: list[str] = []
+    if profile.get("username"):
+        parts.append(f"Handle: {profile['username']}")
+    if profile.get("bio"):
+        parts.append(f"Bio: {str(profile['bio'])[:120]}")
+    if profile.get("bio_links"):
+        parts.append("Sites: " + ", ".join(str(x) for x in profile["bio_links"][:3]))
+    if profile.get("bio_handles"):
+        parts.append("Channels/Bots: " + ", ".join(str(x) for x in profile["bio_handles"][:4]))
+    if not parts:
+        return ""
+    fact = "Owner Business Profile — " + " | ".join(parts)
+    existing = sync_get_memories(uid, limit=25)
+    for m in existing:
+        if m.get("category") == "business" and fact[:80] in str(m.get("content", "")):
+            return str(m.get("id", ""))
+    return sync_add_memory(uid, fact[:240], category="business", chat_id=0)
 
 
 def extract_and_save_memories(uid: int, text: str, chat_id: int = 0) -> list[str]:

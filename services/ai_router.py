@@ -14,7 +14,12 @@ import httpx
 from bs4 import BeautifulSoup
 
 import config
-from services.memory_service import build_memory_context, extract_and_save_memories, is_private_mode
+from services.memory_service import (
+    build_memory_context,
+    extract_and_save_memories,
+    is_private_mode,
+    save_owner_business_snapshot,
+)
 from services.skills_registry import (
     build_skills_prompt_block,
     create_or_update_skill,
@@ -196,10 +201,10 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - web_search(query): Live web, news, crypto, weather & forex search
 - market_analysis(symbol_or_query, include_chart): Verified multi-source spot/FX quotes + full daily OHLCV technical indicators (MA stack, ADX/+DI/-DI, RSI, MACD, Stoch/KDJ, Bollinger, Pivots, 20d Volume ratio) + optional candlestick PNG chart
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
-- find_dm_contacts(action, name_query, message_text): Search matching PM/DM contacts OR pass action="list_pms" to count and list all connected Business DMs & tracked PMs
+- find_dm_contacts(action, name_query, message_text, target_chat_id): Search/list PM & Business DMs ('list_pms'), read a client's recent messages ('read_chat'), or message/talk to a user/client directly when the owner asks ('send_now' or interactive buttons)
 - inspect_telegram_profile(username, send_media): Deep inspect public Telegram @username profile, bio, linked channels/sites, audio & photos (set send_media=true to send profile photo/video)
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
-- manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style')
+- manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style'; category='business' for owner business/product/client details)
 - manage_settings(action, ai_model, persona, private_mode, pm_mention_only, business_mode, business_auto_reply, language): Show clickable model/persona/business mode toggles ('show_models', 'show_personas', 'show_business_modes') or update settings ('update')
 - manage_reminders(action, when, task): Create, list, or cancel reminders & daily briefings
 - manage_topic(action, name, tag, icon_key): List or rename topics, OR create a new topic ONLY when explicitly requested or clearly needed for a dedicated new project (never for normal Off-topic Q&A)
@@ -275,7 +280,7 @@ _OPENAI_TOOLS = [
                 "properties": {
                     "action": {"type": "string", "enum": ["save", "list", "clear", "adapt_style"]},
                     "fact": {"type": "string"},
-                    "category": {"type": "string", "enum": ["preference", "profile", "task", "fact", "style"]},
+                    "category": {"type": "string", "enum": ["business", "preference", "profile", "task", "fact", "style"]},
                 },
                 "required": ["action"],
             },
@@ -285,13 +290,14 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "find_dm_contacts",
-            "description": "Search known PM/Business DM chats matching a contact name OR pass action='list_pms' to count and list all connected PM/Business chats.",
+            "description": "Search known PM/Business DM chats, list all active Business PMs & client CRM inquiry topics ('list_pms'), read a client's recent chat ('read_chat'), or send/reply directly to a user/client ('send_now') when the account owner instructs.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["search", "list_pms"]},
+                    "action": {"type": "string", "enum": ["search", "list_pms", "read_chat", "send_now"]},
                     "name_query": {"type": "string"},
-                    "message_text": {"type": "string", "description": "Optional message text to send once user picks the contact"},
+                    "message_text": {"type": "string", "description": "Message text to send to the contact/client"},
+                    "target_chat_id": {"type": "integer", "description": "Optional exact chat_id of the client/PM"},
                 },
             },
         },
@@ -1013,7 +1019,7 @@ _TOPIC_PROJECT_RE = re.compile(
 )
 
 
-def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False, user_query: str = "") -> dict:
+def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False, user_query: str = "", speaker_uid: int = 0) -> dict:
     try:
         if tool_name == "web_search":
             q = str(args.get("query", "")).strip()
@@ -1076,12 +1082,66 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             return {"saved": bool(mid), "id": mid, "fact": fact, "adapted": action == "adapt_style"}
 
         if tool_name == "find_dm_contacts":
-            from models.db import sync_find_known_contacts, sync_list_account_pms, sync_save_action_token
+            from models.db import (
+                sync_find_known_contacts,
+                sync_get_recent_chat_context,
+                sync_list_account_pms,
+                sync_log_chat_message,
+                sync_save_action_token,
+            )
+            if speaker_uid and uid and int(speaker_uid) != int(uid):
+                return {"error": "Owner-only inbox & client management action."}
             act = str(args.get("action", "search")).strip().lower()
             nq = str(args.get("name_query", "")).strip()
             msg_txt = str(args.get("message_text", "")).strip() or "Hey!"
-            if act in ("list", "list_pms") or not nq:
-                pm_summary = sync_list_account_pms(owner_uid=uid, limit=10)
+            explicit_cid = int(args.get("target_chat_id") or 0)
+
+            if act == "read_chat":
+                target_c = None
+                if explicit_cid:
+                    target_c = {"chat_id": explicit_cid, "name": nq or f"User {explicit_cid}"}
+                elif nq:
+                    found = sync_find_known_contacts(nq, owner_uid=uid, limit=3)
+                    target_c = found[0] if found else None
+                if not target_c:
+                    return {"ok": False, "error": f"No matching DM/client found for '{nq}'."}
+                logs = sync_get_recent_chat_context(target_c["chat_id"], thread_id=0, limit=14)
+                return {
+                    "ok": True,
+                    "contact": target_c,
+                    "messages": [
+                        {"sender": r.get("sender"), "role": r.get("role"), "text": str(r.get("text", ""))[:300], "ts": r.get("ts", "")}
+                        for r in logs
+                    ],
+                }
+
+            if act == "send_now":
+                matches = [{"chat_id": explicit_cid, "name": nq or f"User {explicit_cid}", "is_business": True, "business_conn_id": ""}] if explicit_cid else sync_find_known_contacts(nq, owner_uid=uid, limit=4)
+                if len(matches) == 1:
+                    c = matches[0]
+                    conn_id = c.get("business_conn_id", "")
+                    if not conn_id:
+                        from models.db import get_sync_db
+                        own_acc = get_sync_db().tg_accounts.find_one({"uid": int(uid)}) or {}
+                        if c.get("is_business"):
+                            conn_id = own_acc.get("business_conn_id", "") or ""
+                    from services.tg_ui import send_rich
+                    send_rich(None, int(c["chat_id"]), msg_txt, business_connection_id=(conn_id or None))
+                    sync_log_chat_message(
+                        int(c["chat_id"]),
+                        0,
+                        "Kizora AI",
+                        "assistant",
+                        msg_txt,
+                        is_business=bool(conn_id),
+                        business_conn_id=conn_id,
+                        owner_uid=uid,
+                        chat_title=c.get("name", ""),
+                    )
+                    return {"ok": True, "sent_to": c["name"], "chat_id": c["chat_id"], "text": msg_txt}
+
+            if act in ("list", "list_pms") or (not nq and not explicit_cid):
+                pm_summary = sync_list_account_pms(owner_uid=uid, limit=12)
                 matches = pm_summary.get("contacts", [])
             else:
                 pm_summary = None
@@ -1103,7 +1163,9 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 out.update({
                     "business_connected": pm_summary["business_connected"],
                     "total_business_pms": pm_summary["total_business_pms"],
+                    "total_other_pms": pm_summary.get("total_other_pms", 0),
                     "total_tracked_pms": pm_summary["total_tracked_pms"],
+                    "client_crm": pm_summary.get("client_crm", []),
                     "limitation_note": pm_summary["limitation_note"],
                 })
             return out
@@ -1345,14 +1407,21 @@ def run_agent_turn(
             except Exception:
                 pass
 
-    priv = is_private_mode(uid) if private_mode_override is None else bool(private_mode_override)
-    if not priv and not business_chat_only:
-        extract_and_save_memories(uid, query, chat_id=chat_id)
+    actual_speaker_uid = int(speaker_uid or uid or 0)
+    is_owner_speaker = bool(actual_speaker_uid == int(uid or 0))
+    priv = is_private_mode(actual_speaker_uid) if private_mode_override is None else bool(private_mode_override)
+    if not priv and (not business_chat_only or is_owner_speaker):
+        extract_and_save_memories(actual_speaker_uid, query, chat_id=(0 if is_owner_speaker and business_chat_only else chat_id))
 
     memory_block = (
         ""
         if priv
-        else build_memory_context(uid, query, chat_id=chat_id, chat_only=business_chat_only)
+        else build_memory_context(
+            actual_speaker_uid,
+            query,
+            chat_id=chat_id,
+            chat_only=(business_chat_only and not is_owner_speaker),
+        )
     )
     skills_block = build_skills_prompt_block(uid, query)
 
@@ -1361,12 +1430,23 @@ def run_agent_turn(
     generated_images: list = []
     generated_videos: list[dict] = []
 
-    if enable_tools and not image_data and re.search(r"\b(?:how\s+many\s+(?:pms?|dms?|chats?)|list\s+(?:my\s+)?(?:pms?|dms?)|kitne\s+(?:pm|dm)|my\s+(?:pms?|dms?)|pms?\s+in\s+(?:mine|my)\s+acc)\b", query, re.I):
+    if (
+        enable_tools
+        and not image_data
+        and is_owner_speaker
+        and re.search(
+            r"\b(?:how\s+many\s+(?:pms?|dms?|chats?|clients?|people)|list\s+(?:my\s+)?(?:pms?|dms?|clients?)|"
+            r"kitn[ea]\s+(?:pms?|dms?|messages?|chats?|clients?|log)|(?:my|mine|mere)\s+(?:pms?|dms?|clients?|inbox)|"
+            r"pms?\s+(?:aaye|in\s+(?:mine|my)\s+acc)|who\s+(?:all\s+)?messaged|clients?\s+kis\s+(?:chiz|baat))\b",
+            query,
+            re.I,
+        )
+    ):
         _emit_status("Checking connected PMs & Business chats...")
         from models.db import sync_list_account_pms
-        pm_info = sync_list_account_pms(owner_uid=uid, limit=12)
+        pm_info = sync_list_account_pms(owner_uid=uid, limit=15)
         tools_used.append("find_dm_contacts")
-        live_blocks.append("ACCOUNT CONNECTED PM / BUSINESS DM STATS (verified database records):\n" + json.dumps(pm_info, ensure_ascii=False)[:2800])
+        live_blocks.append("ACCOUNT CONNECTED PM / BUSINESS DM & CRM STATS (verified database records):\n" + json.dumps(pm_info, ensure_ascii=False)[:3200])
 
     is_self_profile_ask = bool(
         enable_tools and not image_data and re.search(
@@ -1391,7 +1471,6 @@ def run_agent_turn(
     )
     wants_profile_video = bool(re.search(r"\b(?:video|videos|animated)\b", query, re.I))
 
-    actual_speaker_uid = int(speaker_uid or uid or 0)
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
     target_uid_hint = 0
     if is_self_profile_ask:
@@ -1446,6 +1525,12 @@ def run_agent_turn(
                     cp["profile_photo_file_ids"] = f"[{len(cp['profile_photo_file_ids'])} photos ready]"
                 slim_profiles.append(cp)
             live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(slim_profiles, ensure_ascii=False)[:3200])
+            if is_self_profile_ask:
+                live_blocks.append(
+                    f"[STRICT IDENTITY SCOPE: Present ONLY the asking speaker's own verified profile ({first_name}, @{username}, Telegram UID {actual_speaker_uid}) from the profile block above. NEVER merge or mix details of the Business Owner or any other user from chat history!]"
+                )
+                if is_owner_speaker and profiles:
+                    save_owner_business_snapshot(uid, profiles[0])
             if wants_media_send:
                 for pr in profiles[:1]:
                     all_ids = pr.get("profile_photo_file_ids") or []
@@ -1689,7 +1774,7 @@ def run_agent_turn(
                     t_args = {}
                 if t_name not in tools_used:
                     tools_used.append(t_name)
-                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query)
+                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid)
                 _collect_side_effects(t_name, t_res)
                 messages.append({
                     "role": "tool",
@@ -1722,7 +1807,7 @@ def run_agent_turn(
         _emit_status(_STAGE_LABELS.get(tool_name, "⚡ Processing action..."))
         if tool_name not in tools_used:
             tools_used.append(tool_name)
-        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query)
+        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid)
         _collect_side_effects(tool_name, tool_res)
 
         messages.append({"role": "assistant", "content": _sanitize_model_output(reply) or f"[Called {tool_name}]"})

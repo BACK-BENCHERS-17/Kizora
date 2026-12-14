@@ -49,7 +49,7 @@ from models.db import (
     sync_log_group_message, sync_get_group_messages, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
     sync_get_business_owner, sync_get_business_chat_mode, sync_set_business_chat_mode,
     sync_log_chat_message, sync_get_recent_chat_context, sync_get_action_token,
-    sync_was_recent_bot_message, sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
+    sync_was_recent_bot_message, sync_upsert_business_client_meta, sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
     sync_get_fsub_channels, sync_add_fsub_channel, sync_remove_fsub_channel,
     sync_fsub_enabled, sync_set_fsub_enabled,
     sync_get_welcome_video, sync_set_welcome_video,
@@ -1026,7 +1026,7 @@ def handle_callback(call):
             try:
                 if target_conn:
                     send_rich(bot, target_cid, msg_text, business_connection_id=target_conn)
-                    sync_log_chat_message(target_cid, 0, "Kizora AI", "assistant", msg_text, is_business=True, business_conn_id=target_conn)
+                    sync_log_chat_message(target_cid, 0, "Kizora AI", "assistant", msg_text, is_business=True, business_conn_id=target_conn, owner_uid=uid, chat_title=target_name)
                 else:
                     send_rich(bot, target_cid, msg_text)
                 answer(f"Sent to {target_name}!")
@@ -2644,8 +2644,33 @@ if hasattr(bot, "business_message_handler"):
             thread_id = getattr(msg, "message_thread_id", None) or 0
             emoji_ids = extract_custom_emoji_ids(msg)
 
+            owner = _resolve_business_owner(conn_id)
+            owner_uid = owner["uid"] or sender.id
+            owner_name = owner["first_name"] or sender_name
+            partner_name = _safe_display_name(msg.chat, fallback="User")
+
             if raw_text:
-                sync_log_chat_message(msg.chat.id, sender.id, sender_name, "user", raw_text, thread_id=thread_id, is_business=True, business_conn_id=conn_id)
+                sync_log_chat_message(
+                    msg.chat.id,
+                    sender.id,
+                    sender_name,
+                    "user",
+                    raw_text,
+                    thread_id=thread_id,
+                    is_business=True,
+                    business_conn_id=conn_id,
+                    owner_uid=owner_uid,
+                    chat_title=partner_name,
+                )
+                if sender.id != owner_uid:
+                    sync_upsert_business_client_meta(
+                        owner_uid,
+                        msg.chat.id,
+                        partner_name,
+                        raw_text,
+                        partner_username=getattr(sender, "username", "") or "",
+                        conn_id=conn_id,
+                    )
 
             if _is_emoji_id_request(raw_text, ctype, emoji_ids, has_reply=bool(getattr(msg, "reply_to_message", None))):
                 details = inspect_custom_emojis(emoji_ids)
@@ -2656,10 +2681,6 @@ if hasattr(bot, "business_message_handler"):
             if not raw_text:
                 return
 
-            owner = _resolve_business_owner(conn_id)
-            owner_uid = owner["uid"] or sender.id
-            owner_name = owner["first_name"] or sender_name
-            partner_name = _safe_display_name(msg.chat, fallback="User")
             biz_cfg = sync_get_business_chat_mode(msg.chat.id)
 
             # Quick mode switch directly in Business PM chat
@@ -2709,11 +2730,24 @@ if hasattr(bot, "business_message_handler"):
             speaker_username = sender.username or (owner.get("username") if is_owner_speaker else "") or "None"
             mode = biz_cfg.get("mode", "branded")
             clean_biz = _strip_kizora_mention(raw_text) or ("help with this message" if reply_ctx else raw_text)
-            role_ctx = (
-                f"Business Owner={owner_name} (@{owner.get('username') or 'None'}), "
-                f"Current Speaker={sender_name} (@{speaker_username}, UID={sender.id}, role={speaker_role}), "
-                f"ReplyStyle={'1st-person ghost' if mode == 'ghost' else 'Kizora AI assistant'}"
+            is_partner_self_ask = bool(
+                not is_owner_speaker
+                and re.search(
+                    r"\b(?:who\s+(?:am\s+i|i\s+am)|about\s+(?:me|myself)|what\s+do\s+you\s+know\s+about\s+me|"
+                    r"meri\s+(?:details|info)|mai+\s+(?:kon|kaun)\s+hu|main\s+kaun\s+hu)\b",
+                    clean_biz,
+                    re.I,
+                )
             )
+            if is_partner_self_ask:
+                history = []
+                role_ctx = f"Current Speaker={sender_name} (@{speaker_username}, UID={sender.id}). Answer ONLY about this speaker."
+            else:
+                role_ctx = (
+                    f"Business Owner={owner_name} (@{owner.get('username') or 'None'}), "
+                    f"Current Speaker={sender_name} (@{speaker_username}, UID={sender.id}, role={speaker_role}), "
+                    f"ReplyStyle={'1st-person ghost' if mode == 'ghost' else 'Kizora AI assistant'}"
+                )
             full_query = f"{reply_ctx}\n{clean_biz}".strip() if reply_ctx else clean_biz
             if emoji_ids:
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
@@ -2760,7 +2794,7 @@ if hasattr(bot, "business_message_handler"):
                     _send_generated_media(owner_uid, res, thread_id=0)
                 else:
                     card.stream_finish(reply_html, reply_markup=reply_kb, effect_key=res.get("effect"))
-                    sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True, business_conn_id=conn_id)
+                    sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True, business_conn_id=conn_id, owner_uid=owner_uid, chat_title=partner_name)
                     if res.get("reaction"):
                         react_message(bot, msg.chat.id, msg.message_id, res["reaction"])
                     _send_generated_media(msg.chat.id, res, thread_id=thread_id, business_connection_id=conn_id)

@@ -162,6 +162,12 @@ class _FakeDB:
         self.skills = _FakeCollection()
         self.pending_actions = _FakeCollection()
         self.webhook_updates = _FakeCollection()
+        self.business_crm = _FakeCollection()
+
+    def __getattr__(self, name):
+        col = _FakeCollection()
+        setattr(self, name, col)
+        return col
 
 
 @pytest.fixture(autouse=True)
@@ -1180,6 +1186,44 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
         assert "secret tool" not in min_card._render_thinking_html(draft_mode=False)
         min_card.update("Another internal step")
         assert len(min_card._stages) == 1
+
+
+def test_pm_counting_across_reconnects_crm_storage_and_identity_isolation():
+    from services.ai_router import _execute_tool, run_agent_turn
+    from services.memory_service import build_memory_context, save_owner_business_snapshot
+
+    # Owner saves business memory + client CRM tracking works even when business_conn_id changes
+    save_owner_business_snapshot(9501, {"username": "@ownerbiz", "bio": "API & UPI gateway", "bio_links": ["iflexvault.pro"], "bio_handles": ["@BotXCore"]})
+    owner_mem = build_memory_context(9501, "business", chat_id=9501, chat_only=False)
+    assert "iflexvault.pro" in owner_mem
+
+    db_mod.sync_save_tg_account(9501, username="ownerbiz", first_name="Khushi", business_conn_id="conn_old")
+    db_mod.sync_log_chat_message(7701, 7701, "Payal", "user", "Need API payment rate", is_business=True, business_conn_id="conn_old", owner_uid=9501, chat_title="Payal")
+    db_mod.sync_upsert_business_client_meta(9501, 7701, "Payal", "Need API payment rate", partner_username="payal_u", conn_id="conn_old")
+    # Reconnect Business with a brand-new connection ID
+    db_mod.sync_save_tg_account(9501, username="ownerbiz", first_name="Khushi", business_conn_id="conn_new")
+
+    pm_stats = db_mod.sync_list_account_pms(owner_uid=9501, limit=10)
+    assert pm_stats["total_business_pms"] >= 1
+    assert pm_stats["contacts"][0]["name"] == "Payal"
+    assert "Payments & Pricing" in pm_stats["contacts"][0].get("topics", [])
+
+    # "kitne pms aaye hai" auto-runs find_dm_contacts for owner
+    with patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>PMs</h3><p>1 active PM</p>"}, "Kizora Pro")):
+        res_pms = run_agent_turn("kitne pms aaye hai", uid=9501, first_name="Khushi", username="ownerbiz", chat_id=9501)
+    assert "find_dm_contacts" in res_pms["tools_used"]
+
+    # External speaker cannot read owner's private inbox or send DMs as owner
+    blocked = _execute_tool("find_dm_contacts", {"action": "list_pms"}, uid=9501, chat_id=7701, speaker_uid=7701)
+    assert "error" in blocked
+
+    # Owner can read client chat & talk directly via send_now
+    rd = _execute_tool("find_dm_contacts", {"action": "read_chat", "name_query": "Payal"}, uid=9501, chat_id=9501, speaker_uid=9501)
+    assert rd["ok"] is True and rd["messages"]
+    with patch("services.tg_ui.send_rich") as mock_send:
+        sn = _execute_tool("find_dm_contacts", {"action": "send_now", "name_query": "Payal", "message_text": "Hello Payal, sharing API rates!"}, uid=9501, chat_id=9501, speaker_uid=9501)
+    assert sn["ok"] is True and sn["sent_to"] == "Payal" and mock_send.call_count == 1
+
 
 
 
