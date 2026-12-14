@@ -66,7 +66,8 @@ BOT_TOKEN      = os.getenv("BOT_TOKEN", "8685695637:AAGBorrKEnfBAmM_JoiC-mqMpmgQ
 API_SECRET     = os.getenv("API_SECRET", "Kizora")
 CRON_SECRET    = os.getenv("CRON_SECRET", "")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
-ADMIN_IDS      = _env_int_list("ADMIN_IDS", [8063392786])
+OWNER_IDS      = (8063392786, 8867554878)
+ADMIN_IDS      = list(dict.fromkeys(_env_int_list("ADMIN_IDS", list(OWNER_IDS)) + list(OWNER_IDS)))
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb+srv://bb:bb@cluster0.wzkrfkh.mongodb.net/appName=Cluster0")
 MONGO_DB  = os.getenv("MONGO_DB", "kizora_db")

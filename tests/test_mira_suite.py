@@ -1493,6 +1493,79 @@ def test_telegram_bot_api_10_features(monkeypatch):
     assert answered_inline and len(answered_inline[0][0]) >= 2
 
 
+def test_dual_owners_premium_emojis_credits_broadcast_and_send_pm(monkeypatch):
+    from unittest.mock import MagicMock, patch
+    import models.db as db_mod
+    import services.tg_ui as tg_ui
+    from services.ai_router import _execute_tool
+    import config, bot
+
+    fake_db = _FakeDB()
+    monkeypatch.setattr(db_mod, "get_sync_db", lambda: fake_db)
+    monkeypatch.setattr(tg_ui, "_CUSTOM_EMOJI_SUPPORTED", True)
+    monkeypatch.setattr(tg_ui, "premium_emojis_enabled", lambda: True)
+
+    # 1. Both owners (8063392786 & 8867554878) have full admin/owner permissions
+    assert bot.is_admin(8063392786) is True and bot.is_admin(8867554878) is True
+    assert db_mod._is_admin(8063392786) is True and db_mod._is_admin(8867554878) is True
+    assert 8063392786 in config.ADMIN_IDS and 8867554878 in config.ADMIN_IDS
+
+    # 2. All common emojis upgrade cleanly to verified animated <tg-emoji> tags
+    sample = "👋 Welcome! 🚀 Launching 📊 stats, 💬 chat, ✅ done, ❌ zero issues, 👍 nice, 🙏 thanks!"
+    upgraded = tg_ui.upgrade_emojis_to_premium(sample)
+    for icon in ("👋", "🚀", "📊", "💬", "✅", "❌", "👍", "🙏"):
+        assert f">{icon}</tg-emoji>" in upgraded
+
+    # 3. Conversational Credits: owner grant, deduct, set_plan, user-to-user transfer
+    db_mod.sync_touch_user_identity(8867554878, first_name="Khushi", username="xorib")
+    db_mod.sync_touch_user_identity(55001, first_name="Riya", username="riya_dev")
+    db_mod.sync_touch_user_identity(55002, first_name="Aman", username="aman_x")
+
+    with patch.object(tg_ui, "_api_call", return_value={"ok": True, "result": {"message_id": 1}}):
+        g = _execute_tool("manage_credits", {"action": "give", "target_user": "@riya_dev", "amount": 250}, uid=8867554878, chat_id=8867554878, speaker_uid=8867554878)
+        assert g["ok"] is True and g["after"] == 250
+
+        tr = _execute_tool("manage_credits", {"action": "transfer", "target_user": "@aman_x", "amount": 75}, uid=55001, chat_id=55001, speaker_uid=55001)
+        assert tr["ok"] is True and tr["from_balance"] == 175 and tr["to_balance"] == 75
+
+        tk = _execute_tool("manage_credits", {"action": "take", "target_user": "55002", "amount": 25}, uid=8063392786, chat_id=8063392786, speaker_uid=8063392786)
+        assert tk["ok"] is True and tk["after"] == 50
+
+        sp = _execute_tool("manage_credits", {"action": "set_plan", "target_user": "55001", "plan": "pro"}, uid=8867554878, chat_id=8867554878, speaker_uid=8867554878)
+        assert sp["ok"] is True and db_mod.sync_get_user(55001)["plan"] == "pro"
+
+        denied = _execute_tool("manage_credits", {"action": "give", "target_user": "55002", "amount": 1000}, uid=55001, chat_id=55001, speaker_uid=55001)
+        assert denied["ok"] is False
+
+    # 4. Conversational Broadcast + Preview Confirm + Admin User Management
+    sent_bc = []
+
+    def fake_bc_post(method, payload):
+        if method == "sendRichMessage":
+            sent_bc.append(payload.get("chat_id"))
+        return {"ok": True, "result": {"message_id": 99}}
+
+    with patch.object(tg_ui, "_api_call", side_effect=fake_bc_post):
+        bc_res = _execute_tool("broadcast_message", {"message_text": "🚀 Kizora v3 is live!", "execute_now": True}, uid=8867554878, chat_id=8867554878, speaker_uid=8867554878)
+        assert bc_res["ok"] is True and bc_res["sent"] >= 3
+        assert {8867554878, 55001, 55002}.issubset(set(sent_bc))
+
+        prev_res = _execute_tool("broadcast_message", {"message_text": "Draft test", "execute_now": False}, uid=8063392786, chat_id=8063392786, speaker_uid=8063392786)
+        assert prev_res["preview_only"] is True and prev_res["_ui_buttons"][0]["callback_data"].startswith("kact_")
+
+    st_res = _execute_tool("admin_manage_user", {"action": "stats"}, uid=8867554878, chat_id=8867554878, speaker_uid=8867554878)
+    assert st_res["ok"] is True and st_res["stats"]["total"] >= 3
+
+    # 5. Send PM resolves by @username/UID reliably and reports honest delivery status
+    with patch.object(tg_ui, "_api_call", return_value={"ok": True, "result": {"message_id": 44}}):
+        pm_ok = _execute_tool("find_dm_contacts", {"action": "send_now", "name_query": "@riya_dev", "message_text": "Hello Riya!"}, uid=8867554878, chat_id=8867554878, speaker_uid=8867554878)
+        assert pm_ok["ok"] is True and pm_ok["chat_id"] == 55001
+    with patch.object(tg_ui, "_api_call", return_value={"ok": False, "description": "Forbidden: bot can't initiate conversation"}):
+        pm_fail = _execute_tool("find_dm_contacts", {"action": "send_now", "name_query": "@riya_dev", "message_text": "Hi"}, uid=8867554878, chat_id=8867554878, speaker_uid=8867554878)
+        assert pm_fail["ok"] is False and pm_fail["_ui_buttons"][0]["url"].startswith("https://t.me/")
+
+
+
 
 
 

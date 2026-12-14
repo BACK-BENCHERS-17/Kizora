@@ -126,8 +126,8 @@ def _is_unlimited(plan: str) -> bool:
     return plan == "ultra_pro"
 
 def _is_admin(uid: int) -> bool:
-    # Match the logic in bot.py for consistency
-    return uid == 8063392786 or uid in (config.ADMIN_IDS or [])
+    # Both primary owners + configured ADMIN_IDS
+    return int(uid or 0) in (8063392786, 8867554878) or int(uid or 0) in (config.ADMIN_IDS or [])
 
 def sync_ensure_config():
     db = get_sync_db()
@@ -173,6 +173,22 @@ def sync_get_user(uid: int) -> dict:
 
 def sync_update_user(uid: int, update: dict):
     get_sync_db().users.update_one({"uid": uid}, {"$set": update}, upsert=True)
+
+
+def sync_touch_user_identity(uid: int, first_name: str = "", username: str = ""):
+    """Persist user's latest Telegram display name & username cleanly without overwriting valid values with blanks."""
+    if not uid or int(uid) <= 0:
+        return
+    sync_get_user(int(uid))
+    upd: dict = {}
+    fn = (first_name or "").strip()
+    un = (username or "").strip().lstrip("@")
+    if fn and fn.lower() not in ("user", "there", "none"):
+        upd["first_name"] = fn[:80]
+    if un and un.lower() not in ("none", "null"):
+        upd["username"] = un[:64]
+    if upd:
+        sync_update_user(int(uid), upd)
 
 def sync_increment_count(uid: int, key: str):
     get_sync_db().users.update_one({"uid": uid}, {"$inc": {f"counts.{key}": 1}}, upsert=True)
@@ -543,8 +559,79 @@ def sync_get_credits(uid: int) -> int:
     return int(user.get("credits", 0))
 
 
-def sync_add_credits(uid: int, amount: int):
-    get_sync_db().users.update_one({"uid": uid}, {"$inc": {"credits": int(amount)}}, upsert=True)
+def sync_add_credits(uid: int, amount: int) -> int:
+    sync_get_user(int(uid))
+    get_sync_db().users.update_one({"uid": int(uid)}, {"$inc": {"credits": int(amount)}}, upsert=True)
+    return sync_get_credits(int(uid))
+
+
+def sync_deduct_credits(uid: int, amount: int) -> dict:
+    amt = max(0, int(amount))
+    cur = sync_get_credits(int(uid))
+    actual = min(cur, amt)
+    new_bal = max(0, cur - amt)
+    sync_update_user(int(uid), {"credits": new_bal})
+    return {"ok": True, "before": cur, "deducted": actual, "after": new_bal}
+
+
+def sync_transfer_credits(from_uid: int, to_uid: int, amount: int) -> dict:
+    amt = int(amount or 0)
+    if amt <= 0:
+        return {"ok": False, "error": "Amount must be a positive integer."}
+    if int(from_uid) == int(to_uid):
+        return {"ok": False, "error": "Cannot transfer credits to yourself."}
+    cur_from = sync_get_credits(int(from_uid))
+    if cur_from < amt:
+        return {"ok": False, "error": f"Insufficient credits (available: {cur_from}, needed: {amt}).", "balance": cur_from}
+    sync_update_user(int(from_uid), {"credits": cur_from - amt})
+    after_to = sync_add_credits(int(to_uid), amt)
+    return {"ok": True, "amount": amt, "from_balance": cur_from - amt, "to_balance": after_to}
+
+
+def sync_resolve_user(query: str) -> dict | None:
+    """Resolve a Telegram user across users, tg_accounts, business_crm & chat_logs by UID, @username, or name."""
+    raw = str(query or "").strip()
+    if not raw:
+        return None
+    db = get_sync_db()
+    clean = raw.lstrip("@").strip()
+    if clean.isdigit():
+        target_uid = int(clean)
+        u = sync_get_user(target_uid)
+        acc = db.tg_accounts.find_one({"uid": target_uid}) or {}
+        return {
+            "uid": target_uid,
+            "first_name": u.get("first_name") or acc.get("first_name") or f"User {target_uid}",
+            "username": u.get("username") or acc.get("username") or "",
+            "credits": int(u.get("credits", 0)),
+            "plan": u.get("plan", "free"),
+        }
+    needle = _norm_contact_text(clean)
+    for u in list(db.users.find({})):
+        u_un = str(u.get("username") or "").strip().lstrip("@")
+        u_fn = str(u.get("first_name") or "").strip()
+        if (u_un and u_un.lower() == clean.lower()) or _contact_matches(needle, f"{u_fn} {u_un}".strip()):
+            return {
+                "uid": int(u["uid"]),
+                "first_name": u_fn or (f"@{u_un}" if u_un else f"User {u['uid']}"),
+                "username": u_un,
+                "credits": int(u.get("credits", 0)),
+                "plan": u.get("plan", "free"),
+            }
+    for acc in list(db.tg_accounts.find({})):
+        a_un = str(acc.get("username") or "").strip().lstrip("@")
+        a_fn = str(acc.get("first_name") or "").strip()
+        if (a_un and a_un.lower() == clean.lower()) or _contact_matches(needle, f"{a_fn} {a_un}".strip()):
+            auid = int(acc["uid"])
+            u = sync_get_user(auid)
+            return {
+                "uid": auid,
+                "first_name": a_fn or u.get("first_name") or f"User {auid}",
+                "username": a_un or u.get("username") or "",
+                "credits": int(u.get("credits", 0)),
+                "plan": u.get("plan", "free"),
+            }
+    return None
 
 
 def sync_use_credit(uid: int, amount: int = 1) -> bool:
@@ -1304,6 +1391,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
                         "chat_id": cid,
                         "uid": cid,
                         "name": crm.get("partner_name") or f"User {cid}",
+                        "username": crm.get("partner_username") or "",
                         "is_business": True,
                         "business_conn_id": owner_conn or crm.get("business_conn_id", ""),
                         "last_text": crm.get("last_message", "")[:60],
@@ -1320,6 +1408,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
                     "chat_id": uid_v,
                     "uid": uid_v,
                     "name": label,
+                    "username": uname,
                     "is_business": False,
                     "business_conn_id": "",
                     "last_text": "Telegram account",
@@ -1331,12 +1420,13 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
             continue
         uname = str(udoc.get("username") or "").strip()
         fname = str(udoc.get("first_name") or "").strip()
-        label = f"{fname} (@{uname})".strip() if uname else fname
-        if _contact_matches(needle, label) and (uid_v, False) not in by_chat:
+        label = f"{fname} (@{uname})".strip() if uname else (fname or f"User {uid_v}")
+        if (str(uid_v) == needle or _contact_matches(needle, label)) and (uid_v, False) not in by_chat:
             by_chat[(uid_v, False)] = {
                 "chat_id": uid_v,
                 "uid": uid_v,
                 "name": label,
+                "username": uname,
                 "is_business": False,
                 "business_conn_id": "",
                 "last_text": "Telegram PM",

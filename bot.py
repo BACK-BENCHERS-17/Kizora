@@ -34,7 +34,7 @@ DL_API_KEY    = config.DL_API_KEY
 
 from models.db import (
     sync_ensure_config, sync_get_config, sync_set_config, sync_get_all_config,
-    sync_get_user, sync_update_user, sync_set_last_msg,
+    sync_get_user, sync_update_user, sync_touch_user_identity, sync_set_last_msg,
     sync_check_cooldown, sync_check_pm_limit, sync_check_group_limit,
     sync_check_img_limit, sync_check_dl_limit,
     sync_increment_count, sync_get_usage_stats,
@@ -121,9 +121,9 @@ def _h():
     return {"X-Bot-Secret": API_SECRET}
 
 def is_admin(uid: int) -> bool:
-    if uid == 8063392786: # Hardcoded for safety since user reported issues
+    if int(uid or 0) in (8063392786, 8867554878):
         return True
-    return uid in ADMIN_IDS
+    return int(uid or 0) in ADMIN_IDS
 
 def ulang(uid: int) -> str:
     return sync_get_user(uid).get("lang", "en")
@@ -1048,6 +1048,39 @@ def handle_callback(call):
                 )
             return
 
+        if atype == "broadcast_now":
+            if not is_admin(uid):
+                answer("Owners only.")
+                return
+            b_text = str(act.get("text") or "").strip()
+            if not b_text:
+                answer("Empty broadcast")
+                return
+            from models.db import get_sync_db
+            all_u = [u for u in list(get_sync_db().users.find({})) if not u.get("banned") and int(u.get("uid") or 0) > 0]
+            sent_n, fail_n = 0, 0
+            for udoc in all_u:
+                t_cid = int(udoc["uid"])
+                ok_d = False
+                try:
+                    ok_d = bool(send_rich(bot, t_cid, b_text))
+                except Exception:
+                    ok_d = False
+                if ok_d:
+                    sent_n += 1
+                else:
+                    fail_n += 1
+            answer(f"Broadcast sent: {sent_n}/{len(all_u)}")
+            if call.message:
+                edit_rich(
+                    bot,
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"{pe('announce')} <h3>Broadcast Complete</h3>\n<p>Delivered to <b>{sent_n}</b> users (failed: {fail_n}).</p>\n<blockquote>{b_text[:400]}</blockquote>",
+                    None,
+                )
+            return
+
         if atype == "run_prompt":
             p_txt = str(act.get("prompt") or "").strip()
             if not p_txt:
@@ -1949,8 +1982,8 @@ def register_scoped_commands() -> bool:
 
 @bot.message_handler(commands=["start","help"])
 def cmd_start(msg):
-    uid, name, _, _ = _effective_sender(msg)
-    sync_get_user(uid)
+    uid, name, uname, _ = _effective_sender(msg)
+    sync_touch_user_identity(uid, first_name=name, username=uname)
     lang = ulang(uid)
     if not name or name == "User":
         name = "there"
@@ -3431,7 +3464,9 @@ def handle_my_chat_member(update):
 
 @bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio","sticker"])
 def handle_text(msg):
-    uid, first_name, username, _ = _effective_sender(msg)
+    uid, first_name, username, is_anon_admin = _effective_sender(msg)
+    if uid > 0 and not is_anon_admin:
+        sync_touch_user_identity(uid, first_name=first_name, username=username)
     lang   = ulang(uid)
     is_pm  = msg.chat.type == "private"
     content_type = msg.content_type

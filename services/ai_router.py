@@ -179,7 +179,12 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * Use verified animated Telegram <tg-emoji> icons tastefully across section headings (<h3>), key table labels, status callouts, and buttons — feel free to use ANY fitting Telegram premium/Topics icons cleanly (not only Kizora icons):
     sparkles/tech: sparkle (6125069714277278817 ✨), brain (6122879203646907643 🧠), search (6125333674377356258 🔍), globe (6125058354088781157 🌐), laptop/code (5350554349074391003 💻), zap/bolt (5312016608254762256 ⚡), bot (5309832892262654231 🤖), idea (5312536423851630001 💡), news (5434144690511290129 📰), note (5373251851074415873 📝);
     markets/money: chart_up (5350305691942788490 📈), chart_down (5350713563512052787 📉), gem (5309958691854754293 💎), coin (5377690785674175481 🪙), money (5350452584119279096 💰), fire (5312241539987020022 🔥), party (5310228579009699834 🎉), trophy (5312315739842026755 🏆), crown (5357107601584693888 👑), books (5350481781306958339 📚), video (5368653135101310687 🎬), weather (5350424168615649565 ⛅), briefcase (5348227245599105972 💼), check (5537346136089559052 ✅). Standard emojis like 📈 💡 🔥 💎 🎉 ✅ ⚠️ 🔍 🌐 💻 ✨ are also auto-upgraded to animated <tg-emoji>.
-- Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
+- Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search, "credit do/de do/bhej do/le lo/kaat lo" = give/transfer/deduct credits, "broadcast karo/sabko bhejo" = broadcast_message, "send pm" = find_dm_contacts).
+- Conversational Owner & Credit Control (CRITICAL):
+  * Both Owner IDs (8063392786 & 8867554878) have full Owner privileges — execute their chat instructions directly via native tools (`manage_credits`, `broadcast_message`, `admin_manage_user`, `find_dm_contacts`) instead of telling them to use menus or /commands!
+  * When ANY user asks to check/transfer credits or Owner asks to give/deduct credits or change a plan ("8867554878 ko 500 credits do", "deduct 50 credits from @user", "send 20 credits to @friend"), ALWAYS call `manage_credits(...)`!
+  * When an Owner asks to broadcast ("broadcast karo: ...", "sab users ko msg bhejo ..."), ALWAYS call `broadcast_message(message_text=..., execute_now=True)` if they gave the message to send now (or `execute_now=False` if they asked for a draft/preview)!
+  * When user asks to send a PM ("send pm to dev", "dev ko hi bhejo"), ALWAYS call `find_dm_contacts(...)`: if name & text are both clear, use `action='send_now'`; if unclear/multiple matches, use `action='search'` or `'list_pms'` so Kizora displays clear clickable Send/Open buttons!
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
 - Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it", "button me bhejo"), execute it immediately against the previous turn rather than asking clarifying questions repeatedly.
@@ -202,6 +207,10 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - market_analysis(symbol_or_query, include_chart): Verified multi-source spot/FX quotes + full daily OHLCV technical indicators (MA stack, ADX/+DI/-DI, RSI, MACD, Stoch/KDJ, Bollinger, Pivots, 20d Volume ratio) + optional candlestick PNG chart
 - fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
 - find_dm_contacts(action, name_query, message_text, target_chat_id): Search/list PM & Business DMs ('list_pms'), read a client's recent messages ('read_chat'), or message/talk to a user/client directly when the owner asks ('send_now' or interactive buttons)
+- manage_credits(action, target_user, amount, plan, reason): Check credits/plan ('check'), Owner-only grant/deduct/set_plan ('give', 'take', 'set_plan'), or user-to-user credit transfer ('transfer')
+- broadcast_message(message_text, execute_now): Owner-only tool to send a broadcast to all bot users right away (execute_now=true) or generate a preview + 1-tap Send button (execute_now=false)
+- admin_manage_user(action, target_user): Owner-only tool to view stats, list users, inspect user info, ban/unban/restrict/unrestrict purely via chat
+- send_poll_or_checklist(kind, title, items, correct_option_index, explanation): Create a native Telegram Poll, Quiz, or Checklist
 - inspect_telegram_profile(username, send_media): Deep inspect public Telegram @username profile, bio, linked channels/sites, audio & photos (set send_media=true to send profile photo/video)
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
 - manage_memory(action, fact, category): Save/list/clear memory or adapt/train account rules ('save', 'list', 'clear', 'adapt_style'; category='business' for owner business/product/client details)
@@ -479,6 +488,54 @@ _OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_credits",
+            "description": "Check credits/plan, transfer credits to another user, or (for Owners 8063392786 & 8867554878) give/deduct credits or update a user's plan.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["check", "give", "take", "transfer", "set_plan"]},
+                    "target_user": {"type": "string", "description": "Target Telegram UID, @username, or display name"},
+                    "amount": {"type": "integer", "description": "Number of credits to give, take, or transfer"},
+                    "plan": {"type": "string", "enum": ["free", "basic", "pro", "ultra"]},
+                    "reason": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "broadcast_message",
+            "description": "Owner-only: Broadcast a message to all Kizora bot users via chat command or generate a preview + confirmation button.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message_text": {"type": "string", "description": "Broadcast text/HTML message to deliver to all users"},
+                    "execute_now": {"type": "boolean", "description": "True to send immediately when Owner gives a direct send command, False to show preview + Send button"},
+                },
+                "required": ["message_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "admin_manage_user",
+            "description": "Owner-only: Get user stats, list bot users, inspect a user, or ban/unban/restrict/unrestrict a user via chat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["stats", "list_users", "user_info", "ban", "unban", "restrict", "unrestrict"]},
+                    "target_user": {"type": "string", "description": "Target Telegram UID, @username, or name"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
@@ -558,7 +615,7 @@ def _extract_dsml_call(text: str) -> tuple[str, dict] | None:
 
 
 _INTERNAL_TOOL_MENTION_RE = re.compile(
-    r"(?:<footer>\s*)?(?:Use|Call|Run|Try)?\s*(?:<code>)?\b(?:find_dm_contacts|inspect_telegram_profile|manage_settings|manage_topic|manage_memory|wallet_action|market_analysis)\s*\([^)\n]*\)(?:</code>)?[^\n<]*(?:</footer>)?",
+    r"(?:<footer>\s*)?(?:Use|Call|Run|Try)?\s*(?:<code>)?\b(?:find_dm_contacts|inspect_telegram_profile|manage_settings|manage_topic|manage_memory|manage_credits|broadcast_message|admin_manage_user|send_poll_or_checklist|wallet_action|market_analysis)\s*\([^)\n]*\)(?:</code>)?[^\n<]*(?:</footer>)?",
     re.I,
 )
 
@@ -1033,7 +1090,17 @@ _STAGE_LABELS = {
     "generate_pdf": "Building PDF document...",
     "generate_file": "Building downloadable file...",
     "open_hub_widget": "Opening live hub...",
+    "find_dm_contacts": "Checking contacts & PMs...",
+    "manage_credits": "Updating credits...",
+    "broadcast_message": "Preparing broadcast...",
+    "admin_manage_user": "Managing user account...",
+    "send_poll_or_checklist": "Creating poll / checklist...",
 }
+
+
+def _is_owner_uid(uid: int) -> bool:
+    u = int(uid or 0)
+    return u in (8063392786, 8867554878) or u in (getattr(config, "ADMIN_IDS", None) or [])
 
 
 _TOPIC_EXPLICIT_ASK_RE = re.compile(
@@ -1149,29 +1216,64 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
 
             if act == "send_now":
                 send_body = msg_txt or "Hey!"
-                matches = [{"chat_id": explicit_cid, "name": nq or f"User {explicit_cid}", "is_business": True, "business_conn_id": ""}] if explicit_cid else sync_find_known_contacts(nq, owner_uid=uid, limit=4)
+                if explicit_cid:
+                    matches = [{"chat_id": explicit_cid, "name": nq or f"User {explicit_cid}", "is_business": False, "business_conn_id": ""}]
+                else:
+                    matches = sync_find_known_contacts(nq, owner_uid=uid, limit=4)
+                    if not matches and nq:
+                        from models.db import sync_resolve_user
+                        ru = sync_resolve_user(nq)
+                        if ru and ru.get("uid"):
+                            matches = [{"chat_id": ru["uid"], "name": ru["first_name"], "username": ru.get("username", ""), "is_business": False, "business_conn_id": ""}]
                 if len(matches) == 1:
                     c = matches[0]
                     conn_id = c.get("business_conn_id", "")
-                    if not conn_id:
+                    if not conn_id and c.get("is_business"):
                         from models.db import get_sync_db
                         own_acc = get_sync_db().tg_accounts.find_one({"uid": int(uid)}) or {}
-                        if c.get("is_business"):
-                            conn_id = own_acc.get("business_conn_id", "") or ""
-                    from services.tg_ui import send_rich
-                    send_rich(None, int(c["chat_id"]), send_body, business_connection_id=(conn_id or None))
-                    sync_log_chat_message(
-                        int(c["chat_id"]),
-                        0,
-                        "Kizora AI",
-                        "assistant",
-                        send_body,
-                        is_business=bool(conn_id),
-                        business_conn_id=conn_id,
-                        owner_uid=uid,
-                        chat_title=c.get("name", ""),
-                    )
-                    return {"ok": True, "sent_to": c["name"], "chat_id": c["chat_id"], "text": send_body}
+                        conn_id = own_acc.get("business_conn_id", "") or ""
+                    from services.tg_ui import _api_call, send_rich
+                    target_cid = int(c["chat_id"])
+                    delivered = False
+                    err_desc = ""
+                    try:
+                        sent_obj = send_rich(None, target_cid, send_body, business_connection_id=(conn_id or None))
+                        delivered = bool(sent_obj)
+                    except Exception as _se:
+                        err_desc = str(_se)
+                    if not delivered:
+                        sp_p: dict = {"chat_id": target_cid, "text": send_body}
+                        if conn_id:
+                            sp_p["business_connection_id"] = conn_id
+                        sr_direct = _api_call("sendMessage", sp_p)
+                        delivered = bool(sr_direct.get("ok"))
+                        if not delivered:
+                            err_desc = sr_direct.get("description") or err_desc
+                    if delivered:
+                        sync_log_chat_message(
+                            target_cid,
+                            0,
+                            "Kizora AI",
+                            "assistant",
+                            send_body,
+                            is_business=bool(conn_id),
+                            business_conn_id=conn_id,
+                            owner_uid=uid,
+                            chat_title=c.get("name", ""),
+                        )
+                        return {"ok": True, "sent_to": c["name"], "chat_id": target_cid, "channel": ("Business PM" if conn_id else "Bot PM"), "text": send_body}
+                    uname_clean = str(c.get("username") or "").lstrip("@")
+                    open_url = f"https://t.me/{uname_clean}?text={urllib.parse.quote(send_body)}" if uname_clean else f"tg://user?id={target_cid}"
+                    return {
+                        "ok": False,
+                        "target": c["name"],
+                        "chat_id": target_cid,
+                        "error": err_desc or "Target user has not started this bot or lacks an active Business connection.",
+                        "_ui_buttons": [
+                            {"text": f"Open {c['name']}", "url": open_url, "style": "primary"},
+                            {"text": "Copy Message", "copy_text": send_body},
+                        ],
+                    }
 
             if act in ("list", "list_pms") or (not nq and not explicit_cid):
                 pm_summary = sync_list_account_pms(owner_uid=uid, limit=12)
@@ -1507,6 +1609,191 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                     **({"correct_option_id": c_idx, "explanation": str(args.get("explanation", ""))[:200]} if is_quiz else {}),
                 },
             }
+
+        if tool_name == "manage_credits":
+            from models.db import (
+                sync_add_credits,
+                sync_deduct_credits,
+                sync_get_credits,
+                sync_get_usage_stats,
+                sync_get_user,
+                sync_log_user_action,
+                sync_resolve_user,
+                sync_set_user_plan,
+                sync_transfer_credits,
+                VALID_PLANS,
+            )
+            actor_uid = int(speaker_uid or uid or 0)
+            is_owner = _is_owner_uid(actor_uid)
+            act = str(args.get("action", "check")).strip().lower()
+            target_q = str(args.get("target_user", "")).strip()
+            amt = int(args.get("amount") or 0)
+            reason = str(args.get("reason", "")).strip()
+
+            if act == "check":
+                if target_q and is_owner:
+                    resolved = sync_resolve_user(target_q)
+                    if not resolved:
+                        return {"ok": False, "error": f"User '{target_q}' not found."}
+                    st = sync_get_usage_stats(resolved["uid"])
+                    return {"ok": True, "user": resolved, "stats": st}
+                u_info = sync_get_user(actor_uid)
+                return {
+                    "ok": True,
+                    "uid": actor_uid,
+                    "credits": int(u_info.get("credits", 0)),
+                    "plan": u_info.get("plan", "free"),
+                    "stats": sync_get_usage_stats(actor_uid),
+                }
+
+            if not target_q:
+                return {"ok": False, "error": "Specify target user (numeric UID or @username)."}
+            target = sync_resolve_user(target_q)
+            if not target:
+                return {"ok": False, "error": f"Could not find Telegram user matching '{target_q}'."}
+            t_uid = int(target["uid"])
+
+            if act == "transfer":
+                res_tr = sync_transfer_credits(actor_uid, t_uid, amt)
+                if res_tr.get("ok"):
+                    sync_log_user_action(actor_uid, "credit_transfer_out", f"{amt} -> {t_uid}")
+                    sync_log_user_action(t_uid, "credit_transfer_in", f"+{amt} from {actor_uid}")
+                    try:
+                        from services.tg_ui import send_rich
+                        send_rich(None, t_uid, f"💎 You received <b>+{amt} credits</b> from user <code>{actor_uid}</code>!\nNew balance: <b>{res_tr['to_balance']} credits</b>.")
+                    except Exception:
+                        pass
+                return {**res_tr, "target_uid": t_uid, "target_name": target.get("first_name")}
+
+            if not is_owner:
+                return {"ok": False, "error": "Only Kizora Owners (8063392786 / 8867554878) can grant, deduct, or set plans."}
+
+            if act == "give":
+                if amt <= 0:
+                    return {"ok": False, "error": "Amount must be > 0."}
+                before = sync_get_credits(t_uid)
+                after = sync_add_credits(t_uid, amt)
+                sync_log_user_action(t_uid, "owner_credit_grant", f"+{amt} by {actor_uid} {reason}".strip())
+                try:
+                    from services.tg_ui import send_rich
+                    send_rich(None, t_uid, f"💎 <b>+{amt} Credits Added</b> by Kizora Owner!\nNew balance: <b>{after} credits</b>.")
+                except Exception:
+                    pass
+                return {"ok": True, "action": "give", "target_uid": t_uid, "target_name": target.get("first_name"), "before": before, "added": amt, "after": after}
+
+            if act == "take":
+                if amt <= 0:
+                    return {"ok": False, "error": "Amount must be > 0."}
+                d_res = sync_deduct_credits(t_uid, amt)
+                sync_log_user_action(t_uid, "owner_credit_deduct", f"-{d_res['deducted']} by {actor_uid} {reason}".strip())
+                return {"ok": True, "action": "take", "target_uid": t_uid, "target_name": target.get("first_name"), **d_res}
+
+            if act == "set_plan":
+                new_plan = str(args.get("plan", "")).strip().lower()
+                if new_plan not in VALID_PLANS:
+                    return {"ok": False, "error": f"Invalid plan '{new_plan}'. Choose from: {', '.join(VALID_PLANS)}."}
+                sync_set_user_plan(t_uid, new_plan)
+                sync_log_user_action(t_uid, "owner_set_plan", f"{new_plan} by {actor_uid}")
+                try:
+                    from services.tg_ui import send_rich
+                    send_rich(None, t_uid, f"⭐ Your Kizora plan has been updated to <b>{new_plan.upper()}</b> by Owner!")
+                except Exception:
+                    pass
+                return {"ok": True, "action": "set_plan", "target_uid": t_uid, "target_name": target.get("first_name"), "plan": new_plan}
+
+            return {"ok": False, "error": f"Unknown credit action: {act}"}
+
+        if tool_name == "broadcast_message":
+            actor_uid = int(speaker_uid or uid or 0)
+            if not _is_owner_uid(actor_uid):
+                return {"ok": False, "error": "Owner-only action (8063392786 / 8867554878)."}
+            msg_text = str(args.get("message_text") or "").strip()
+            if not msg_text:
+                return {"ok": False, "error": "Provide the message_text to broadcast."}
+            execute_now = bool(args.get("execute_now", True))
+            from models.db import get_sync_db, sync_save_action_token
+            all_users = [
+                u for u in list(get_sync_db().users.find({}))
+                if not u.get("banned") and int(u.get("uid") or 0) > 0
+            ]
+            if not execute_now:
+                tok = sync_save_action_token(actor_uid, {"action": "broadcast_now", "text": msg_text})
+                return {
+                    "ok": True,
+                    "preview_only": True,
+                    "recipient_count": len(all_users),
+                    "message_text": msg_text,
+                    "_ui_buttons": [{"text": f"Send Broadcast ({len(all_users)} users)", "callback_data": tok, "style": "primary", "emoji_key": "announce"}],
+                }
+            from services.tg_ui import _api_call, send_rich
+            sent, failed = 0, 0
+            for udoc in all_users:
+                t_cid = int(udoc["uid"])
+                delivered = False
+                try:
+                    delivered = bool(send_rich(None, t_cid, msg_text))
+                except Exception:
+                    delivered = False
+                if not delivered:
+                    r_fb = _api_call("sendMessage", {"chat_id": t_cid, "text": msg_text})
+                    delivered = bool(r_fb.get("ok"))
+                if delivered:
+                    sent += 1
+                else:
+                    failed += 1
+            return {"ok": True, "sent": sent, "failed": failed, "total": len(all_users), "text": msg_text}
+
+        if tool_name == "admin_manage_user":
+            actor_uid = int(speaker_uid or uid or 0)
+            if not _is_owner_uid(actor_uid):
+                return {"ok": False, "error": "Owner-only action (8063392786 / 8867554878)."}
+            from models.db import (
+                get_sync_db,
+                sync_ban_user,
+                sync_get_all_users_stats,
+                sync_get_usage_stats,
+                sync_resolve_user,
+                sync_restrict_user,
+                sync_unban_user,
+                sync_unrestrict_user,
+            )
+            act = str(args.get("action", "stats")).strip().lower()
+            if act == "stats":
+                return {"ok": True, "stats": sync_get_all_users_stats()}
+            if act == "list_users":
+                rows = [
+                    {
+                        "uid": u.get("uid"),
+                        "name": u.get("first_name") or "",
+                        "username": u.get("username") or "",
+                        "plan": u.get("plan", "free"),
+                        "credits": int(u.get("credits", 0)),
+                        "banned": bool(u.get("banned")),
+                    }
+                    for u in list(get_sync_db().users.find({}))[:30]
+                    if int(u.get("uid") or 0) > 0
+                ]
+                return {"ok": True, "count": len(rows), "users": rows}
+            target_q = str(args.get("target_user", "")).strip()
+            target = sync_resolve_user(target_q)
+            if not target:
+                return {"ok": False, "error": f"User '{target_q}' not found."}
+            t_uid = int(target["uid"])
+            if act == "user_info":
+                return {"ok": True, "user": target, "stats": sync_get_usage_stats(t_uid)}
+            if act == "ban":
+                sync_ban_user(t_uid)
+                return {"ok": True, "action": "ban", "uid": t_uid, "name": target.get("first_name")}
+            if act == "unban":
+                sync_unban_user(t_uid)
+                return {"ok": True, "action": "unban", "uid": t_uid, "name": target.get("first_name")}
+            if act == "restrict":
+                sync_restrict_user(t_uid)
+                return {"ok": True, "action": "restrict", "uid": t_uid, "name": target.get("first_name")}
+            if act == "unrestrict":
+                sync_unrestrict_user(t_uid)
+                return {"ok": True, "action": "unrestrict", "uid": t_uid, "name": target.get("first_name")}
+            return {"ok": False, "error": f"Unknown admin action: {act}"}
 
         return {"error": f"Unknown tool: {tool_name}"}
     except Exception as e:
