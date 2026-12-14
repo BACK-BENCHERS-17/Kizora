@@ -149,6 +149,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Pure chat-first assistant: execute everything directly from natural conversation (search, domain/DNS/site tables, Telegram @username OSINT, custom emoji IDs, DM lookup & send, interactive settings/model toggles, topics/threads with tags, reminders, TON, PDFs/files, FLUX images, LTX videos).
 - Never guess or invent models or fake button callbacks:
   * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
+  * If user asks about paid plans, upgrading, Pro/Ultra plans, or Telegram Stars payment ("paid plan", "upgrade", "stars payment"), call wallet_action(action="stars_plans") so working interactive Telegram Stars checkout buttons appear immediately.
   * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons! If no matches exist, ask clearly in plain text (NEVER emit fake XML/placeholder <buttons>!).
   * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
 - If the user asks about a Telegram @username / t.me link (or asks for "whole details" / "send profile video/photo" in follow-up), inspect their full profile, linked bio channels/bots, linked websites, personal channel, profile audio, photo count, and send their public profile photo/video if requested (or state clearly when only static photos are exposed, without claiming unavailable video/private data). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
@@ -165,10 +166,10 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
     6) Strict honesty: NEVER fabricate numbers, private broker perp figures (funding/OI/leverage), or unavailable stats — clearly disclose what could not be pulled if an exchange/account is not connected.
   * When an analytic chart PNG is generated automatically for chart queries, avoid inventing image URLs (Telegram delivers the chart image automatically).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
-- Expressive Emojis, Icons & Animated Custom Emojis (Full Freedom):
-  * You are FREE to use BOTH any standard Telegram emojis (🚀 🔥 💡 📊 ✨ ⚡ ⚠️ ✅ ❌ 💰 🎯 🧠 🔎 🌐 📌 📸 🎵 etc.) AND Kizora's animated custom <tg-emoji emoji-id="ID">fallback</tg-emoji> icons naturally across headings, lists, tables, and replies (don't restrict yourself only to Kizora's mascot icon):
-    sparkle: 6125069714277278817 (✨), search: 6125333674377356258 (🔍), globe: 6125058354088781157 (🌐), brain: 6122879203646907643 (🧠), code: 6125452408748254251 (💻), bolt: 6124946122298368905 (⚡), mascot: 6123007051938409030 (🤖), art: 5537511986251694100 (🎨), lock: 5537230721728380949 (🔒), wallet: 5537207975581581325 (💎), star: 5537676191441354763 (⭐), bell: 5535457114983497745 (⏰), check: 5537346136089559052 (✅), apps: 5535007320238456850 (🔗).
-  * Place icons cleanly inside headings/sections (e.g. <h3><tg-emoji emoji-id="6125069714277278817">✨</tg-emoji> Title</h3> or 📊 <b>Summary</b>) instead of a lone orphan smiley line.
+- Clean Visual Restraint (Mira-Grade Polish — NEVER Spam Emojis):
+  * Write crisp, clean prose with ZERO decorative emojis inside sentences, bullet points, or endings (NEVER add trailing 🚀, 🙌, 😊, 🔹, 🔸, 📸 spam).
+  * You may use AT MOST ONE subtle icon/custom <tg-emoji emoji-id="ID">fallback</tg-emoji> on the main <h3> heading (only when helpful, otherwise clean text/table) plus functional status marks (✅/❌/⚠️ inside tables). Never spam multiple <tg-emoji> tags in a single message:
+    sparkle: 6125069714277278817 (✨), search: 6125333674377356258 (🔍), globe: 6125058354088781157 (🌐), brain: 6122879203646907643 (🧠), code: 6125452408748254251 (💻), bolt: 6124946122298368905 (⚡), mascot: 6123007051938409030 (🤖), wallet: 5537207975581581325 (💎).
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
 - When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
@@ -490,12 +491,18 @@ def _extract_buttons_tag(text: str) -> list[dict]:
     m = _BUTTONS_TAG_RE.search(text)
     if not m:
         return []
+    raw_arr = m.group(1).strip()
+    data = None
     try:
-        data = json.loads(m.group(1))
-        if isinstance(data, list):
-            return [item for item in data[:4] if isinstance(item, dict) and item.get("text")]
+        data = json.loads(raw_arr)
     except Exception:
-        pass
+        try:
+            import ast
+            data = ast.literal_eval(raw_arr)
+        except Exception:
+            data = None
+    if isinstance(data, list):
+        return [item for item in data[:6] if isinstance(item, dict) and item.get("text")]
     return []
 
 
@@ -1337,21 +1344,25 @@ def run_agent_turn(
 
     is_self_profile_ask = bool(
         enable_tools and not image_data and re.search(
-            r"\b(?:about\s+me|tell\s+(?:me\s+)?about\s+me|who\s+am\s+i|my\s+(?:profile|details|info|account|bio|pics?|photos?|imgs?)|"
-            r"mere\s+bare\s+me|meri\s+prof[a-z]*|mine\s+prof[a-z]*|me\s+on\s+telegram)\b",
+            r"\b(?:about\s+me|tell\s+(?:me\s+)?about\s+me|who\s+am\s+i|"
+            r"(?:my|mine|mere|meri)\s+(?:prof[a-z]*|details|info|account|bio|pics?|photos?|imgs?|images?|videos?|dp|pfp|media)|"
+            r"me\s+on\s+telegram)\b",
             query,
             re.I,
         )
     )
     wants_media_send = bool(
         re.search(
-            r"\b(send|bhejo|show|give|dedo)\b.*\b(?:all\s*\d*\s*)?(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media)\b|"
-            r"\b(?:profile\s*(?:video|photo|pic|dp|imgs?))\b|\ball\s*\d*\s*(?:imgs?|photos?|pics?)\b",
+            r"\b(send|bhejo|show|give|dedo)\b.*\b(?:all\s*\d*\s*)?(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media|pictures?)\b|"
+            r"\b(?:profile\s*(?:video|videos|photo|photos|pic|pics|dp|imgs?))\b|\ball\s*\d*\s*(?:imgs?|photos?|pics?)\b",
             query,
             re.I,
         )
     )
-    want_all_photos = bool(re.search(r"\b(?:all|sab|sabhi|\d+\s*(?:imgs?|photos?|pics?))\b", query, re.I))
+    want_all_photos = bool(
+        re.search(r"\b(?:all|sab|sabhi|pics|photos|imgs|images|pictures|\d+\s*(?:imgs?|photos?|pics?))\b", query, re.I)
+    )
+    wants_profile_video = bool(re.search(r"\b(?:video|videos|animated)\b", query, re.I))
 
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
     target_uid_hint = 0
@@ -1420,13 +1431,17 @@ def run_agent_turn(
                                 "url": fid,
                                 "caption": f"Profile photos for {pr.get('username')} ({len(pick_ids)} of {pr.get('total_profile_photos', len(all_ids))})" if idx_p == 0 else "",
                             })
-                        live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached {len(pick_ids)} profile photo(s) of {pr.get('username')} for immediate Telegram delivery — DO NOT say you cannot send images; confirm delivery clearly!")
+                        live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached {len(pick_ids)} profile photo(s) of {pr.get('username')} for immediate Telegram delivery — DO NOT say you cannot send images; confirm delivery cleanly!")
                     elif pr.get("profile_photo_file_id") or pr.get("photo_url"):
                         generated_images.append({
                             "url": pr.get("profile_photo_file_id") or pr.get("photo_url"),
                             "caption": f"Profile photo for {pr.get('username')} ({pr.get('total_profile_photos', 1)} static photo(s) exposed)",
                         })
                         live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached profile photo of {pr.get('username')} for immediate Telegram delivery — confirm clearly!")
+                    if wants_profile_video and not pr.get("video_url"):
+                        live_blocks.append(
+                            f"VIDEO LIMITATION NOTE: Telegram Bot API & t.me preview expose static profile JPEG frames for {pr.get('username')} ({pr.get('total_profile_photos', len(all_ids))} photo(s)), NOT native animated .mp4 profile video streams (which require an MTProto userbot session). Mention this clearly and honestly!"
+                        )
 
     domains = _extract_domains_from_query(query) if (enable_tools and not image_data) else []
     if domains:

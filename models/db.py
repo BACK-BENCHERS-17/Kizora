@@ -1298,3 +1298,22 @@ def sync_claim_webhook_update(update_id: int) -> bool:
         return True
     except Exception:
         return True
+
+
+def sync_was_recent_bot_message(chat_id: int, quoted_text: str, is_business: bool | None = None, limit: int = 30) -> bool:
+    """Return True if quoted_text matches a recent Kizora AI assistant message in chat_logs."""
+    clean_q = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", quoted_text or "")).strip().lower()
+    if len(clean_q) < 4 or not chat_id:
+        return False
+    probe = clean_q[:60]
+    try:
+        rows = sync_get_recent_chat_context(int(chat_id), thread_id=0, limit=limit, is_business=is_business)
+        for row in reversed(rows):
+            if row.get("role") != "assistant":
+                continue
+            cand = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(row.get("text") or ""))).strip().lower()
+            if cand and (probe in cand or cand[:60] in clean_q):
+                return True
+    except Exception:
+        pass
+    return False

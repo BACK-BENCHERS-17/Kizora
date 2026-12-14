@@ -909,8 +909,64 @@ def test_thinking_in_place_edit_and_market_technicals():
     methods = [m for m, _ in calls]
     assert methods[0] == "sendRichMessageDraft"
     assert "<tg-thinking>" in calls[0][1]["rich_message"]["html"]
+    # No half-chopped plain_preview ('▌') should be emitted in draft before full rich answer
+    assert not any("▌" in str(p.get("rich_message", {}).get("html", "")) for _, p in calls)
     assert methods[-1] == "sendRichMessage"
     assert "Technical Read on GRAM" in calls[-1][1]["rich_message"]["html"]
+
+    # Plural "Send mine pics" must resolve self-profile AND deliver all profile photos (not just 1)
+    mock_prof = {
+        "username": "@xorib", "display_name": "KHUSHI", "bio": "", "has_photo": True,
+        "total_profile_photos": 3, "profile_photo_file_id": "fid_1",
+        "profile_photo_file_ids": ["fid_1", "fid_2", "fid_3"], "video_url": "",
+    }
+    with patch("services.ai_router.inspect_telegram_profile", return_value=mock_prof), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>Your Profile Photos</h3><p>Sent all 3 photos.</p>"}, "Kizora Pro")):
+        from services.ai_router import run_agent_turn
+        res_pics = run_agent_turn("Send mine pics", uid=8867, first_name="KHUSHI", username="xorib", chat_id=8867)
+    assert len(res_pics["images"]) == 3
+
+    # Generated button validation: fake callback_data becomes working kact_ token; bare URL normalized
+    from services.tg_ui import buttons_from_tool_specs
+    kb = buttons_from_tool_specs([
+        {"text": "Show Technicals", "callback_data": "kizora_invented_cb", "style": "primary"},
+        {"text": "Open Channel", "url": "t.me/kizoraai"},
+    ], uid=8867)
+    row0 = kb["inline_keyboard"][0]
+    assert row0[0]["callback_data"].startswith("kact_")
+    assert row0[1]["url"] == "https://t.me/kizoraai"
+
+    # Reply-based addressing without typing "kizora" (sender_business_bot + DB assistant log match)
+    import bot as bot_mod
+    from types import SimpleNamespace
+    bot_id, _ = (9111598464, "kizoraai")
+    with patch.object(bot_mod, "_get_bot_identity", return_value=(bot_id, "kizoraai")):
+        biz_reply_msg = SimpleNamespace(
+            chat=SimpleNamespace(id=5566),
+            reply_to_message=SimpleNamespace(
+                from_user=SimpleNamespace(id=8063),
+                sender_business_bot=SimpleNamespace(id=bot_id),
+                text="Here is the chart",
+            ),
+        )
+        assert bot_mod._is_kizora_addressed(biz_reply_msg, "aur details do") is True
+
+        db_mod.sync_log_chat_message(5567, 0, "Kizora AI", "assistant", "<b>TON Spot Price: $0.77</b>", is_business=True)
+        hist_reply_msg = SimpleNamespace(
+            chat=SimpleNamespace(id=5567),
+            reply_to_message=SimpleNamespace(from_user=SimpleNamespace(id=8063), text="TON Spot Price: $0.77"),
+        )
+        assert bot_mod._is_kizora_addressed(hist_reply_msg, "target kya hai") is True
+
+    # Universal Stars invoice dispatch (works in Bot PM + Business PM via create_invoice_link)
+    with patch.object(bot_mod.bot, "create_invoice_link", return_value="https://t.me/$fake_stars_link"), \
+         patch.object(bot_mod.bot, "send_invoice", return_value=True):
+        ok_dm, _ = bot_mod._dispatch_stars_invoice(8867, 8867, "plan_pro")
+        assert ok_dm is True
+        sent_biz = []
+        with patch("bot.send_rich", side_effect=lambda *a, **kw: sent_biz.append(kw)):
+            ok_biz, inv_u = bot_mod._dispatch_stars_invoice(5566, 8867, "plan_pro", business_connection_id="bconn_1")
+        assert ok_biz is True and inv_u == "https://t.me/$fake_stars_link" and len(sent_biz) == 1
 
     grp_calls = []
     with patch("services.tg_ui._api_call", side_effect=lambda m, p: grp_calls.append((m, dict(p))) or {"ok": True, "result": {"message_id": 902}}):
@@ -925,7 +981,6 @@ def test_thinking_in_place_edit_and_market_technicals():
     assert "Group Read" in grp_calls[-1][1]["rich_message"]["html"]
 
     # Account PM counting & username UID resolution + follow-up profile inspection
-    import models.db as db_mod
     db_mod.sync_save_tg_account(9901, username="DevTestUser", first_name="Dev", business_conn_id="bconn_9901")
     db_mod.sync_log_chat_message(7711, 7711, "Alice", "user", "hey", is_business=True, business_conn_id="bconn_9901")
     assert db_mod.sync_lookup_uid_by_username("@devtestuser") == 9901

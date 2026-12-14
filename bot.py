@@ -49,7 +49,7 @@ from models.db import (
     sync_log_group_message, sync_get_group_messages, sync_save_tg_account, sync_get_tg_account, sync_update_tg_account,
     sync_get_business_owner, sync_get_business_chat_mode, sync_set_business_chat_mode,
     sync_log_chat_message, sync_get_recent_chat_context, sync_get_action_token,
-    sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
+    sync_was_recent_bot_message, sync_set_pending, sync_peek_pending, sync_pop_pending, sync_get_user_bundle,
     sync_get_fsub_channels, sync_add_fsub_channel, sync_remove_fsub_channel,
     sync_fsub_enabled, sync_set_fsub_enabled,
     sync_get_welcome_video, sync_set_welcome_video,
@@ -762,12 +762,68 @@ def main_menu_markup(uid: int) -> dict:
     priv = is_private_mode(uid)
     rows = [
         [btn("✨ Live Hub", callback_data="kizora_widget", style="primary"), btn("⚡ AI Mode", callback_data="kizora_models")],
-        [btn(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None), btn("💎 Wallet", callback_data="kizora_wallet")],
-        [btn("🗑 New Chat", callback_data="menu_newchat")],
+        [btn("⭐ Plans / Stars", callback_data="kizora_stars", style="primary"), btn("💎 Wallet", callback_data="kizora_wallet")],
+        [btn(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None), btn("🗑 New Chat", callback_data="menu_newchat")],
     ]
     if is_admin(uid):
         rows.append([btn("⚙️ Admin", callback_data="menu_admin", style="danger")])
     return rows_markup(rows)
+
+
+def _stars_store_markup(include_back: bool = True) -> dict:
+    rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} XTR", callback_data=f"star_buy_{pid}", style="primary" if pid == "plan_pro" else None)] for pid, prod in STAR_PRODUCTS.items()]
+    if include_back:
+        rows.append([btn("◀️ Back", callback_data="menu_back")])
+    return rows_markup(rows)
+
+
+def _dispatch_stars_invoice(chat_id: int, uid: int, pid: str, business_connection_id: str = None, message_thread_id: int = None) -> tuple[bool, str]:
+    prod = STAR_PRODUCTS.get(pid)
+    if not prod:
+        return False, "Unknown plan or product."
+    inv_url = ""
+    try:
+        inv_url = bot.create_invoice_link(
+            title=prod["title"],
+            description=f"Instant activation for {prod['title']} in Kizora AI",
+            payload=pid,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=prod["title"], amount=prod["stars"])],
+        )
+    except Exception:
+        inv_url = ""
+
+    sent_direct = False
+    if not business_connection_id and int(chat_id or 0) == int(uid or 0):
+        try:
+            bot.send_invoice(
+                chat_id=chat_id,
+                title=prod["title"],
+                description=f"Instant activation for {prod['title']} in Kizora AI",
+                invoice_payload=pid,
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=prod["title"], amount=prod["stars"])],
+            )
+            sent_direct = True
+        except Exception:
+            sent_direct = False
+
+    if not sent_direct and inv_url:
+        kb = rows_markup([[btn(f"⭐ Pay {prod['stars']} Stars Now", url=inv_url, style="primary")]])
+        send_rich(
+            bot,
+            chat_id,
+            f"<h3>⭐ {prod['title']}</h3>\n<p>Tap below to pay <b>{prod['stars']} Telegram Stars</b> cleanly inside Telegram:</p>",
+            reply_markup=kb,
+            business_connection_id=business_connection_id,
+            message_thread_id=message_thread_id,
+        )
+        return True, inv_url
+    if sent_direct:
+        return True, inv_url
+    return False, "Could not create Telegram Stars invoice right now. Please try in Bot DM (@KizoraAi)."
 @bot.callback_query_handler(func=lambda c: True)
 def handle_callback(call):
     uid  = call.from_user.id
@@ -992,27 +1048,52 @@ def handle_callback(call):
                 answer("Empty action")
                 return
             answer("Working on it...")
-            tid = getattr(call.message, "message_thread_id", None) or 0
+            msg_obj = call.message
+            cid_target = msg_obj.chat.id if msg_obj else uid
+            tid = (getattr(msg_obj, "message_thread_id", None) or 0) if msg_obj else 0
+            conn_id = getattr(msg_obj, "business_connection_id", None) if msg_obj else None
             b = sync_get_user_bundle(uid, thread_id=tid)
+            is_biz = bool(conn_id)
+            hist = b["chat_history"] if (not is_biz and not b["private_mode"]) else []
+            if is_biz:
+                dm_logs = sync_get_recent_chat_context(cid_target, thread_id=tid, limit=12, is_business=True)
+                hist = [{"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")} for r in dm_logs if r.get("text")]
+            theme = pick_question_theme(p_txt)
+            card = AnimatedThinkingCard(
+                bot,
+                cid_target,
+                reply_to=(msg_obj.message_id if msg_obj else None),
+                business_connection_id=conn_id,
+                message_thread_id=tid or None,
+                icon_key=theme["icon_key"],
+                enabled=should_show_thinking(p_txt),
+            )
+            if should_show_thinking(p_txt):
+                card.start(theme["stage"], icon_key=theme["icon_key"])
             res = run_agent_turn(
                 query=p_txt,
                 uid=uid,
                 first_name=_safe_display_name(call.from_user, "User"),
                 username=call.from_user.username or "None",
-                history=[] if b["private_mode"] else b["chat_history"],
+                history=hist,
                 model_key=b["ai_model"] if b["ai_model"].startswith("auto:") else "auto:smart",
                 persona=b["persona"],
-                chat_id=call.message.chat.id,
-                private_mode_override=b["private_mode"],
+                chat_id=cid_target,
+                on_status=(card.update if should_show_thinking(p_txt) else None),
+                private_mode_override=False if is_biz else b["private_mode"],
                 message_thread_id=tid or None,
+                business_chat_only=is_biz,
             )
             r_html = res.get("response", "")
             if r_html:
                 from services.tg_ui import strip_leading_emojis
                 r_html = strip_leading_emojis(r_html)
                 r_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=uid)
-                send_rich(bot, call.message.chat.id, r_html, reply_markup=r_kb, message_thread_id=tid or None)
-                _send_generated_media(call.message.chat.id, res, thread_id=tid)
+                card.stream_finish(r_html, reply_markup=r_kb, effect_key=res.get("effect"))
+                sync_log_chat_message(cid_target, 0, "Kizora AI", "assistant", r_html, thread_id=tid, is_business=is_biz, business_conn_id=conn_id or "")
+                _send_generated_media(cid_target, res, thread_id=tid, business_connection_id=conn_id)
+            else:
+                card.stream_finish("Couldn't complete that action right now. Please try again.")
             return
 
     if d in ("kizora_memory", "mira_memory"):
@@ -1124,35 +1205,35 @@ def handle_callback(call):
 
     if d in ("kizora_stars", "mira_stars"):
         answer()
-        rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}", style="primary")] for pid, prod in STAR_PRODUCTS.items()]
-        rows.append([btn("Back", callback_data="menu_back")])
+        plan = sync_get_user(uid).get("plan", "free")
         edit_rich(
             bot,
             call.message.chat.id,
             call.message.message_id,
-            f"{pe('star')} <h3>Kizora Stars Store</h3>\n\n<p>Upgrade instantly using Telegram Stars (XTR):</p>",
-            rows_markup(rows),
+            f"{pe('star')} <h3>Kizora Plans &amp; Stars Store</h3>\n"
+            f"<p>Current Plan: <b>{plan.upper()}</b> · Instant activation via Telegram Stars (XTR):</p>\n"
+            f"{_build_plans_text(plan)}",
+            _stars_store_markup(include_back=True),
         )
         return
 
-    if d.startswith("star_buy_"):
-        pid = d[len("star_buy_"):]
-        prod = STAR_PRODUCTS.get(pid)
-        if not prod:
-            answer("Unknown item"); return
-        answer("Opening Telegram Stars invoice...")
-        try:
-            bot.send_invoice(
-                chat_id=call.message.chat.id,
-                title=prod["title"],
-                description=f"Instant activation for {prod['title']} in Kizora Mira",
-                invoice_payload=pid,
-                provider_token="",
-                currency="XTR",
-                prices=[LabeledPrice(label=prod["title"], amount=prod["stars"])],
-            )
-        except Exception as e:
-            bot.send_message(call.message.chat.id, f"Stars invoice error: {e}")
+    if d.startswith(("star_buy_", "buy_")):
+        pid = d[len("star_buy_"):] if d.startswith("star_buy_") else d[len("buy_"):]
+        if pid not in STAR_PRODUCTS:
+            answer("Unknown item")
+            return
+        answer("Opening Telegram Stars payment...")
+        conn_id = getattr(call.message, "business_connection_id", None) if call.message else None
+        tid = (getattr(call.message, "message_thread_id", None) or None) if call.message else None
+        ok, err_or_url = _dispatch_stars_invoice(
+            call.message.chat.id if call.message else uid,
+            uid,
+            pid,
+            business_connection_id=conn_id,
+            message_thread_id=tid,
+        )
+        if not ok:
+            send_rich(bot, call.message.chat.id if call.message else uid, err_or_url, business_connection_id=conn_id, message_thread_id=tid)
         return
 
     if d in ("model_fast", "model_slow"):
@@ -1180,11 +1261,14 @@ def handle_callback(call):
 
     elif d == "menu_sub":
         answer()
-        plan = sync_get_user(uid).get("plan","free")
-        kb = InlineKeyboardMarkup()
-        kb.row(InlineKeyboardButton(t("btn.upgrade", lang), url="https://t.me/BotXCore"))
-        kb.row(InlineKeyboardButton(t("btn.back",    lang), callback_data="menu_back"))
-        edit(_build_plans_text(plan), kb)
+        plan = sync_get_user(uid).get("plan", "free")
+        edit_rich(
+            bot,
+            call.message.chat.id,
+            call.message.message_id,
+            _build_plans_text(plan),
+            _stars_store_markup(include_back=True),
+        )
 
     elif d == "menu_help":
         answer()
@@ -1570,7 +1654,45 @@ def handle_callback(call):
         )
 
     else:
-        answer()
+        # Execute any unmapped or legacy button cleanly using its button label if present
+        btn_label = ""
+        rm = getattr(call.message, "reply_markup", None) if call.message else None
+        if rm:
+            kb_rows = rm.get("inline_keyboard", []) if isinstance(rm, dict) else getattr(rm, "keyboard", [])
+            for row in (kb_rows or []):
+                for item in (row or []):
+                    item_cb = item.get("callback_data") if isinstance(item, dict) else getattr(item, "callback_data", None)
+                    item_txt = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+                    if item_cb == d and item_txt:
+                        btn_label = str(item_txt).strip()
+                        break
+                if btn_label:
+                    break
+        if btn_label and call.message:
+            answer(f"Running: {btn_label[:30]}")
+            conn_id = getattr(call.message, "business_connection_id", None)
+            tid = getattr(call.message, "message_thread_id", None) or 0
+            b = sync_get_user_bundle(uid, thread_id=tid)
+            res = run_agent_turn(
+                query=btn_label,
+                uid=uid,
+                first_name=_safe_display_name(call.from_user, "User"),
+                username=call.from_user.username or "None",
+                history=b["chat_history"] if (not conn_id and not b["private_mode"]) else [],
+                model_key=b["ai_model"] if b["ai_model"].startswith("auto:") else "auto:smart",
+                persona=b["persona"],
+                chat_id=call.message.chat.id,
+                private_mode_override=False if conn_id else b["private_mode"],
+                message_thread_id=tid or None,
+                business_chat_only=bool(conn_id),
+            )
+            r_html = res.get("response", "")
+            if r_html:
+                from services.tg_ui import strip_leading_emojis
+                r_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=uid)
+                send_rich(bot, call.message.chat.id, strip_leading_emojis(r_html), reply_markup=r_kb, business_connection_id=conn_id, message_thread_id=tid or None)
+        else:
+            answer("Action refreshed — send your message to continue.")
 
 def back_markup(dest="menu_back", lang="en") -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup()
@@ -2329,7 +2451,7 @@ def _get_bot_identity() -> tuple[int, str]:
 
 
 def _is_kizora_addressed(msg, text: str) -> bool:
-    """Return True only when Kizora is called by name, @username, or direct reply."""
+    """Return True when Kizora is called by name, @username, or user replies to ANY Kizora message."""
     bot_id, bot_uname = _get_bot_identity()
     tl = (text or "").lower()
     if re.search(r"\bkizora(?:ai|bot)?\b", tl):
@@ -2337,9 +2459,20 @@ def _is_kizora_addressed(msg, text: str) -> bool:
     if bot_uname and f"@{bot_uname}" in tl:
         return True
     rep = getattr(msg, "reply_to_message", None)
-    rep_from = getattr(getattr(rep, "from_user", None), "id", None)
-    if bot_id and rep_from == bot_id:
-        return True
+    if rep:
+        rep_from = getattr(getattr(rep, "from_user", None), "id", None)
+        if bot_id and rep_from == bot_id:
+            return True
+        via_bot = getattr(rep, "via_bot", None)
+        if bot_id and via_bot and getattr(via_bot, "id", None) == bot_id:
+            return True
+        biz_bot = getattr(rep, "sender_business_bot", None)
+        if bot_id and biz_bot and getattr(biz_bot, "id", None) == bot_id:
+            return True
+        r_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
+        chat_id = getattr(getattr(msg, "chat", None), "id", 0)
+        if r_txt and chat_id and sync_was_recent_bot_message(chat_id, r_txt):
+            return True
     return False
 
 
@@ -2426,6 +2559,14 @@ if hasattr(bot, "business_message_handler"):
                     sync_set_business_chat_mode(msg.chat.id, mode="private")
                     send_rich(bot, owner_uid, "<b>Business PM Mode:</b> <code>private</code> (responses sent quietly to your Bot DM).", effect_key="like")
                     return
+                if re.search(r"\b(auto\s*reply\s*on|har\s*msg\s*pe\s*reply)\b", low):
+                    sync_set_business_chat_mode(msg.chat.id, auto_reply=True)
+                    send_rich(bot, msg.chat.id, "Auto-reply enabled for this Business PM — no need to type <code>kizora</code> each time.", reply_to=msg.message_id, business_connection_id=conn_id, message_thread_id=thread_id or None)
+                    return
+                if re.search(r"\b(auto\s*reply\s*off|mention\s*only)\b", low):
+                    sync_set_business_chat_mode(msg.chat.id, auto_reply=False)
+                    send_rich(bot, msg.chat.id, "Auto-reply paused — mention <code>kizora</code> or reply to any of my messages to talk.", reply_to=msg.message_id, business_connection_id=conn_id, message_thread_id=thread_id or None)
+                    return
 
             # In Business PM, stay silent unless addressed, reply command, or chat auto-reply enabled
             dm_command = bool(re.search(r"\b(reply\s+(?:his|her|their|all|these|this)\s+msgs?)\b", raw_text, re.I))
@@ -2503,52 +2644,30 @@ if hasattr(bot, "business_message_handler"):
 @bot.message_handler(commands=["sub"])
 def cmd_sub(msg):
     uid  = msg.from_user.id
-    lang = ulang(uid)
-    plan = sync_get_user(uid).get("plan","free")
-    kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton(" Upgrade Now", url="https://t.me/BotXCore"))
-    kb.row(InlineKeyboardButton("Back", callback_data="menu_back"))
-    bot.reply_to(msg, _build_plans_text(plan), reply_markup=kb, parse_mode="HTML")
+    plan = sync_get_user(uid).get("plan", "free")
+    thread_id = getattr(msg, "message_thread_id", None) or None
+    send_rich(
+        bot,
+        msg.chat.id,
+        _build_plans_text(plan),
+        reply_to=msg.message_id,
+        reply_markup=_stars_store_markup(include_back=False),
+        message_thread_id=thread_id,
+    )
+
 
 def _build_plans_text(current_plan: str) -> str:
-    def _check(plan): return "  You" if plan == current_plan else ""
+    def _check(plan): return " (Active)" if plan == current_plan else ""
     return (
-        "\n"
-        "        ᴜʙᴄʀɪᴘᴛɪᴏɴ ᴘʟᴀɴ\n"
-        "\n\n"
-
-        f" <b>Free</b>{_check('free')}\n"
-        "    Downloads   5/day\n"
-        "   ⏱ Cooldown   5 min\n"
-        "    PM/month   150\n"
-        "    Images/day  2\n\n"
-
-        f" <b>Basic</b>{_check('basic')}\n"
-        "    Downloads   15/day\n"
-        "   ⏱ Cooldown   2 min\n"
-        "    PM/month   300\n"
-        "    Images/day  5\n\n"
-
-        f" <b>Pro</b>{_check('pro')}\n"
-        "    Downloads   30/day\n"
-        "   ⏱ Cooldown   1 min\n"
-        "    PM/month   1000\n"
-        "    Images/day  20\n\n"
-
-        f" <b>Ultra</b>{_check('ultra')}\n"
-        "    Downloads   100/day\n"
-        "   ⏱ Cooldown   10 sec\n"
-        "    PM/month   5000\n"
-        "    Images/day  50\n\n"
-
-        f" <b>Ultra Pro</b>{_check('ultra_pro')}\n"
-        "    Downloads   ∞ Unlimited\n"
-        "   ⏱ Cooldown   None\n"
-        "    PM/month   ∞ Unlimited\n"
-        "    Images/day  ∞ Unlimited\n\n"
-
-        "\n"
-        "Contact @BotXCore to upgrade."
+        f"<h3>⭐ Kizora Plans &amp; Stars Upgrade</h3>\n"
+        f"<table bordered striped>\n"
+        f"<tr><th>Plan</th><th>PM/mo</th><th>Imgs/day</th><th>Price</th></tr>\n"
+        f"<tr><td><b>Free{_check('free')}</b></td><td>150</td><td>2</td><td>0 ⭐</td></tr>\n"
+        f"<tr><td><b>Basic{_check('basic')}</b></td><td>300</td><td>5</td><td>50 ⭐</td></tr>\n"
+        f"<tr><td><b>Pro{_check('pro')}</b></td><td>1000</td><td>20</td><td>150 ⭐</td></tr>\n"
+        f"<tr><td><b>Ultra{_check('ultra')}</b></td><td>5000</td><td>50</td><td>350 ⭐</td></tr>\n"
+        f"</table>\n"
+        f"<footer>Tap any plan button below to pay directly with Telegram Stars (XTR).</footer>"
     )
 
 @bot.message_handler(commands=["status"])
@@ -3189,8 +3308,6 @@ def handle_text(msg):
     username   = msg.from_user.username or "None"
     thread_id  = getattr(msg, "message_thread_id", None) or 0
     bundle     = sync_get_user_bundle(uid, thread_id=thread_id)
-    if is_pm and bundle.get("pm_mention_only") and not is_addressed:
-        return
     priv       = bundle["private_mode"]
     theme      = pick_question_theme(prompt)
 

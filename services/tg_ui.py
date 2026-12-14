@@ -780,10 +780,42 @@ def feedback_markup() -> dict:
     return rows_markup([feedback_row()])
 
 
-_KNOWN_CB_PREFIXES = (
-    "set_model_", "set_persona_", "ton_net_", "buy_", "star_buy_",
-    "kizora_", "mira_", "bizmode_", "kact_", "menu_", "cb_",
+_EXACT_VALID_CBS = {
+    "menu_newchat", "menu_sub", "menu_status", "menu_lang", "menu_help",
+    "menu_persona", "menu_back", "menu_admin", "menu_dl", "menu_game",
+    "kizora_widget", "kizora_models", "kizora_wallet", "kizora_stars",
+    "kizora_memory", "kizora_memory_clear", "kizora_schedules",
+    "kizora_toggle_private", "kizora_fb_up", "kizora_fb_down",
+    "mira_models", "mira_wallet", "mira_stars", "mira_memory",
+    "mira_memory_clear", "mira_schedules", "mira_toggle_private",
+    "game_start", "fsub_verify",
+}
+
+_VALID_PARAM_PREFIXES = (
+    "set_model_auto:", "set_persona_", "ton_net_", "buy_", "star_buy_",
+    "bizmode_", "kact_", "cb_lang_",
 )
+
+
+def _is_valid_callback(cb: str) -> bool:
+    if not cb or len(cb.encode("utf-8", "ignore")) > 64:
+        return False
+    if cb in _EXACT_VALID_CBS:
+        return True
+    return cb.startswith(_VALID_PARAM_PREFIXES)
+
+
+def _normalize_btn_url(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    u = str(raw_url).strip()
+    if not u:
+        return None
+    if u.startswith(("https://", "http://", "tg://", "ton://")):
+        return u
+    if u.startswith("t.me/") or re.match(r"^[a-z0-9-]+(?:\.[a-z]{2,10})+(?:/.*)?$", u, re.I):
+        return f"https://{u}"
+    return None
 
 
 def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = False, uid: int = 0):
@@ -795,16 +827,18 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
         if not txt or txt in seen:
             continue
         seen.add(txt)
-        cb = sp.get("callback_data")
-        url = sp.get("url")
-        cp = sp.get("copy_text")
+        cb = str(sp.get("callback_data") or "").strip() or None
+        url = _normalize_btn_url(sp.get("url"))
+        cp = str(sp.get("copy_text") or "").strip() or None
+        if cp and len(cp) > 256:
+            cp = cp[:256]
         prompt_action = sp.get("prompt")
         if prompt_action and not url and not cp:
             cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": str(prompt_action)[:500]})
-        elif cb and not cb.startswith(_KNOWN_CB_PREFIXES):
-            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": txt})
+        elif cb and not _is_valid_callback(cb) and not url and not cp:
+            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": str(prompt_action or txt)[:500]})
         elif not cb and not url and not cp:
-            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": txt})
+            cb = sync_save_action_token(uid or 0, {"action": "run_prompt", "prompt": txt[:500]})
         clean.append(
             btn(
                 txt,
@@ -873,7 +907,7 @@ class AnimatedThinkingCard:
         elapsed = max(1, int(time.time() - self._started_at))
         icon = pe(self.icon_key or "think", "⚙️")
         if not self._stages:
-            body = f"{icon} <b>Kizora</b> — Thinking... ({elapsed}s)"
+            body = f"{icon} Thinking... {elapsed}s"
         else:
             completed = self._stages[:-1][-3:]
             active = self._stages[-1]
@@ -882,10 +916,10 @@ class AnimatedThinkingCard:
             if any(k in active_clean.lower() for k in ("writing", "crafting", "synthesizing")):
                 parts.append(f"› Writing the answer... {elapsed}s")
             else:
-                parts.append(f"› {active_clean} · {elapsed}s")
-            trail = "\n".join(parts) if draft_mode else " ".join(parts)
-            body = f"{icon} <b>Kizora</b>\n{trail}" if draft_mode else f"{icon} <i>{trail}</i>"
-        return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else body
+                parts.append(f"› {active_clean} ({elapsed}s)")
+            trail = " · ".join(parts) if len(parts) <= 2 else " ".join(parts)
+            body = f"{icon} {trail}"
+        return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else f"<i>{body}</i>"
 
     def _edit_thinking_now(self, force: bool = False):
         with self._lock:
@@ -986,6 +1020,7 @@ class AnimatedThinkingCard:
         stage = (stage_label or "").strip()
         if not stage:
             return
+        is_new_stage = False
         with self._lock:
             if self._done:
                 return
@@ -993,7 +1028,8 @@ class AnimatedThinkingCard:
                 self.icon_key = icon_key
             if not self._stages or self._stages[-1] != stage:
                 self._stages.append(stage)
-        self._edit_thinking_now(force=False)
+                is_new_stage = True
+        self._edit_thinking_now(force=is_new_stage)
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None, effect_key: str = None):
         with self._lock:
@@ -1004,16 +1040,6 @@ class AnimatedThinkingCard:
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
 
         if using_draft and not self.business_connection_id and int(self.chat_id or 0) > 0:
-            plain_preview = re.sub(r"<[^>]+>", "", rich).strip()
-            if len(rich) > 160 and len(plain_preview) > 90:
-                cut = max(45, len(plain_preview) // 2)
-                send_rich_draft(
-                    self.chat_id,
-                    self.draft_id,
-                    f"{pe(self.icon_key or 'sparkle', '✨')} {plain_preview[:cut]} ▌",
-                    can_stop=True,
-                    message_thread_id=self.message_thread_id,
-                )
             send_rich(
                 self.bot,
                 self.chat_id,
