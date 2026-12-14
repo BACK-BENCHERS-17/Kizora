@@ -366,7 +366,7 @@ class AgentChatRequest(BaseModel):
 @app.post("/api/kizora/chat", dependencies=[Depends(require_bot_secret)])
 @app.post("/api/mira/chat", dependencies=[Depends(require_bot_secret)])
 async def kizora_agent_chat(req: AgentChatRequest):
-    return await asyncio.to_thread(
+    res = await asyncio.to_thread(
         run_agent_turn,
         req.query,
         req.uid,
@@ -379,6 +379,19 @@ async def kizora_agent_chat(req: AgentChatRequest):
         req.chat_id or req.uid,
         True,
     )
+    if res.get("pdfs"):
+        import base64
+        res = dict(res)
+        res["pdfs"] = [
+            {
+                "filename": p.get("filename"),
+                "title": p.get("title"),
+                "size": len(p["bytes"]) if isinstance(p.get("bytes"), (bytes, bytearray)) else p.get("size", 0),
+                "base64": base64.b64encode(p["bytes"]).decode("ascii") if isinstance(p.get("bytes"), (bytes, bytearray)) else "",
+            }
+            for p in res["pdfs"]
+        ]
+    return res
 
 
 @app.post("/vision", dependencies=[Depends(require_bot_secret)])
