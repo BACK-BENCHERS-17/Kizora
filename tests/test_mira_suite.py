@@ -160,6 +160,7 @@ class _FakeDB:
         self.ads = _FakeCollection()
         self.chat_logs = _FakeCollection()
         self.skills = _FakeCollection()
+        self.pending_actions = _FakeCollection()
 
 
 @pytest.fixture(autouse=True)
