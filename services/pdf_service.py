@@ -3,8 +3,16 @@
 import io
 import re
 from datetime import datetime, timezone
-from fpdf import FPDF
-from fpdf.enums import XPos, YPos
+
+try:
+    from fpdf import FPDF
+    from fpdf.enums import XPos, YPos
+    _HAS_FPDF = True
+except ImportError:
+    FPDF = object  # type: ignore
+    XPos = None
+    YPos = None
+    _HAS_FPDF = False
 
 
 def _safe_latin1(text: str) -> str:
@@ -50,6 +58,38 @@ class KizoraDocumentPDF(FPDF):
         self.cell(0, 6, f"Created with Kizora AI  |  Page {self.page_no()}", align="C")
 
 
+def _minimal_raw_pdf(title: str, lines: list[str]) -> bytes:
+    """Zero-dependency pure-Python valid PDF-1.4 fallback if fpdf2 is unavailable."""
+    safe_lines = [_safe_latin1(title)] + [_safe_latin1(ln) for ln in lines[:45]]
+    stream_parts = ["BT", "/F1 12 Tf", "50 780 Td", "15 TL"]
+    for idx, ln in enumerate(safe_lines):
+        esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")[:95]
+        if idx == 0:
+            stream_parts.append(f"/F1 16 Tf ({esc}) Tj /F1 10 Tf T* T*")
+        else:
+            stream_parts.append(f"({esc}) Tj T*")
+    stream_parts.append("ET")
+    stream_bytes = "\n".join(stream_parts).encode("latin-1", "replace")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream_bytes)} >>\nstream\n".encode() + stream_bytes + b"\nendstream\nendobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for o in objs:
+        offsets.append(len(out))
+        out.extend(o)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode())
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer << /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode())
+    return bytes(out)
+
+
 def generate_pdf_document(
     title: str,
     content: str = "",
@@ -60,6 +100,16 @@ def generate_pdf_document(
 ) -> dict:
     """Generate a clean, high-precision PDF document in memory."""
     clean_title = _safe_latin1(title or "Kizora Document")
+    safe_fname = re.sub(r"[^a-zA-Z0-9_-]+", "_", (filename or title or "document").lower()).strip("_") + ".pdf"
+    if not _HAS_FPDF:
+        lines = [content or ""]
+        for r in (table_rows or []):
+            lines.append(" | ".join(str(c) for c in r))
+        for s in (sections or []):
+            lines.append(f"{s.get('title', '')}: {s.get('content', '')}")
+        pdf_bytes = _minimal_raw_pdf(clean_title, lines)
+        return {"ok": True, "filename": safe_fname, "bytes": pdf_bytes, "size": len(pdf_bytes), "title": clean_title}
+
     pdf = KizoraDocumentPDF(clean_title)
     pdf.add_page()
 

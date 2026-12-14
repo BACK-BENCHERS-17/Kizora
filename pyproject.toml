@@ -16,6 +16,7 @@ dependencies = [
     "cryptography",
     "apscheduler",
     "python-dotenv",
+    "fpdf2",
 ]
 
 [tool.vercel]
