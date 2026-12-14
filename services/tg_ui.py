@@ -17,8 +17,35 @@ _TG_HTTP = httpx.Client(
 _BG_UI_POOL = ThreadPoolExecutor(max_workers=4)
 _CUSTOM_EMOJI_SUPPORTED: bool | None = None
 
+_STOPPED_DRAFTS: dict[tuple[int, int], float] = {}
+_STOPPED_LOCK = threading.Lock()
+
+
+def mark_draft_stopped(chat_id: int, draft_id: int):
+    """Record a Bot API 10.x stopped_message_generation event."""
+    now = time.time()
+    with _STOPPED_LOCK:
+        for k, ts in list(_STOPPED_DRAFTS.items()):
+            if (now - ts) > 300:
+                _STOPPED_DRAFTS.pop(k, None)
+        if chat_id and draft_id:
+            _STOPPED_DRAFTS[(int(chat_id), int(draft_id))] = now
+
+
+def is_draft_stopped(chat_id: int, draft_id: int) -> bool:
+    if not chat_id or not draft_id:
+        return False
+    with _STOPPED_LOCK:
+        ts = _STOPPED_DRAFTS.get((int(chat_id), int(draft_id)), 0.0)
+        return bool(ts and (time.time() - ts) < 300)
+
+
 # Combined catalog: Kizora bespoke animated pack (kizora_ai_by_KizoraAi / AIActions) + official Telegram Topics animated custom emojis
 AI_EMOJIS = {
+    "ai_think":   ("5535034915403333642", "✨"),
+    "ai_pulse":   ("5535219096485888134", "⚡"),
+    "poll":       ("5373251851074415873", "📊"),
+    "checklist":  ("5537346136089559052", "✅"),
     "sparkle":    ("6125069714277278817", "✨"),
     "think":      ("6122879203646907643", "🧠"),
     "search":     ("6125333674377356258", "🔍"),
@@ -348,7 +375,8 @@ def btn(
 ) -> dict:
     """Create a Bot API 10.x InlineKeyboardButton dict with clean iOS label + style + copy_text."""
     b: dict = {"text": text}
-    if style in ("primary", "success", "danger"):
+    # Telegram spec: primary/success/danger work everywhere; "link" is valid for callback buttons
+    if style in ("primary", "success", "danger") or (style == "link" and callback_data is not None):
         b["style"] = style
     if emoji_key and emoji_key in AI_EMOJIS and premium_emojis_enabled():
         b["icon_custom_emoji_id"] = AI_EMOJIS[emoji_key][0]
@@ -683,26 +711,33 @@ def send_rich(
 
 def send_ephemeral_rich(
     bot,
-    callback_query_id: str,
-    text: str,
+    callback_query_id: str = "",
+    text: str = "",
     chat_id: int = None,
     reply_markup=None,
     replace: bool = False,
+    receiver_user_id: int = None,
+    reply_to: int = None,
 ):
-    """Send a Bot API 10.4 Ephemeral Rich Message visible only to the user who tapped the button."""
-    if not callback_query_id:
-        return send_rich(bot, chat_id, text, reply_markup=reply_markup) if chat_id else None
+    """Send a Bot API 10.x Ephemeral Rich Message visible only to the target user or button clicker."""
+    if not callback_query_id and not (chat_id and receiver_user_id):
+        return send_rich(bot, chat_id, text, reply_to=reply_to, reply_markup=reply_markup) if chat_id else None
     rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
     rich_html = strip_tg_emoji(rich_html) if _CUSTOM_EMOJI_SUPPORTED is False else upgrade_emojis_to_premium(rich_html)
+    eph_params: dict = {}
+    if callback_query_id:
+        eph_params["callback_query_id"] = str(callback_query_id)
+        eph_params["replace_callback_query_message"] = bool(replace)
+    if receiver_user_id:
+        eph_params["receiver_user_id"] = int(receiver_user_id)
     payload: dict = {
         "rich_message": {"html": rich_html[:32000]},
-        "ephemeral_message_parameters": {
-            "callback_query_id": str(callback_query_id),
-            "replace_callback_query_message": bool(replace),
-        },
+        "ephemeral_message_parameters": eph_params,
     }
     if chat_id:
         payload["chat_id"] = int(chat_id)
+    if reply_to:
+        payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
     mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
     if mk:
         payload["reply_markup"] = mk
@@ -710,7 +745,7 @@ def send_ephemeral_rich(
     if res.get("ok"):
         return _DictMsg(res.get("result", {}))
     if chat_id:
-        return send_rich(bot, chat_id, text, reply_markup=reply_markup)
+        return send_rich(bot, chat_id, text, reply_to=reply_to, reply_markup=reply_markup)
     return None
 
 
@@ -1236,9 +1271,13 @@ class AnimatedThinkingCard:
             body = f"{icon} {trail}"
         return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else f"<i>{body}</i>"
 
+    @property
+    def was_stopped(self) -> bool:
+        return bool(self._using_draft and is_draft_stopped(self.chat_id, self.draft_id))
+
     def _edit_thinking_now(self, force: bool = False):
         with self._lock:
-            if self._done or not self.enabled:
+            if self._done or not self.enabled or self.was_stopped:
                 return
             if not self._using_draft and not self._msg_id:
                 return
@@ -1253,6 +1292,8 @@ class AnimatedThinkingCard:
             use_draft = self._using_draft
             msg_id = self._msg_id
         if use_draft:
+            if is_draft_stopped(self.chat_id, self.draft_id):
+                return
             send_rich_draft(
                 self.chat_id,
                 self.draft_id,
@@ -1271,13 +1312,13 @@ class AnimatedThinkingCard:
             )
 
     def _ticker_loop(self):
-        # Update elapsed seconds while tools/LLM run until stream_finish locks _done
+        # Update elapsed seconds while tools/LLM run until stream_finish or user presses Stop
         for _ in range(24):
             for _sub in range(8):
-                if self._done:
+                if self._done or self.was_stopped:
                     return
                 time.sleep(0.25)
-            if self._done:
+            if self._done or self.was_stopped:
                 return
             self._edit_thinking_now(force=False)
 
@@ -1347,10 +1388,14 @@ class AnimatedThinkingCard:
         self._edit_thinking_now(force=is_new_stage)
 
     def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None, effect_key: str = None):
+        stopped = self.was_stopped
         with self._lock:
             self._done = True
             msg_id = self._msg_id
             using_draft = self._using_draft
+        if stopped and using_draft and not self.business_connection_id and int(self.chat_id or 0) > 0:
+            # User tapped Stop while generating draft — keep partial notice clean without overriding Stop
+            return
         rich = strip_leading_emojis(sanitize_rich_html(final_html))
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
 

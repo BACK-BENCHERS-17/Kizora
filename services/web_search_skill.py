@@ -50,10 +50,16 @@ _FILLER_PREFIX_RE = re.compile(
 )
 
 
+_INTERNAL_CHAT_CMD_RE = re.compile(
+    r"(?:\bchat_id\s*=|\bread\s+recent\s+chat\b|\bsuggest\s+a\s+reply\b|\blist\s+my\s+pms\b|\bfind_dm_contacts\b)",
+    re.I,
+)
+
+
 def needs_web_search(query: str) -> bool:
     """Return True if the query asks for live facts, current prices, news, weather, or recent info."""
     q = (query or "").strip()
-    if len(q) < 3:
+    if len(q) < 3 or _INTERNAL_CHAT_CMD_RE.search(q):
         return False
     return bool(_WEB_INTENT_RE.search(q))
 

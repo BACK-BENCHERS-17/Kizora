@@ -64,7 +64,7 @@ from services.integrations import connect_app, disconnect_app, execute_app_actio
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
 from services.tg_ui import (
-    AnimatedThinkingCard, answer_guest_query, btn, build_emoji_inspector_card, build_kizora_hub_widget,
+    AnimatedThinkingCard, _api_call, answer_guest_query, btn, build_emoji_inspector_card, build_kizora_hub_widget,
     buttons_from_tool_specs, edit_inline_rich, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
     feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
     premium_emojis_enabled, react_message, rows_markup, send_ephemeral_rich, send_rich, send_typing,
@@ -1891,12 +1891,69 @@ def handle_write_access_allowed(msg):
     )
 
 
+def register_scoped_commands() -> bool:
+    """Register Bot API 10.x scoped commands across Private Chats, Groups (with ephemeral /help), and Admins."""
+    scopes = [
+        (
+            {"type": "all_private_chats"},
+            [
+                {"command": "start", "description": "Start or manage Kizora AI"},
+                {"command": "newchat", "description": "Start a fresh conversation context"},
+                {"command": "model", "description": "Switch Kizora model tier"},
+                {"command": "search", "description": "Run live web search"},
+                {"command": "img", "description": "Generate an AI image"},
+                {"command": "video", "description": "Generate an AI video"},
+                {"command": "remind", "description": "Set a reminder or schedule"},
+                {"command": "widget", "description": "Open interactive Kizora Hub"},
+                {"command": "stars", "description": "Upgrade plan with Telegram Stars"},
+                {"command": "private", "description": "Toggle private memory mode"},
+                {"command": "help", "description": "Show Kizora capabilities"},
+            ],
+        ),
+        (
+            {"type": "all_group_chats"},
+            [
+                {"command": "start", "description": "Activate Kizora in group"},
+                {"command": "summarize", "description": "Summarize recent group messages"},
+                {"command": "newchat", "description": "Start fresh thread context"},
+                {"command": "help", "description": "Private Kizora quick guide", "is_ephemeral": True},
+            ],
+        ),
+        (
+            {"type": "all_chat_administrators"},
+            [
+                {"command": "chatbot", "description": "Toggle auto-reply in this group"},
+                {"command": "summarize", "description": "Summarize recent group messages"},
+                {"command": "newchat", "description": "Start fresh thread context"},
+                {"command": "help", "description": "Private Kizora quick guide", "is_ephemeral": True},
+            ],
+        ),
+        (
+            {"type": "default"},
+            [
+                {"command": "start", "description": "Open Kizora AI"},
+                {"command": "help", "description": "Show Kizora capabilities"},
+            ],
+        ),
+    ]
+    all_ok = True
+    for scope, cmds in scopes:
+        res = _api_call("setMyCommands", {"scope": scope, "commands": cmds})
+        if not res.get("ok"):
+            # Fallback cleanly if older validator rejects is_ephemeral on BotCommand
+            clean_cmds = [{k: v for k, v in c.items() if k != "is_ephemeral"} for c in cmds]
+            res2 = _api_call("setMyCommands", {"scope": scope, "commands": clean_cmds})
+            all_ok = all_ok and bool(res2.get("ok"))
+    return all_ok
+
+
 @bot.message_handler(commands=["start","help"])
 def cmd_start(msg):
-    uid  = msg.from_user.id
+    uid, name, _, _ = _effective_sender(msg)
     sync_get_user(uid)
     lang = ulang(uid)
-    name = _safe_display_name(msg.from_user, fallback="there")
+    if not name or name == "User":
+        name = "there"
 
     not_joined = check_fsub(uid, msg.chat.id)
     if not_joined:
@@ -1911,9 +1968,60 @@ def cmd_start(msg):
         )
         return
 
+    raw_cmd = (getattr(msg, "text", None) or "").strip()
+    parts = raw_cmd.split(None, 1)
+    cmd_head = parts[0].lower().split("@")[0] if parts else "/start"
+    start_arg = parts[1].strip() if len(parts) > 1 else ""
     thread_id = getattr(msg, "message_thread_id", None) or None
+
+    # Telegram Business "Manage Bot" deep link: /start bizChat<partner_chat_id>
+    if msg.chat.type == "private" and start_arg.startswith("bizChat"):
+        partner_raw = start_arg[len("bizChat"):].strip()
+        try:
+            partner_cid = int(partner_raw)
+        except Exception:
+            partner_cid = 0
+        if partner_cid:
+            cfg = sync_get_business_chat_mode(partner_cid)
+            recent = sync_get_recent_chat_context(partner_cid, thread_id=0, limit=6, is_business=True)
+            partner_label = next((r.get("sender") for r in recent if r.get("role") == "user" and int(r.get("uid") or 0) == partner_cid), "") or f"Chat {partner_cid}"
+            last_preview = (recent[-1].get("text", "")[:140] if recent else "No recent messages logged yet.")
+            biz_html = (
+                f"{pe('sparkle')} <h3>Business Chat Control — {partner_label}</h3>\n"
+                f"<table bordered striped compact>"
+                f"<tr><th>Chat ID</th><td><code>{partner_cid}</code></td></tr>"
+                f"<tr><th>Reply Mode</th><td><code>{cfg.get('mode', 'branded')}</code></td></tr>"
+                f"<tr><th>Auto-Reply</th><td><b>{'ON' if cfg.get('auto_reply') else 'OFF'}</b></td></tr>"
+                f"</table>\n"
+                f"<blockquote><b>Latest:</b> {last_preview}</blockquote>"
+            )
+            kb = buttons_from_tool_specs([
+                {"text": "Read & Suggest Reply", "prompt": f"Read recent chat with {partner_label} (chat_id={partner_cid}) and summarize what they asked plus suggest a reply", "style": "primary", "emoji_key": "search"},
+                {"text": "Ghost Mode", "prompt": f"Set Business PM mode for chat_id={partner_cid} to ghost", "emoji_key": "lock"},
+                {"text": "Branded Mode", "prompt": f"Set Business PM mode for chat_id={partner_cid} to branded", "emoji_key": "sparkle"},
+            ], include_feedback=False, uid=uid)
+            send_rich(bot, msg.chat.id, biz_html, reply_to=msg.message_id, reply_markup=kb, message_thread_id=thread_id)
+            return
+
+    # Ephemeral private /help inside Groups so public group timelines stay clutter-free
+    if cmd_head == "/help" and msg.chat.type in ("group", "supergroup"):
+        _, bot_uname = _get_bot_identity()
+        tag = f"@{bot_uname}" if bot_uname else "@KizoraAi"
+        help_html = (
+            f"{pe('sparkle')} <h3>Kizora AI — Group Quick Guide</h3>\n"
+            f"<ul>"
+            f"<li>Mention <code>{tag}</code> or start with <b>Kizora ...</b></li>"
+            f"<li>Reply to any of my messages to continue in thread</li>"
+            f"<li>Ask me to create live <b>Polls</b>, <b>Quizzes</b>, <b>PDFs</b>, <b>Images</b>, or <b>Web Searches</b></li>"
+            f"<li>Admins can toggle auto-reply anytime via <code>/chatbot on</code> or <code>/chatbot off</code></li>"
+            f"</ul>\n"
+            f"<footer>Only you can see this ephemeral help message.</footer>"
+        )
+        send_ephemeral_rich(bot, text=help_html, chat_id=msg.chat.id, receiver_user_id=uid, reply_to=msg.message_id)
+        return
+
     text = _build_welcome(uid, name, lang)
-    sync_log_chat_message(msg.chat.id, uid, name, "user", "/start", thread_id=thread_id or 0)
+    sync_log_chat_message(msg.chat.id, uid, name, "user", raw_cmd or "/start", thread_id=thread_id or 0)
     sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", text, thread_id=thread_id or 0)
     send_rich(
         bot,
@@ -2467,6 +2575,36 @@ def _send_generated_media(chat_id: int, res: dict, thread_id: int = 0, business_
         except Exception as _se:
             print(f"[media sticker] error: {_se}")
 
+    for poll_spec in (res.get("polls") or [])[:2]:
+        try:
+            p_payload = {"chat_id": chat_id, **poll_spec}
+            if thread_id:
+                p_payload["message_thread_id"] = int(thread_id)
+            if business_connection_id:
+                p_payload["business_connection_id"] = business_connection_id
+            _api_call("sendPoll", p_payload)
+        except Exception as _ple:
+            print(f"[media poll] error: {_ple}")
+
+    for cl_spec in (res.get("checklists") or [])[:2]:
+        try:
+            if business_connection_id:
+                _api_call("sendChecklist", {
+                    "business_connection_id": business_connection_id,
+                    "chat_id": chat_id,
+                    "checklist": cl_spec,
+                })
+            else:
+                items_html = "".join(f"<li>☐ {t['text']}</li>" for t in (cl_spec.get("tasks") or [])[:30])
+                send_rich(
+                    bot,
+                    chat_id,
+                    f"{pe('checklist')} <h3>{cl_spec.get('title', 'Checklist')}</h3>\n<ul>{items_html}</ul>",
+                    message_thread_id=thread_id or None,
+                )
+        except Exception as _cle:
+            print(f"[media checklist] error: {_cle}")
+
 
 if hasattr(bot, "business_connection_handler"):
     @bot.business_connection_handler(func=lambda c: True)
@@ -2513,6 +2651,45 @@ def _get_bot_identity() -> tuple[int, str]:
         except Exception:
             return _token_bot_id(), _BOT_ME_CACHE.get("username", "kizoraai")
     return _BOT_ME_CACHE["id"], _BOT_ME_CACHE["username"]
+
+
+_BOT_LOOP_GUARD: dict[tuple[int, int], tuple[float, str, int]] = {}
+_BOT_LOOP_LOCK = threading.Lock()
+
+
+def _allow_bot_interaction(msg, text: str) -> bool:
+    """Bot-to-Bot loop prevention (Telegram spec): dedup, rate-limit, and cap bot chains without blocking humans/anon admins."""
+    fu = getattr(msg, "from_user", None)
+    if not fu or not getattr(fu, "is_bot", False):
+        chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
+        if chat_id:
+            with _BOT_LOOP_LOCK:
+                # Human message resets consecutive bot-to-bot depth in that chat
+                for k in [k for k in _BOT_LOOP_GUARD if k[0] == chat_id]:
+                    ts, h, _ = _BOT_LOOP_GUARD[k]
+                    _BOT_LOOP_GUARD[k] = (ts, h, 0)
+        return True
+    fu_id = int(getattr(fu, "id", 0) or 0)
+    # Telegram GroupAnonymousBot (1087968824) & Channel_Bot (136817688) represent group admins/channels
+    if fu_id in (1087968824, 136817688):
+        return True
+    bot_id, _ = _get_bot_identity()
+    if bot_id and fu_id == bot_id:
+        return False
+    chat_id = int(getattr(getattr(msg, "chat", None), "id", 0) or 0)
+    now = time.time()
+    msg_sig = str(hash((text or "").strip().lower()[:200]))
+    key = (chat_id, fu_id)
+    with _BOT_LOOP_LOCK:
+        last_ts, last_sig, streak = _BOT_LOOP_GUARD.get(key, (0.0, "", 0))
+        if (now - last_ts) < 5.0:
+            return False
+        if msg_sig == last_sig and (now - last_ts) < 30.0:
+            return False
+        if streak >= 3 and (now - last_ts) < 120.0:
+            return False
+        _BOT_LOOP_GUARD[key] = (now, msg_sig, streak + 1 if (now - last_ts) < 120.0 else 1)
+    return True
 
 
 def _effective_sender(msg) -> tuple[int, str, str, bool]:
@@ -2753,6 +2930,10 @@ if hasattr(bot, "business_message_handler"):
                     sync_set_business_chat_mode(msg.chat.id, auto_reply=False)
                     send_rich(bot, msg.chat.id, "Auto-reply paused — mention <code>kizora</code> or reply to any of my messages to talk.", reply_to=msg.message_id, business_connection_id=conn_id, message_thread_id=thread_id or None)
                     return
+
+            # Loop prevention when another bot sends a Business DM
+            if not _allow_bot_interaction(msg, raw_text):
+                return
 
             # In Business PM, stay silent unless addressed, reply command, or chat auto-reply enabled
             dm_command = bool(re.search(r"\b(reply\s+(?:his|her|their|all|these|this)\s+msgs?)\b", raw_text, re.I))
@@ -3056,8 +3237,40 @@ def cmd_newchat(msg):
 @bot.inline_handler(func=lambda query: True)
 def query_text(query):
     uid = query.from_user.id
-    prompt = _strip_kizora_mention((query.query or "").strip()) or (query.query or "").strip()
+    raw_q = (query.query or "").strip()
+    prompt = _strip_kizora_mention(raw_q) or raw_q
+    _, bot_uname = _get_bot_identity()
+    bot_handle = bot_uname or "KizoraAi"
+    inline_btn = None
+    try:
+        inline_btn = telebot.types.InlineQueryResultsButton(
+            text="Open Full Kizora Chat",
+            start_parameter="inline",
+        )
+    except Exception:
+        inline_btn = None
+
     if not prompt:
+        try:
+            starter_items = [
+                ("k_help", "Ask Kizora AI Anything", "Type any question after @KizoraAi — e.g. @KizoraAi today's TON rate", f"Hey! Ask me anything by typing <code>@{bot_handle} &lt;question&gt;</code> or open my full chat."),
+                ("k_web", "Live Web Search & Analysis", "Real-time multi-source search, crypto technicals, and domain checks", f"Try typing <code>@{bot_handle} search latest AI news</code> right in any chat!"),
+            ]
+            results = [
+                telebot.types.InlineQueryResultArticle(
+                    id=item_id,
+                    title=title,
+                    description=desc,
+                    input_message_content=telebot.types.InputTextMessageContent(body, parse_mode="HTML"),
+                )
+                for item_id, title, desc, body in starter_items
+            ]
+            kw = {"cache_time": 10}
+            if inline_btn is not None:
+                kw["button"] = inline_btn
+            bot.answer_inline_query(query.id, results, **kw)
+        except Exception as e:
+            print(f"[!] Inline empty error: {e}")
         return
     try:
         first_name = _safe_display_name(query.from_user, "User")
@@ -3077,9 +3290,8 @@ def query_text(query):
         if result.get("status") == "success" and result.get("response"):
             raw_html = result["response"]
             classic = to_classic_html(raw_html)[:3800]
-            _, bot_uname = _get_bot_identity()
             kb = InlineKeyboardMarkup().row(
-                InlineKeyboardButton("Open Kizora AI", url=f"https://t.me/{bot_uname or 'KizoraAi'}")
+                InlineKeyboardButton("Open Kizora AI", url=f"https://t.me/{bot_handle}")
             )
             r = telebot.types.InlineQueryResultArticle(
                 id=f"k_{abs(hash(prompt)) % 999999}",
@@ -3092,7 +3304,10 @@ def query_text(query):
                 ),
                 reply_markup=kb,
             )
-            bot.answer_inline_query(query.id, [r], cache_time=3)
+            kw = {"cache_time": 3}
+            if inline_btn is not None:
+                kw["button"] = inline_btn
+            bot.answer_inline_query(query.id, [r], **kw)
     except Exception as e:
         print(f"[!] Inline error: {e}")
 
@@ -3226,6 +3441,9 @@ def handle_text(msg):
 
     if prompt.startswith("/"):
         return # Commands are handled by their own handlers
+
+    if not _allow_bot_interaction(msg, prompt):
+        return
 
     if prompt:
         sync_log_chat_message(msg.chat.id, uid, first_name, "user", prompt, thread_id=thread_id)
@@ -3637,6 +3855,8 @@ def handle_text(msg):
         result = {"status": "success", "response": result["response"]}
 
     if result.get("status") == "success":
+        if card.was_stopped:
+            return
         response = result.get("response", "")
         if not response:
             card.stream_finish(t("ai.no_response", lang))
@@ -3693,8 +3913,8 @@ if __name__ == "__main__":
         long_polling_timeout=30,
         skip_pending=True,
         allowed_updates=[
-            "message", "edited_message", "callback_query", "inline_query",
+            "message", "edited_message", "callback_query", "inline_query", "chosen_inline_result",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
-            "guest_message", "my_chat_member",
+            "guest_message", "my_chat_member", "stopped_message_generation",
         ],
     )

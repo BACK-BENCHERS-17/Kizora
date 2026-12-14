@@ -459,6 +459,26 @@ _OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_poll_or_checklist",
+            "description": "Create a native Telegram Poll, Quiz (with correct_option_index), or interactive Checklist (Business DM / Rich task list) in the current chat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["poll", "quiz", "checklist"]},
+                    "title": {"type": "string", "description": "Poll question or checklist title"},
+                    "items": {"type": "array", "items": {"type": "string"}, "description": "2-12 options for poll/quiz, or 1-30 tasks for checklist"},
+                    "correct_option_index": {"type": "integer", "description": "0-based index of correct answer when kind is quiz"},
+                    "explanation": {"type": "string", "description": "Optional quiz explanation shown after answering"},
+                    "allows_multiple_answers": {"type": "boolean"},
+                    "is_anonymous": {"type": "boolean"},
+                },
+                "required": ["kind", "title", "items"],
+            },
+        },
+    },
 ]
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
@@ -1448,6 +1468,46 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
                 return remove_skill(uid, name=name)
             return {"error": f"Unknown skill action: {action}"}
 
+        if tool_name == "send_poll_or_checklist":
+            kind = str(args.get("kind", "poll")).strip().lower()
+            title = str(args.get("title", "")).strip()[:295]
+            raw_items = [str(x).strip()[:100] for x in (args.get("items") or []) if str(x).strip()]
+            if not title or not raw_items:
+                return {"error": "Provide a title and at least one option/task."}
+            if kind == "checklist":
+                tasks = [{"id": idx + 1, "text": txt[:200]} for idx, txt in enumerate(raw_items[:30])]
+                return {
+                    "ok": True,
+                    "kind": "checklist",
+                    "title": title[:255],
+                    "task_count": len(tasks),
+                    "_checklist_spec": {
+                        "title": title[:255],
+                        "tasks": tasks,
+                        "others_can_add_tasks": True,
+                        "others_can_mark_tasks_as_done": True,
+                    },
+                }
+            if len(raw_items) < 2:
+                return {"error": "Polls and quizzes require at least 2 options."}
+            is_quiz = kind == "quiz"
+            c_idx = int(args.get("correct_option_index", 0) or 0)
+            c_idx = max(0, min(len(raw_items[:12]) - 1, c_idx))
+            return {
+                "ok": True,
+                "kind": "quiz" if is_quiz else "poll",
+                "question": title,
+                "option_count": len(raw_items[:12]),
+                "_poll_spec": {
+                    "question": title,
+                    "options": [{"text": opt} for opt in raw_items[:12]],
+                    "type": "quiz" if is_quiz else "regular",
+                    "is_anonymous": bool(args.get("is_anonymous", True)),
+                    "allows_multiple_answers": False if is_quiz else bool(args.get("allows_multiple_answers", False)),
+                    **({"correct_option_id": c_idx, "explanation": str(args.get("explanation", ""))[:200]} if is_quiz else {}),
+                },
+            }
+
         return {"error": f"Unknown tool: {tool_name}"}
     except Exception as e:
         return {"error": str(e)}
@@ -1786,6 +1846,8 @@ def run_agent_turn(
         messages.append({"role": "user", "content": query})
 
     generated_pdfs: list[dict] = []
+    generated_polls: list[dict] = []
+    generated_checklists: list[dict] = []
     ui_buttons: list[dict] = list(pre_ui_buttons)
     trigger_widget = False
     active_tools = _OPENAI_TOOLS if (enable_tools and not image_data) else None
@@ -1842,6 +1904,10 @@ def run_agent_turn(
                 "bytes": t_res.pop("_pdf_bytes"),
                 "title": t_res.get("title", "Document"),
             })
+        if t_res.get("_poll_spec"):
+            generated_polls.append(t_res.pop("_poll_spec"))
+        if t_res.get("_checklist_spec"):
+            generated_checklists.append(t_res.pop("_checklist_spec"))
         if t_res.get("widget_requested"):
             trigger_widget = True
         for b in t_res.pop("_ui_buttons", None) or []:
@@ -1864,6 +1930,8 @@ def run_agent_turn(
             "videos": generated_videos,
             "stickers": generated_stickers,
             "pdfs": generated_pdfs,
+            "polls": generated_polls,
+            "checklists": generated_checklists,
             "ui_buttons": ui_buttons,
             "trigger_widget": trigger_widget,
             "reaction": reaction,

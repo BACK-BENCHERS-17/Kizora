@@ -132,6 +132,14 @@ async def telegram_webhook(
     except Exception:
         payload_dict = {}
     upd_id = payload_dict.get("update_id") if isinstance(payload_dict, dict) else None
+    if isinstance(payload_dict, dict) and payload_dict.get("stopped_message_generation"):
+        try:
+            from services.tg_ui import mark_draft_stopped
+            sg = payload_dict["stopped_message_generation"] or {}
+            mark_draft_stopped(int((sg.get("chat") or {}).get("id") or 0), int(sg.get("draft_id") or 0))
+        except Exception:
+            pass
+        return {"ok": True}
     if isinstance(payload_dict, dict) and payload_dict.get("guest_message") and upd_id:
         from models.db import sync_claim_webhook_update
         if not sync_claim_webhook_update(upd_id):
@@ -173,20 +181,23 @@ async def telegram_set_webhook(
         "url": webhook_url,
         "drop_pending_updates": False,
         "allowed_updates": [
-            "message", "edited_message", "inline_query", "callback_query",
+            "message", "edited_message", "inline_query", "chosen_inline_result", "callback_query",
             "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
-            "guest_message", "my_chat_member",
+            "guest_message", "my_chat_member", "stopped_message_generation",
         ],
     }
     if config.WEBHOOK_SECRET:
         kwargs["secret_token"] = config.WEBHOOK_SECRET
     ok = await asyncio.to_thread(bot_mod.bot.set_webhook, **kwargs)
     try:
-        from telebot.types import BotCommand
-        await asyncio.to_thread(bot_mod.bot.set_my_commands, [BotCommand("start", "Open Kizora AI")])
+        if hasattr(bot_mod, "register_scoped_commands"):
+            await asyncio.to_thread(bot_mod.register_scoped_commands)
+        else:
+            from telebot.types import BotCommand
+            await asyncio.to_thread(bot_mod.bot.set_my_commands, [BotCommand("start", "Open Kizora AI")])
     except Exception:
         pass
-    return {"ok": bool(ok), "webhook_url": webhook_url, "commands": ["/start"]}
+    return {"ok": bool(ok), "webhook_url": webhook_url, "scoped_commands": True}
 
 
 @app.get("/api/cron/tick")

@@ -1394,6 +1394,106 @@ def test_group_and_supergroup_handling(monkeypatch):
         assert any(m == "sendRichMessage" and p.get("chat_id") == -1007777 for m, p in tg_calls)
 
 
+def test_telegram_bot_api_10_features(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from fastapi.testclient import TestClient
+    import telebot
+    import models.db as db_mod
+    import services.tg_ui as tg_ui
+    from services.ai_router import _execute_tool
+    from services.web_search_skill import needs_web_search
+    import bot
+
+    fake_db = _FakeDB()
+    monkeypatch.setattr(db_mod, "get_sync_db", lambda: fake_db)
+    monkeypatch.setattr(bot.bot, "threaded", False, raising=False)
+    bot._BOT_ME_CACHE.update({"id": 9111598464, "username": "kizoraai"})
+
+    # 1. Link style allowed only for callbacks + web_search skips internal inbox prompts
+    b_link = tg_ui.btn("More", callback_data="menu_help", style="link")
+    assert b_link.get("style") == "link"
+    b_url = tg_ui.btn("Site", url="https://kizora.ai", style="link")
+    assert "style" not in b_url
+    assert needs_web_search("Read recent chat with Dev (chat_id=8352434435) and summarize") is False
+
+    # 2. stopped_message_generation stops AnimatedThinkingCard draft cleanly
+    tg_calls = []
+
+    def fake_tg_post(url, json=None, **kw):
+        method = str(url).rsplit("/", 1)[-1]
+        tg_calls.append((method, dict(json or {})))
+        m = MagicMock()
+        m.status_code = 200
+        m.json.return_value = {"ok": True, "result": {"message_id": 601}}
+        return m
+
+    c_gpt = importlib.import_module("c-gpt")
+    client = TestClient(c_gpt.app)
+    with patch.object(tg_ui._TG_HTTP, "post", side_effect=fake_tg_post):
+        card = tg_ui.AnimatedThinkingCard(bot.bot, 8063, reply_to=44, enabled=True)
+        card.start("Searching")
+        assert card._using_draft is True
+        res_stop = client.post("/api/telegram/webhook", json={
+            "update_id": 8801,
+            "stopped_message_generation": {"chat": {"id": 8063, "type": "private"}, "draft_id": card.draft_id},
+        })
+        assert res_stop.status_code == 200
+        assert card.was_stopped is True
+        before_cnt = len(tg_calls)
+        card.stream_finish("<p>Should not overwrite stopped draft</p>")
+        assert len(tg_calls) == before_cnt
+
+    # 3. Group /help sends ephemeral message to receiver_user_id + /start bizChat<id> deep link works
+    db_mod.sync_log_chat_message(7755, 7755, "ClientZ", "user", "Need API pricing", is_business=True, business_conn_id="bc1")
+    with patch.object(tg_ui._TG_HTTP, "post", side_effect=fake_tg_post):
+        tg_calls.clear()
+        bot.bot.process_new_updates([telebot.types.Update.de_json({
+            "update_id": 8802,
+            "message": {"message_id": 10, "date": 1797268000, "chat": {"id": -100333, "title": "Grp", "type": "supergroup"}, "from": {"id": 8063, "is_bot": False, "first_name": "Dev"}, "text": "/help@KizoraAi"},
+        })])
+        assert any(m == "sendRichMessage" and (p.get("ephemeral_message_parameters") or {}).get("receiver_user_id") == 8063 for m, p in tg_calls)
+
+        tg_calls.clear()
+        bot.bot.process_new_updates([telebot.types.Update.de_json({
+            "update_id": 8803,
+            "message": {"message_id": 11, "date": 1797268001, "chat": {"id": 8063, "type": "private"}, "from": {"id": 8063, "is_bot": False, "first_name": "Dev"}, "text": "/start bizChat7755"},
+        })])
+        assert any(m == "sendRichMessage" and "ClientZ" in (p.get("rich_message") or {}).get("html", "") for m, p in tg_calls)
+
+    # 4. Scoped commands registration + native Polls/Checklists tool + dispatch
+    with patch.object(tg_ui._TG_HTTP, "post", side_effect=fake_tg_post):
+        tg_calls.clear()
+        assert bot.register_scoped_commands() is True
+        scopes_sent = [p.get("scope", {}).get("type") for m, p in tg_calls if m == "setMyCommands"]
+        assert {"all_private_chats", "all_group_chats", "all_chat_administrators", "default"}.issubset(set(scopes_sent))
+
+        poll_res = _execute_tool("send_poll_or_checklist", {"kind": "quiz", "title": "Python 3.12?", "items": ["Fast", "Old"], "correct_option_index": 0}, uid=8063, chat_id=-100333)
+        cl_res = _execute_tool("send_poll_or_checklist", {"kind": "checklist", "title": "Launch", "items": ["Deploy", "Verify"]}, uid=8063, chat_id=7755, is_business=True)
+        tg_calls.clear()
+        bot._send_generated_media(-100333, {"polls": [poll_res["_poll_spec"]]})
+        bot._send_generated_media(7755, {"checklists": [cl_res["_checklist_spec"]]}, business_connection_id="bc1")
+        assert any(m == "sendPoll" and p.get("type") == "quiz" for m, p in tg_calls)
+        assert any(m == "sendChecklist" and p.get("business_connection_id") == "bc1" for m, p in tg_calls)
+
+    # 5. Bot-to-Bot loop prevention & empty inline query starter cards
+    bot._BOT_LOOP_GUARD.clear()
+    other_bot = SimpleNamespace(chat=SimpleNamespace(id=-100444), from_user=SimpleNamespace(id=555001, is_bot=True))
+    anon_admin = SimpleNamespace(chat=SimpleNamespace(id=-100444), from_user=SimpleNamespace(id=1087968824, is_bot=True))
+    human_msg = SimpleNamespace(chat=SimpleNamespace(id=-100444), from_user=SimpleNamespace(id=8063, is_bot=False))
+    assert bot._allow_bot_interaction(anon_admin, "ok") is True
+    assert bot._allow_bot_interaction(other_bot, "ping") is True
+    assert bot._allow_bot_interaction(other_bot, "ping2") is False  # rapid < 5s blocked
+    assert bot._allow_bot_interaction(human_msg, "human reset") is True
+
+    answered_inline = []
+    with patch.object(bot.bot, "answer_inline_query", side_effect=lambda qid, res, **kw: answered_inline.append((res, kw))):
+        bot.query_text(SimpleNamespace(id="iq1", query="", from_user=SimpleNamespace(id=8063, first_name="Dev", username="d3vsx")))
+    assert answered_inline and len(answered_inline[0][0]) >= 2
+
+
+
 
 
 
