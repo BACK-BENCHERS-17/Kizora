@@ -124,6 +124,7 @@ def sanitize_rich_html(text: str) -> str:
         return f"@@KCODE_{len(code_blocks) - 1}@@"
 
     s = re.sub(r"<pre[^>]*>.*?</pre>", _hold_code, text, flags=re.S | re.I)
+    s = re.sub(r"<img[^>]*>", "", s, flags=re.I)
     s = re.sub(r"```([a-zA-Z0-9_+-]*)\n?(.*?)```", lambda m: _hold_code_raw(m, code_blocks), s, flags=re.S)
     s = re.sub(r"^#{1,3}\s+(.+)$", r"<h3>\1</h3>", s, flags=re.M)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
