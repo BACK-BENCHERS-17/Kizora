@@ -807,3 +807,20 @@ def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
     db_mod.sync_log_chat_message(8063, 8063, "Dev", "user", "topic 88 msg", thread_id=88, is_business=False)
     assert [r["text"] for r in db_mod.sync_get_recent_chat_context(8063, thread_id=0)] == ["main chat msg"]
     assert [r["text"] for r in db_mod.sync_get_recent_chat_context(8063, thread_id=88)] == ["topic 88 msg"]
+
+    # 5. Animated screen effects (message_effect_id) + clean sanitization
+    from services.ai_router import _extract_effect_key, _sanitize_model_output
+    from services.tg_ui import MESSAGE_EFFECTS, resolve_effect_id, send_rich
+
+    assert resolve_effect_id("party") == MESSAGE_EFFECTS["party"]
+    assert resolve_effect_id("congrats") == "5046509860389126442"
+    assert _extract_effect_key('<effect key="party"/> Connected!') == "party"
+    assert _sanitize_model_output('<effect key="party"/> Connected!') == "Connected!"
+
+    sent_payloads = []
+    def _fake_api(method, payload):
+        sent_payloads.append(dict(payload))
+        return {"ok": True, "result": {"message_id": 77}}
+    with patch("services.tg_ui._api_call", side_effect=_fake_api):
+        send_rich(None, 8063, "Congrats!", effect_key="party")
+    assert sent_payloads[0].get("message_effect_id") == "5046509860389126442"

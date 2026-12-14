@@ -40,6 +40,32 @@ AI_EMOJIS = {
 _TG_EMOJI_RE = re.compile(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", re.S | re.I)
 _TG_THINK_RE = re.compile(r"</?tg-thinking>", re.I)
 
+# Official built-in Telegram Bot API animated screen effects
+MESSAGE_EFFECTS = {
+    "party":  "5046509860389126442",  # 🎉 Party Popper / Confetti
+    "fire":   "5104841245755180586",  # 🔥 Fire
+    "like":   "5107584321108051014",  # 👍 Thumbs Up
+    "heart":  "5159385139981059251",  # ❤️ Heart
+    "unlike": "5104858069142078462",  # 👎 Thumbs Down
+    "poop":   "5046589136895476101",  # 💩 Poop
+}
+
+
+def resolve_effect_id(effect_key: str = "") -> str:
+    k = (effect_key or "").strip().lower()
+    if not k:
+        return ""
+    if k in MESSAGE_EFFECTS:
+        return MESSAGE_EFFECTS[k]
+    if k.isdigit():
+        return k
+    alias = {
+        "congrats": "party", "confetti": "party", "celebrate": "party", "🎉": "party",
+        "🔥": "fire", "lit": "fire", "love": "heart", "❤️": "heart",
+        "👍": "like", "nice": "like", "👎": "unlike", "💩": "poop",
+    }.get(k, "")
+    return MESSAGE_EFFECTS.get(alias, "")
+
 
 def premium_emojis_enabled() -> bool:
     if _CUSTOM_EMOJI_SUPPORTED is False:
@@ -341,8 +367,9 @@ def send_rich(
     reply_markup=None,
     business_connection_id: str = None,
     message_thread_id: int = None,
+    effect_key: str = None,
 ):
-    """Send Bot API 10.x Rich Message with one-shot custom-emoji capability caching & topic support."""
+    """Send Bot API 10.x Rich Message with one-shot custom-emoji caching, topic & animated effect support."""
     global _CUSTOM_EMOJI_SUPPORTED
     rich_html = sanitize_rich_html(text)
     if _CUSTOM_EMOJI_SUPPORTED is False:
@@ -358,6 +385,9 @@ def send_rich(
         payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
     if business_connection_id:
         payload["business_connection_id"] = business_connection_id
+    eff_id = resolve_effect_id(effect_key) if int(chat_id or 0) > 0 else ""
+    if eff_id and not business_connection_id:
+        payload["message_effect_id"] = eff_id
     mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
     if mk:
         payload["reply_markup"] = mk
@@ -367,6 +397,13 @@ def send_rich(
         return _DictMsg(res.get("result", {}))
 
     desc = (res.get("description") or "").lower()
+    if "effect" in desc and "message_effect_id" in payload:
+        payload.pop("message_effect_id", None)
+        res_eff = _api_call("sendRichMessage", payload)
+        if res_eff.get("ok"):
+            return _DictMsg(res_eff.get("result", {}))
+        desc = (res_eff.get("description") or "").lower()
+
     if any(k in desc for k in ("custom_emoji_invalid", "document_invalid", "icon_custom_emoji", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
         payload["rich_message"] = {"html": strip_tg_emoji(rich_html)[:32000]}
@@ -757,7 +794,7 @@ class AnimatedThinkingCard:
         )
         self._push_draft(f"<tg-thinking>{pe('mascot')} <b>Kizora</b>\n{trail}</tg-thinking>")
 
-    def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None):
+    def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None, effect_key: str = None):
         rich = strip_leading_emojis(sanitize_rich_html(final_html))
         full_text = f"{rich}\n\n<footer>{footer_html}</footer>".strip() if footer_html else rich
         if self.enabled and not self.business_connection_id and int(self.chat_id) > 0 and len(rich) > 160:
@@ -779,4 +816,5 @@ class AnimatedThinkingCard:
             reply_markup=reply_markup,
             business_connection_id=self.business_connection_id,
             message_thread_id=self.message_thread_id,
+            effect_key=effect_key,
         )

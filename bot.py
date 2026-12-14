@@ -2182,6 +2182,7 @@ def handle_successful_payment(msg):
         f"Item: <b>{res.get('title', sp.invoice_payload)}</b>\n"
         f"Credits Added: <b>{res.get('credits_added', 0)}</b>",
         reply_to=msg.message_id,
+        effect_key="party",
     )
 
 
@@ -2276,6 +2277,7 @@ if hasattr(bot, "business_connection_handler"):
                 uid,
                 f"{pe('check')} <b>Telegram Business {'Connected' if conn.is_enabled else 'Disconnected'}!</b>\n"
                 f"Kizora AI can handle your Business DMs with isolated history and modes (<code>branded</code>, <code>ghost</code>, <code>private</code>).",
+                effect_key=("party" if conn.is_enabled else None),
             )
         except Exception as e:
             print(f"[business] Connection handler error: {e}")
@@ -2376,6 +2378,7 @@ if hasattr(bot, "business_message_handler"):
             owner = _resolve_business_owner(conn_id)
             owner_uid = owner["uid"] or sender.id
             owner_name = owner["first_name"] or sender_name
+            partner_name = _safe_display_name(msg.chat, fallback="User")
             biz_cfg = sync_get_business_chat_mode(msg.chat.id)
 
             # Quick mode switch directly in Business PM chat
@@ -2383,15 +2386,15 @@ if hasattr(bot, "business_message_handler"):
                 low = raw_text.lower()
                 if re.search(r"\b(ghost\s*mode|reply\s*as\s*me)\b", low):
                     sync_set_business_chat_mode(msg.chat.id, mode="ghost")
-                    send_rich(bot, owner_uid, "<b>Business PM Mode:</b> <code>ghost</code> (replies cleanly without Kizora header).")
+                    send_rich(bot, owner_uid, "<b>Business PM Mode:</b> <code>ghost</code> (replies cleanly in 1st-person as you).", effect_key="like")
                     return
-                if re.search(r"\b(branded\s*mode|ai\s*mode|public\s*mode)\b", low):
+                if re.search(r"\b(branded\s*mode|ai\s*mode|group\s*mode|public\s*mode)\b", low):
                     sync_set_business_chat_mode(msg.chat.id, mode="branded")
-                    send_rich(bot, msg.chat.id, f"<b>Kizora for {owner_name}</b>\n\nSwitched to <code>branded</code> AI mode.", reply_to=msg.message_id, business_connection_id=conn_id, message_thread_id=thread_id or None)
+                    send_rich(bot, msg.chat.id, "Switched to 3rd-participant AI assistant mode.", reply_to=msg.message_id, business_connection_id=conn_id, message_thread_id=thread_id or None)
                     return
                 if re.search(r"\b(private\s*mode|whisper\s*mode)\b", low):
                     sync_set_business_chat_mode(msg.chat.id, mode="private")
-                    send_rich(bot, owner_uid, "<b>Business PM Mode:</b> <code>private</code> (responses sent quietly to your Bot DM).")
+                    send_rich(bot, owner_uid, "<b>Business PM Mode:</b> <code>private</code> (responses sent quietly to your Bot DM).", effect_key="like")
                     return
 
             # In Business PM, stay silent unless addressed, reply command, or chat auto-reply enabled
@@ -2412,15 +2415,18 @@ if hasattr(bot, "business_message_handler"):
 
             bundle = sync_get_user_bundle(owner_uid, thread_id=thread_id)
             chosen_model = bundle["ai_model"] if bundle["ai_model"].startswith("auto:") else "auto:smart"
-            full_query = f"{reply_ctx}\n{raw_text}".strip() if reply_ctx else raw_text
+            speaker_role = "Account Owner" if sender.id == owner_uid else "Chat Partner"
+            mode = biz_cfg.get("mode", "branded")
+            role_ctx = f"[3-WAY BUSINESS CHAT | Owner={owner_name}, Partner={partner_name}, Current Speaker={sender_name} ({speaker_role}), Mode={mode}]"
+            full_query = f"{role_ctx}\n{reply_ctx}\n{raw_text}".strip() if reply_ctx else f"{role_ctx}\n{raw_text}".strip()
             if emoji_ids:
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
             res = run_agent_turn(
                 query=full_query,
                 uid=owner_uid,
-                first_name=owner_name,
-                username=owner.get("username") or sender.username or "None",
+                first_name=sender_name,
+                username=sender.username or owner.get("username") or "None",
                 history=history,
                 model_key=chosen_model,
                 persona=bundle["persona"],
@@ -2433,15 +2439,13 @@ if hasattr(bot, "business_message_handler"):
             if reply_html:
                 from services.tg_ui import strip_leading_emojis
                 reply_html = strip_leading_emojis(reply_html)
-                mode = biz_cfg.get("mode", "branded")
                 reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=owner_uid)
                 if mode == "private" and owner_uid:
-                    send_rich(bot, owner_uid, f"<b>Kizora Business DM ({sender_name})</b>\n\n{reply_html}", reply_markup=reply_kb)
+                    send_rich(bot, owner_uid, f"<b>Business DM ({partner_name})</b>\n\n{reply_html}", reply_markup=reply_kb, effect_key=res.get("effect"))
                     _send_generated_media(owner_uid, res, thread_id=0)
                 else:
-                    final_out = f"<b>Kizora for {owner_name}</b>\n\n{reply_html}" if mode == "branded" else reply_html
-                    send_rich(bot, msg.chat.id, final_out, reply_to=msg.message_id, reply_markup=reply_kb, business_connection_id=conn_id, message_thread_id=thread_id or None)
-                    sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True)
+                    send_rich(bot, msg.chat.id, reply_html, reply_to=msg.message_id, reply_markup=reply_kb, business_connection_id=conn_id, message_thread_id=thread_id or None, effect_key=res.get("effect"))
+                    sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True, business_conn_id=conn_id)
                     if res.get("reaction"):
                         react_message(bot, msg.chat.id, msg.message_id, res["reaction"])
                     _send_generated_media(msg.chat.id, res, thread_id=thread_id, business_connection_id=conn_id)
@@ -3209,7 +3213,7 @@ def handle_text(msg):
         sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
 
         reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=False, uid=uid)
-        card.stream_finish(response, footer_html="", reply_markup=reply_kb)
+        card.stream_finish(response, footer_html="", reply_markup=reply_kb, effect_key=result.get("effect"))
         if result.get("reaction"):
             react_message(bot, msg.chat.id, msg.message_id, result["reaction"])
 

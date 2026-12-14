@@ -147,7 +147,8 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons! If no matches exist, ask clearly in plain text (NEVER emit fake XML/placeholder <buttons>!).
   * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
 - If the user asks about a Telegram @username / t.me link (or replies mentioning `@handle`), present all visible public profile details cleanly (Display name, Bio & extracted channels/sites, Photo/visibility note, plus security/handle-reuse caveats and an offer to open unvisited bio URLs). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
-- In Telegram Business PM chats (`business_chat_only`), keep conversation strictly scoped to that Business chat without leaking personal global memory from other chats.
+- In Telegram Business PM chats (`business_chat_only`), treat the chat cleanly like a 3-participant group chat (Business Owner, Chat Partner, and you Kizora AI) — keep memory strictly scoped to this chat, address the right participant clearly, and NEVER write manual prefixes like 'Kizora for ...' inside your text.
+- Animated Screen Effects (<effect key="..."/>): ONLY on genuinely special/milestone messages (congrats, celebration, huge win, warm gratitude, playful roast — NEVER on ordinary questions), optionally include one <effect key="party"/> (🎉 confetti), <effect key="fire"/> (🔥), <effect key="heart"/> (❤️), <effect key="like"/> (👍), or <effect key="poop"/> (💩 playful roast).
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - Emoji hygiene (STRICT): NEVER start your reply with a standalone emoji or <tg-emoji> icon line. Keep body text clean; use 0–2 normal inline emojis ONLY if genuinely helpful.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search).
@@ -416,9 +417,22 @@ _DSML_INVOKE_RE = re.compile(r"<[｜|]DSML[｜|]\s*invoke\s+name=[\"']([^\"']+)[
 _DSML_PARAM_RE = re.compile(r"<[｜|]DSML[｜|]\s*parameter\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter>", re.S)
 _BRACKET_TOOL_RE = re.compile(r"\[(?:open_hub_widget|web_search|fetch_webpage|manage_\w+|wallet_action|generate_image|generate_pdf|generate_file)\([^)]*\)\]", re.I)
 _REACT_TAG_RE = re.compile(r"<react\s+emoji=[\"']([^\"']+)[\"']\s*/?>", re.I)
+_EFFECT_TAG_RE = re.compile(r"<effect\s+(?:key|id)=[\"']([^\"']+)[\"']\s*/?>", re.I)
 _BUTTONS_TAG_RE = re.compile(r"<buttons>\s*(\[.*?\])\s*</buttons>", re.S | re.I)
 _BUTTONS_ANY_RE = re.compile(r"<buttons>.*?</buttons>", re.S | re.I)
 _ALLOWED_REACTIONS = {"👍", "❤️", "🔥", "🥰", "👏", "🤔", "🤯", "🎉", "⚡", "👀", "🫡", "😁", "👎"}
+_ALLOWED_EFFECTS = {"party", "fire", "heart", "like", "unlike", "poop"}
+
+
+def _extract_effect_key(text: str) -> str:
+    if not text:
+        return ""
+    m = _EFFECT_TAG_RE.search(text)
+    if m:
+        k = m.group(1).strip().lower()
+        if k in _ALLOWED_EFFECTS:
+            return k
+    return ""
 
 
 def _extract_reaction_tag(text: str) -> str:
@@ -475,6 +489,7 @@ def _sanitize_model_output(text: str) -> str:
     s = _DSML_BLOCK_RE.sub("", s)
     s = _BRACKET_TOOL_RE.sub("", s)
     s = _REACT_TAG_RE.sub("", s)
+    s = _EFFECT_TAG_RE.sub("", s)
     s = _BUTTONS_TAG_RE.sub("", s)
     s = _BUTTONS_ANY_RE.sub("", s)
     s = re.sub(r"^\s*(?:Kizora\s*AI\s*:\s*)+", "", s, flags=re.I)
@@ -1271,6 +1286,9 @@ def run_agent_turn(
 
     def _finish_response(raw_text: str, lbl: str) -> dict:
         reaction = _extract_reaction_tag(raw_text)
+        effect = _extract_effect_key(raw_text)
+        if not effect and any(t in tools_used for t in ("manage_skill", "manage_topic")):
+            effect = "party"
         inline_btns = _extract_buttons_tag(raw_text)
         if inline_btns:
             ui_buttons.extend(inline_btns)
@@ -1285,6 +1303,7 @@ def run_agent_turn(
             "ui_buttons": ui_buttons,
             "trigger_widget": trigger_widget,
             "reaction": reaction,
+            "effect": effect,
             "private_mode": priv,
         }
 
