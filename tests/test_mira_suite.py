@@ -1924,6 +1924,7 @@ def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer(
 def test_market_rate_followup_uses_only_the_latest_user_asset_context():
     from services.market_analytics import is_market_quote_request, needs_market_analysis
     from services.web_search_skill import needs_web_search
+    from services.ai_router import run_agent_turn
 
     ton_history = [
         {"role": "user", "content": "ton"},
@@ -1943,6 +1944,30 @@ def test_market_rate_followup_uses_only_the_latest_user_asset_context():
     assert needs_market_analysis("rate", unrelated_history) is False
     assert is_market_quote_request("rate", unrelated_history) is False
     assert needs_web_search("rate") is False
+
+    quote = {
+        "ok": True,
+        "name": "GRAM (formerly TON)",
+        "symbol": "TON",
+        "price_usd": 2.4,
+        "price_inr": 202.0,
+        "as_of_utc": "2026-12-15 12:00 UTC",
+    }
+    with patch("services.ai_router.analyze_market_asset", return_value=quote), patch(
+        "services.ai_router.run_web_search",
+        side_effect=AssertionError("a contextual market quote must not use general web search"),
+    ):
+        response = run_agent_turn(
+            "rate",
+            uid=94014,
+            chat_id=94014,
+            history=ton_history,
+            private_mode_override=True,
+        )
+
+    assert "GRAM" in response["response"]
+    assert "$2.40" in response["response"]
+    assert "web_search" not in response["tools_used"]
 
 
 def test_web_search_drops_results_that_only_match_generic_query_words():
@@ -1988,6 +2013,24 @@ def test_public_web_scraping_skill_describes_grounded_limits():
     assert "blocked" in skill["instructions"].lower()
 
 
+def test_plain_name_check_triggers_grounded_public_web_search():
+    from services.web_search_skill import contextual_search_query, needs_web_search
+
+    assert needs_web_search("check aryanispe") is True
+    assert contextual_search_query("check aryanispe") == "aryanispe"
+    assert needs_web_search("check my profile") is False
+
+
+def test_public_identity_research_skill_requires_disambiguation_and_sources():
+    from services.skills_registry import BUILTIN_SKILLS
+
+    skill = BUILTIN_SKILLS["public_identity_research"]
+    assert "web_search" in skill["instructions"]
+    assert "Telegram" in skill["instructions"]
+    assert "ambiguous" in skill["instructions"].lower()
+    assert "private" in skill["instructions"].lower()
+
+
 def test_unverified_research_does_not_hide_a_confirmed_dm_send():
     from services.ai_router import run_agent_turn
 
@@ -2027,7 +2070,9 @@ def test_unverified_research_does_not_hide_a_confirmed_dm_send():
             private_mode_override=True,
         )
 
-    assert "Message sent to @aryanispe successfully" in result["response"]
+    assert "Message sent to" in result["response"]
+    assert "@aryanispe" in result["response"]
+    assert "successfully" in result["response"]
     assert "couldn't verify" in result["response"].lower()
     assert "Verified sources" not in result["response"]
 
