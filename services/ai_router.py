@@ -36,6 +36,7 @@ from services.web_search_skill import (
     inspect_telegram_profile,
     needs_web_search,
     contextual_search_query,
+    public_telegram_username_candidate,
     run_web_search,
 )
 from services.media_gen import (
@@ -178,7 +179,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - If the user asks about a Telegram @username / t.me link (or asks for "whole details" / "send profile video/photo" in follow-up), inspect their full profile, linked bio channels/bots, linked websites, personal channel, profile audio, photo count, and send their public profile photo/video if requested (or state clearly when only static photos are exposed, without claiming unavailable video/private data). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
 - If the user asks how many PMs / DMs are in their account, use find_dm_contacts(action="list_pms"). Clearly separate tracked Kizora/Business chats from the user's personal Telegram inbox; if personal_inbox_available is false, report it as "not connected" rather than 0. Bot API records cannot enumerate a user's full personal inbox.
 - Public profile and portfolio facts must come only from retrieved page content or cited search results. Never invent location, skills, projects, employers, or social accounts. If a detail is missing, mark it unverified. A portfolio bundle is not published online unless a hosting tool confirms deployment.
-- When asked to check a plain name, search the public web; when given an @handle or t.me link, inspect its public Telegram profile too. Disambiguate people with the same name, verify claims with independent sources when available, cite exact retrieved URLs, and never claim that every site was searched.
+- When asked to check a plain name, search the public web. For a single-token username-shaped lookup such as "check aryanispe", also inspect that exact public Telegram username as a candidate (read-only preview, no Bot API account actions); clearly label it as a username match, not proof of a real-world identity. For multiword names, do not guess a Telegram handle. Disambiguate people with the same name, verify claims with independent sources when available, cite exact retrieved URLs, and never claim that every site was searched.
 - For live research, cite only exact HTTP(S) URLs present in retrieved source blocks; never construct or guess a source URL.
 - In Telegram Business PM chats (`business_chat_only`), act naturally as Kizora AI assisting inside that DM — know clearly WHICH person is currently asking (`User: ...`) and answer for THAT specific person cleanly. NEVER repeat internal system tags or labels like "3-way business chat", "branded mode", "ghost mode", "Partner=you", or "Account Owner" to users, and NEVER end replies with filler sign-offs like "Ready when you are! 🚀".
 - Animated Screen Effects (<effect key="..."/>): ONLY on genuinely special/milestone messages (congrats, celebration, huge win, warm gratitude, playful roast — NEVER on ordinary questions), optionally include one <effect key="party"/> (🎉 confetti), <effect key="fire"/> (🔥), <effect key="heart"/> (❤️), <effect key="like"/> (👍), or <effect key="poop"/> (💩 playful roast).
@@ -2950,6 +2951,13 @@ def run_agent_turn(
     wants_profile_video = bool(re.search(r"\b(?:video|videos|animated)\b", query, re.I))
 
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
+    plain_tg_candidate = (
+        public_telegram_username_candidate(query)
+        if enable_tools and not image_data and not tg_handles
+        else ""
+    )
+    if plain_tg_candidate:
+        tg_handles = [plain_tg_candidate]
     if telegram_research_requested and telegram_target:
         tg_handles = [telegram_target] + [
             handle for handle in tg_handles if handle.lower() != telegram_target.lower()
@@ -2991,8 +2999,16 @@ def run_agent_turn(
                 _SEARCH_POOL.submit(
                     inspect_telegram_profile,
                     h,
-                    config.BOT_TOKEN,
-                    not (telegram_research_requested and h.lower() == telegram_target.lower()),
+                    (
+                        ""
+                        if plain_tg_candidate and h.lower() == plain_tg_candidate.lower()
+                        else config.BOT_TOKEN
+                    ),
+                    (
+                        False
+                        if plain_tg_candidate and h.lower() == plain_tg_candidate.lower()
+                        else not (telegram_research_requested and h.lower() == telegram_target.lower())
+                    ),
                     (target_uid_hint if idx == 0 and target_uid_hint else 0),
                 )
                 for idx, h in enumerate(tg_handles)
@@ -3029,6 +3045,16 @@ def run_agent_turn(
                 tools_used.append("telegram_channel_search")
         if profiles:
             tools_used.append("inspect_telegram_profile")
+            for profile in profiles:
+                if research_requested and any(
+                    profile.get(field)
+                    for field in ("public_preview_available", "display_name", "bio", "extra")
+                ):
+                    _remember_source(
+                        f"Telegram public profile {profile.get('username') or ''}".strip(),
+                        profile.get("url") or "",
+                        research=True,
+                    )
             # Promote linked bio channel posts/media when user asks for channel content from a user's profile
             for pr in profiles:
                 if wants_channel_ask and not pr.get("channel_media") and pr.get("linked_channel_media"):

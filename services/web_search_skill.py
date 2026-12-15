@@ -187,6 +187,22 @@ def contextual_search_query(query: str, history: list | None = None) -> str:
     return clean_search_query(current)[:180]
 
 
+def public_telegram_username_candidate(query: str) -> str:
+    """Treat a single username-shaped token in an explicit lookup as a public handle candidate."""
+    current, _ = _current_turn_text(query)
+    match = _PUBLIC_NAME_LOOKUP_RE.fullmatch(current)
+    if not match:
+        return ""
+    candidate = match.group(1).strip()
+    if (
+        " " in candidate
+        or candidate.lower() in _NON_NAME_LOOKUPS
+        or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{3,31}", candidate)
+    ):
+        return ""
+    return candidate
+
+
 def clean_search_query(raw_query: str) -> str:
     """Strip conversational filler to extract high-precision search keywords."""
     s = (raw_query or "").strip()
