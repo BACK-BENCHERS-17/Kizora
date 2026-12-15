@@ -1921,6 +1921,73 @@ def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer(
     assert "contextual_live_research" in llm_calls[0][0]["content"]
 
 
+def test_market_rate_followup_uses_only_the_latest_user_asset_context():
+    from services.market_analytics import is_market_quote_request, needs_market_analysis
+    from services.web_search_skill import needs_web_search
+
+    ton_history = [
+        {"role": "user", "content": "ton"},
+        {"role": "assistant", "content": "GRAM (formerly TON) live rate"},
+    ]
+    unrelated_history = [
+        {"role": "user", "content": "channel link"},
+        {"role": "assistant", "content": "Here is the channel link."},
+        {"role": "user", "content": "ton"},
+        {"role": "assistant", "content": "GRAM (formerly TON) live rate"},
+        {"role": "user", "content": "check this profile"},
+    ]
+
+    assert needs_market_analysis("rate", ton_history) is True
+    assert is_market_quote_request("rate", ton_history) is True
+    assert needs_web_search("rate", ton_history) is False
+    assert needs_market_analysis("rate", unrelated_history) is False
+    assert is_market_quote_request("rate", unrelated_history) is False
+    assert needs_web_search("rate") is False
+
+
+def test_web_search_drops_results_that_only_match_generic_query_words():
+    from services.web_search_skill import run_web_search
+
+    with (
+        patch("services.web_search_skill._search_crypto_live", return_value=[]),
+        patch("services.web_search_skill._search_fx_live", return_value=[]),
+        patch("services.web_search_skill._search_weather_live", return_value=[]),
+        patch(
+            "services.web_search_skill._search_bing_rss",
+            return_value=[
+                {
+                    "title": "PM Pediatric Care",
+                    "url": "https://pmpediatriccare.com/",
+                    "snippet": "Urgent care for children.",
+                    "source": "Bing Search",
+                },
+                {
+                    "title": "Web Scraping Hosting Service",
+                    "url": "https://scraping.example/hosting",
+                    "snippet": "Hosted web scraping service details.",
+                    "source": "Bing Search",
+                },
+            ],
+        ),
+        patch("services.web_search_skill._search_bing_html", return_value=[]),
+        patch("services.web_search_skill._search_google_news", return_value=[]),
+        patch("services.web_search_skill._search_wikipedia", return_value=[]),
+    ):
+        results = run_web_search("PM him ask about web scraping hosting service details")
+
+    assert [item["url"] for item in results["results"]] == ["https://scraping.example/hosting"]
+    assert "pmpediatriccare.com" not in results["grounded_block"]
+
+
+def test_public_web_scraping_skill_describes_grounded_limits():
+    from services.skills_registry import BUILTIN_SKILLS
+
+    skill = BUILTIN_SKILLS["public_webpage_scraper"]
+    assert "fetch_webpage" in skill["instructions"]
+    assert "public" in skill["instructions"].lower()
+    assert "blocked" in skill["instructions"].lower()
+
+
 def test_native_tool_interim_text_is_not_fed_back_as_answer_content():
     from services.ai_router import run_agent_turn
 
