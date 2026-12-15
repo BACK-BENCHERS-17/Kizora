@@ -1624,6 +1624,50 @@ def test_greeting_does_not_inherit_older_research_or_portfolio_intents():
     assert _is_telegram_news_request("Telegram botnews latest updates", history) is True
 
 
+def test_private_turn_does_not_reload_transcript_after_history_clear(monkeypatch):
+    import bot
+
+    with patch.object(
+        bot,
+        "sync_get_recent_chat_context",
+        return_value=[{"role": "user", "text": "old request"}],
+    ) as recent_context:
+        history = bot._load_turn_history(
+            {"private_mode": False, "chat_history": []},
+            is_pm=True,
+            chat_id=94007,
+            thread_id=0,
+        )
+
+    assert history == []
+    recent_context.assert_not_called()
+
+
+def test_new_chat_menu_clears_the_active_topic_history(monkeypatch):
+    from types import SimpleNamespace
+    import bot
+
+    call = SimpleNamespace(
+        id="callback-1",
+        data="menu_newchat",
+        inline_message_id=None,
+        from_user=SimpleNamespace(id=94007, first_name="Dev"),
+        message=SimpleNamespace(
+            message_id=17,
+            message_thread_id=812,
+            chat=SimpleNamespace(id=94007),
+        ),
+    )
+    with patch.object(bot, "sync_clear_chat_history") as clear_history, \
+         patch.object(bot.bot, "answer_callback_query"), \
+         patch.object(bot, "_build_welcome", return_value="<p>Welcome</p>"), \
+         patch.object(bot, "main_menu_markup", return_value=None), \
+         patch.object(bot, "edit_rich"):
+        bot.handle_callback(call)
+
+    clear_history.assert_called_once_with(94007, thread_id=812)
+
+
 def test_telegram_latest_request_does_not_invent_updates_when_sources_fail():
     from services.ai_router import run_agent_turn
 
