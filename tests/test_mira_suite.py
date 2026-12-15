@@ -48,15 +48,30 @@ class _FakeCollection:
     def __init__(self):
         self.docs = []
 
+    def create_index(self, *args, **kwargs):
+        return "fake_index"
+
+    @staticmethod
+    def _lookup(doc, key):
+        value = doc
+        for part in key.split("."):
+            if isinstance(value, dict) and part in value:
+                value = value[part]
+            elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
+                value = value[int(part)]
+            else:
+                return False, None
+        return True, value
+
     def _match(self, doc, query):
         for k, v in query.items():
             if isinstance(v, dict):
-                val = doc.get(k)
+                present, val = self._lookup(doc, k)
                 if "$lte" in v and not (val is not None and val <= v["$lte"]):
                     return False
-                if "$ne" in v and val == v["$ne"]:
+                if "$ne" in v and (val == v["$ne"] or (isinstance(val, list) and v["$ne"] in val)):
                     return False
-                if "$exists" in v and ((k in doc) != bool(v["$exists"])):
+                if "$exists" in v and (present != bool(v["$exists"])):
                     return False
             elif doc.get(k) != v:
                 return False
@@ -91,6 +106,7 @@ class _FakeCollection:
 
     def update_one(self, query, update, upsert=False):
         target = None
+        inserted = False
         for d in self.docs:
             if self._match(d, query):
                 target = d
@@ -98,8 +114,15 @@ class _FakeCollection:
         if target is None:
             if not upsert:
                 return
-            target = {"_id": ObjectId(), **query}
+            target = {
+                "_id": ObjectId(),
+                **{k: v for k, v in query.items() if not isinstance(v, dict) and "." not in k},
+            }
             self.docs.append(target)
+            inserted = True
+
+        if inserted and "$setOnInsert" in update:
+            target.update(update["$setOnInsert"])
 
         if "$set" in update:
             for k, v in update["$set"].items():
@@ -127,6 +150,8 @@ class _FakeCollection:
                     sl = spec.get("$slice")
                     if isinstance(sl, int) and sl < 0:
                         container[field_key] = arr[sl:]
+                else:
+                    arr.append(spec)
 
     def delete_one(self, query):
         for i, d in enumerate(self.docs):
@@ -408,15 +433,57 @@ def test_telegram_start_webhook_end_to_end():
 
 
 def test_rich_widget_and_live_web_search_formatting():
-    from services.tg_ui import build_kizora_hub_widget, btn, rows_markup
+    from services.tg_ui import (
+        _dict_to_telebot_markup,
+        _serialize_markup,
+        build_kizora_hub_widget,
+        btn,
+        rows_markup,
+        send_rich,
+        set_premium_emojis_enabled,
+    )
     from services.ai_router import web_search_free
+    set_premium_emojis_enabled(True)
 
     widget_html = build_kizora_hub_widget("Arjun", "pro", "Kizora Pro", 100, False)
-    assert len(widget_html) < 4096
+    assert len(widget_html) < 16384
     assert "Kizora AI" in widget_html and "Mira" not in widget_html
+    assert "@keyframes mascot-float" in widget_html and "data:image/png;base64," in widget_html
+    escaped_widget = build_kizora_hub_widget("<script>alert(1)</script>", "pro", "Kizora Pro", 100, False)
+    assert "<script>" not in escaped_widget
 
     mk = rows_markup([[btn("Copy", copy_text="EQ_TEST", style="primary")]])
     assert mk["inline_keyboard"][0][0]["copy_text"] == {"text": "EQ_TEST"}
+    fallback_markup = _dict_to_telebot_markup(rows_markup([
+        [btn("Copy", copy_text="EQ_TEST"), btn("Open", web_app_url="https://example.com")]
+    ])).to_dict()
+    assert fallback_markup["inline_keyboard"][0][0]["copy_text"]["text"] == "EQ_TEST"
+    assert fallback_markup["inline_keyboard"][0][1]["web_app"]["url"] == "https://example.com"
+    with patch("services.tg_ui._api_call", side_effect=[
+        {"ok": False, "description": "Rich messages unavailable"},
+        {"ok": True, "result": {"message_id": 41}},
+    ]) as api_call:
+        send_rich(None, 9201, "Copy this address", reply_markup=mk)
+    assert api_call.call_args_list[1].args[1]["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"] == "EQ_TEST"
+    with patch("services.tg_ui._api_call", side_effect=[
+        {"ok": False, "description": "Bad Request: invalid message_thread_id"},
+        {"ok": True, "result": {"message_id": 42}},
+    ]) as api_call:
+        send_rich(None, -1009201, "Stay in this topic", message_thread_id=88)
+    assert api_call.call_args_list[-1].args[0] == "sendMessage"
+    assert api_call.call_args_list[-1].args[1]["message_thread_id"] == 88
+
+    from services.tg_ui import upgrade_emojis_to_premium
+    lightning = upgrade_emojis_to_premium(
+        '<tg-emoji emoji-id="6124946122298368905">⚡</tg-emoji>'
+    )
+    assert lightning == "⚡" and "<tg-emoji" not in lightning
+
+    custom_button = btn("📈 Weekly Chart", callback_data="chart", emoji_key="chart_up")
+    assert custom_button["text"] == "Weekly Chart"
+    stripped = _serialize_markup(rows_markup([[custom_button]]), strip_icons=True)
+    assert stripped["inline_keyboard"][0][0]["text"] == "Weekly Chart"
+    assert "icon_custom_emoji_id" not in stripped["inline_keyboard"][0][0]
 
     # Verify multi-source search parses Bing RSS + News RSS + CoinGecko cleanly
     class _FakeResp:
@@ -446,7 +513,7 @@ def test_autonomous_tools_topics_and_live_theme():
     theme_web = pick_question_theme("Create a table of my site iflex.eu.cc or iflexvault.pto")
     assert theme_web["icon_key"] == "globe" and theme_web["reaction"] == "🌐"
     theme_code = pick_question_theme("Fix this python bug in my api")
-    assert theme_code["icon_key"] == "code" and theme_code["reaction"] == "⚡"
+    assert theme_code["icon_key"] == "code" and theme_code["reaction"] == "💻"
 
     statuses = []
     fake_msgs = iter([
@@ -586,7 +653,63 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     db_mod.sync_log_chat_message(9911, 1001, "Client", "user", "Price please?", is_business=True)
     db_mod.sync_log_chat_message(9911, 8063, "Dev", "user", "reply his all msgs", is_business=True)
     ctx = db_mod.sync_get_recent_chat_context(9911, limit=10)
-    assert len(ctx) == 2 and ctx[0]["text"] == "Price please?"
+    assert len(ctx) == 2 and all(r["text"] == "" and r["text_redacted"] for r in ctx)
+    assert all(not row["text"] for row in db_mod.get_sync_db().chat_logs.find({}))
+
+
+def test_media_generation_reports_missing_huggingface_auth(monkeypatch):
+    import config
+    from services.media_gen import generate_image_flux, generate_video_ltx
+
+    monkeypatch.setattr(config, "HF_TOKEN", "")
+    image = generate_image_flux("a red kite", download_bytes=False)
+    video = generate_video_ltx("a red kite over a field", download_bytes=False)
+    assert image["status"] == "error" and "HF_TOKEN" in image["message"]
+    assert video["status"] == "error" and "HF_TOKEN" in video["message"]
+
+
+def test_ltx_can_animate_a_user_photo(monkeypatch):
+    import config
+    import services.media_gen as media_gen
+
+    monkeypatch.setattr(config, "HF_TOKEN", "test-token")
+
+    class _Upload:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return ["/tmp/kizora_source.jpg"]
+
+    monkeypatch.setattr(media_gen._MEDIA_HTTP, "post", lambda *args, **kwargs: _Upload())
+    submitted = {}
+
+    def _fake_generate(base_url, endpoint, payload, timeout):
+        submitted.update({"endpoint": endpoint, "payload": payload})
+        return [{"video": {"url": "https://example.com/animated.mp4"}}]
+
+    monkeypatch.setattr(media_gen, "_call_gradio_sse", _fake_generate)
+    result = media_gen.generate_video_ltx("Make the person wave", image_bytes=b"source", download_bytes=False)
+    assert result["status"] == "success"
+    assert submitted["payload"][2] == "/tmp/kizora_source.jpg"
+    assert submitted["payload"][6] == "image-to-video"
+
+
+def test_explicit_button_requests_get_working_actions():
+    from services.ai_router import run_agent_turn
+
+    with patch(
+        "services.ai_router.call_free_llm",
+        return_value=("<p>Choose the AI model that fits your task.</p>", "Kizora Pro"),
+    ):
+        result = run_agent_turn("show me buttons for AI models", uid=9201, enable_tools=False)
+
+    assert result["ui_buttons"] == [{
+        "text": "Choose AI Mode",
+        "callback_data": "kizora_models",
+        "style": "primary",
+    }]
+    assert result["effect"] == ""
 
 
 def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
@@ -599,7 +722,7 @@ def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
 
     # Live thinking enabled for every non-command chat message across PM, Business PM & Groups
     assert should_show_thinking("/start") is False
-    assert should_show_thinking("hi") is True
+    assert should_show_thinking("hi") is False
     assert should_show_thinking("how many pms in mine acc") is True
     assert should_show_thinking("search gold rate in india today") is True
     assert should_show_thinking("create a table of my site example.com") is True
@@ -679,6 +802,8 @@ def test_emoji_restraint_dsml_parse_sticker_id_gating_and_self_training():
     parsed = _extract_dsml_call(dsml_raw)
     assert parsed == ("fetch_webpage", {"url": "https://example.com"})
     assert _sanitize_model_output(dsml_raw) == ""
+    emoji_output = _sanitize_model_output("<p>⚡ Ready <tg-emoji emoji-id='1'>✨</tg-emoji></p>")
+    assert "⚡" not in emoji_output and "✨" not in emoji_output and "<tg-emoji" not in emoji_output
 
     # 3. AnimatedThinkingCard.stream_finish must NOT force <tg-emoji> at the start of every message
     sent = []
@@ -717,22 +842,32 @@ def test_emoji_restraint_dsml_parse_sticker_id_gating_and_self_training():
 
 
 def test_business_pm_modes_isolated_history_osint_and_flux_video():
-    from services.memory_service import add_memory, build_memory_context
+    from services.memory_service import (
+        add_memory,
+        build_memory_context,
+        extract_client_business_facts,
+    )
     from services.web_search_skill import extract_telegram_handles, inspect_telegram_profile
     from services.media_gen import generate_image_flux, generate_video_ltx
 
     # 1. Business PM history & memory isolation (never leaks personal memory or Bot PM chat logs)
     add_memory(8063, "My personal secret pin is 4455", category="note", chat_id=0)
     add_memory(8063, "Client asked about payment gateway", category="note", chat_id=998811)
+    db_mod.sync_upsert_business_client_meta(8063, 998811, "Client", "Our company offers payment gateway integration")
+    saved_facts = extract_client_business_facts(8063, 998811, "Our company offers payment gateway integration.")
+    assert saved_facts == ["Client business: payment gateway integration"]
     biz_mem = build_memory_context(8063, "secret pin payment", chat_id=998811, chat_only=True)
     assert "4455" not in biz_mem
-    assert "payment gateway" in biz_mem
+    assert "payment gateway integration" in biz_mem
+    assert "Client asked about payment gateway" not in biz_mem
+    assert extract_client_business_facts(8063, 998811, "Our company offers payment gateway, call me at +1 555 123 4567.") == []
 
     db_mod.sync_log_chat_message(998811, 8063, "Dev", "user", "Bot PM private note", is_business=False)
     db_mod.sync_log_chat_message(998811, 1002, "Client", "user", "Business DM hello", is_business=True)
     biz_ctx = db_mod.sync_get_recent_chat_context(998811, limit=10, is_business=True)
     bot_ctx = db_mod.sync_get_recent_chat_context(998811, limit=10, is_business=False)
-    assert [r["text"] for r in biz_ctx] == ["Business DM hello"]
+    assert [r["text"] for r in biz_ctx] == [""]
+    assert biz_ctx[0]["text_redacted"] is True
     assert [r["text"] for r in bot_ctx] == ["Bot PM private note"]
 
     # 2. Business owner mapping + 3 response modes (branded / ghost / private)
@@ -780,6 +915,306 @@ def test_business_pm_modes_isolated_history_osint_and_flux_video():
     assert vid["status"] == "success" and vid["video_url"].endswith(".mp4")
 
 
+def test_client_business_memory_is_bounded_owner_scoped_and_reviewable():
+    from services.ai_router import _execute_tool, run_agent_turn
+    from services.memory_service import is_private_mode
+
+    owner_uid, client_chat_id = 91001, 92002
+    db_mod.sync_upsert_business_client_meta(owner_uid, client_chat_id, "Client A", "We build a dashboard")
+    with patch("services.ai_router.call_free_llm", return_value=("<p>Got it.</p>", "Kizora Pro")):
+        turn = run_agent_turn(
+            "Our company offers a secure invoice API.",
+            uid=owner_uid,
+            chat_id=client_chat_id,
+            speaker_uid=client_chat_id,
+            business_chat_only=True,
+            private_mode_override=False,
+            enable_tools=False,
+        )
+    assert turn["status"] == "success"
+    assert db_mod.sync_list_client_business_facts(owner_uid, client_chat_id) == [
+        "Client business: a secure invoice API"
+    ]
+    assert db_mod.sync_clear_client_business_facts(owner_uid, client_chat_id) == 1
+
+    assert db_mod.sync_add_client_business_fact(owner_uid, client_chat_id, "Client work: dashboard", max_facts=2)
+    assert db_mod.sync_add_client_business_fact(owner_uid, client_chat_id, "Client preference: weekly report", max_facts=2)
+    assert db_mod.sync_add_client_business_fact(owner_uid, client_chat_id, "Client work: dashboard", max_facts=2)
+    assert not db_mod.sync_add_client_business_fact(owner_uid, client_chat_id, "Client deadline: next month", max_facts=2)
+    assert len(db_mod.sync_list_client_business_facts(owner_uid, client_chat_id)) == 2
+
+    denied = _execute_tool(
+        "manage_memory",
+        {"action": "clear_client", "client_chat_id": client_chat_id},
+        uid=owner_uid,
+        chat_id=client_chat_id,
+        is_business=True,
+        speaker_uid=client_chat_id,
+        user_query="forget all facts",
+    )
+    assert "error" in denied
+    setting_denied = _execute_tool(
+        "manage_settings",
+        {"action": "update", "private_mode": True},
+        uid=owner_uid,
+        chat_id=client_chat_id,
+        is_business=True,
+        speaker_uid=client_chat_id,
+    )
+    skill_denied = _execute_tool(
+        "manage_skill",
+        {"action": "create", "name": "client_override", "description": "x", "instructions": "y"},
+        uid=owner_uid,
+        chat_id=client_chat_id,
+        is_business=True,
+        speaker_uid=client_chat_id,
+    )
+    assert setting_denied["ok"] is False and skill_denied["ok"] is False
+    assert is_private_mode(owner_uid) is False
+    listed = _execute_tool(
+        "manage_memory",
+        {"action": "list_client", "client_chat_id": client_chat_id},
+        uid=owner_uid,
+        chat_id=owner_uid,
+        speaker_uid=owner_uid,
+    )
+    assert len(listed["business_facts"]) == 2
+    needs_confirmation = _execute_tool(
+        "manage_memory",
+        {"action": "clear_client", "client_chat_id": client_chat_id},
+        uid=owner_uid,
+        chat_id=owner_uid,
+        speaker_uid=owner_uid,
+        user_query="review these facts",
+    )
+    assert "error" in needs_confirmation and len(db_mod.sync_list_client_business_facts(owner_uid, client_chat_id)) == 2
+    cleared = _execute_tool(
+        "manage_memory",
+        {"action": "clear_client", "client_chat_id": client_chat_id},
+        uid=owner_uid,
+        chat_id=owner_uid,
+        speaker_uid=owner_uid,
+        user_query="forget all business facts for client",
+    )
+    assert cleared["cleared"] == 2
+    assert db_mod.sync_list_client_business_facts(owner_uid, client_chat_id) == []
+
+
+def test_business_history_purge_requires_owner_confirmation_and_is_scoped():
+    from services.ai_router import _execute_tool
+
+    owner_uid, client_chat_id, other_owner = 93001, 93002, 93003
+    db_mod.sync_save_tg_account(owner_uid, username="owner", business_conn_id="bc_owner")
+    db_mod.sync_upsert_business_client_meta(owner_uid, client_chat_id, "Client B", "Old CRM text")
+    db_mod.sync_add_client_business_fact(owner_uid, client_chat_id, "Client work: dashboard", max_facts=25)
+    fake_db = db_mod.get_sync_db()
+    fake_db.business_crm.update_one(
+        {"key": f"crm:{owner_uid}:{client_chat_id}"},
+        {"$set": {"last_message": "Old CRM text"}},
+    )
+    fake_db.chat_logs.insert_one({
+        "chat_id": client_chat_id,
+        "uid": client_chat_id,
+        "owner_uid": owner_uid,
+        "business_conn_id": "bc_owner",
+        "is_business": True,
+        "text": "Old client message",
+    })
+    fake_db.chat_logs.insert_one({
+        "chat_id": other_owner,
+        "uid": other_owner,
+        "owner_uid": other_owner,
+        "business_conn_id": "bc_other",
+        "is_business": True,
+        "text": "Other owner's message",
+    })
+
+    pending = _execute_tool(
+        "manage_memory",
+        {"action": "purge_business_history"},
+        uid=owner_uid,
+        chat_id=owner_uid,
+        speaker_uid=owner_uid,
+        user_query="purge my Business history",
+    )
+    assert pending["confirmation_required"] is True
+    assert fake_db.chat_logs.find_one({"owner_uid": owner_uid})["text"] == "Old client message"
+
+    result = _execute_tool(
+        "manage_memory",
+        {"action": "purge_business_history", "confirmation": "PURGE BUSINESS HISTORY"},
+        uid=owner_uid,
+        chat_id=owner_uid,
+        speaker_uid=owner_uid,
+        user_query="confirm purge Business history",
+    )
+    assert result["redacted_records"] == 2
+    assert fake_db.chat_logs.find_one({"owner_uid": owner_uid})["text"] == ""
+    assert fake_db.chat_logs.find_one({"owner_uid": other_owner})["text"] == "Other owner's message"
+    assert db_mod.sync_list_client_business_facts(owner_uid, client_chat_id) == ["Client work: dashboard"]
+
+
+def test_feature_gap_is_reported_without_user_content():
+    from services.ai_router import run_agent_turn
+
+    replies = iter([
+        (
+            '<tool_call>{"tool":"generate_image","args":{"prompt":"private client proposal"}}</tool_call>',
+            "Kizora Pro",
+        ),
+        ("<p>The image service is not configured.</p>", "Kizora Pro"),
+    ])
+    with patch("services.ai_router.call_free_llm", side_effect=lambda *a, **kw: next(replies)), patch(
+        "services.ai_router.generate_image_free",
+        return_value={"status": "error", "message": "HF_TOKEN is required."},
+    ):
+        result = run_agent_turn(
+            "Generate a private client proposal image",
+            uid=94001,
+            chat_id=94001,
+        )
+    assert result["feature_gap"] == {
+        "capability": "generate_image",
+        "reason_code": "provider_not_configured",
+    }
+    assert "private client proposal" not in repr(result["feature_gap"])
+
+
+def test_feature_gap_owner_alert_waits_for_acknowledgement():
+    import bot
+
+    owner_uid = 94002
+    gap = {"capability": "generate_video", "reason_code": "timeout"}
+    with patch("bot.send_rich", return_value=object()) as send:
+        assert bot._notify_owner_feature_gap(owner_uid, gap, current_chat_id=94003) is True
+        assert bot._notify_owner_feature_gap(owner_uid, gap, current_chat_id=94003) is False
+        assert send.call_count == 1
+        markup = send.call_args.kwargs["reply_markup"].to_dict()
+        token = markup["inline_keyboard"][0][0]["callback_data"]
+        action = db_mod.sync_get_action_token(token)
+        assert action["action"] == "ack_feature_gap" and action["_uid"] == owner_uid
+        assert db_mod.sync_ack_feature_gap_alert(owner_uid + 1, "generate_video") is False
+        assert db_mod.sync_ack_feature_gap_alert(owner_uid, "generate_video") is True
+        assert bot._notify_owner_feature_gap(owner_uid, gap, current_chat_id=94003) is True
+        assert send.call_count == 2
+
+
+def test_portfolio_request_builds_source_bounded_download_without_llm_claims():
+    import io
+    import zipfile
+    from services.ai_router import run_agent_turn
+
+    history = [
+        {"role": "user", "content": "Can you publish a normal portfolio web?"},
+        {"role": "assistant", "content": "I can make it."},
+    ]
+    page = {
+        "url": "https://iflexvault.pro/",
+        "host": "iflexvault.pro",
+        "status_code": 200,
+        "title": "iFlexVault",
+        "h1": "iFlexVault",
+        "meta_description": "Developer profile from the public site.",
+        "content": "iFlexVault. Developer. Mumbai. I am here to code.",
+    }
+    with patch("services.ai_router.fetch_webpage_text", return_value=page) as fetch, patch(
+        "services.ai_router.call_free_llm",
+        side_effect=AssertionError("portfolio generation must be code-gated"),
+    ):
+        result = run_agent_turn(
+            "From iflexvault.pro get the details",
+            uid=94004,
+            chat_id=94004,
+            history=history,
+        )
+
+    assert fetch.called
+    assert "build_portfolio" in result["tools_used"]
+    assert "not been published online" in result["response"]
+    assert len(result["pdfs"]) == 1
+    bundle = result["pdfs"][0]
+    with zipfile.ZipFile(io.BytesIO(bundle["bytes"])) as zf:
+        assert set(zf.namelist()) == {"index.html", "style.css", "README.txt"}
+        html_doc = zf.read("index.html").decode("utf-8")
+        assert "iFlexVault" in html_doc and "Developer profile from the public site." in html_doc
+        assert "React Native" not in html_doc and "Gravatar Profile API Demo" not in html_doc
+        assert "Mumbai" in html_doc
+
+
+def test_visible_business_profile_media_uses_partner_uid():
+    from services.ai_router import _execute_tool
+
+    seen = {}
+
+    def fake_profile(username="", bot_token="", deep=True, known_uid=0):
+        seen.update({"username": username, "known_uid": known_uid})
+        return {
+            "username": "@DpxDev07",
+            "display_name": "Dpx",
+            "profile_photo_file_ids": ["fid-1", "fid-2"],
+            "profile_photo_file_id": "fid-1",
+        }
+
+    with patch("services.ai_router.inspect_telegram_profile", side_effect=fake_profile):
+        result = _execute_tool(
+            "inspect_telegram_profile",
+            {"username": "@DpxDev07", "send_all": True},
+            uid=8867554878,
+            chat_id=8352,
+            is_business=True,
+            user_query="kizora send all pics of dpx",
+            speaker_uid=8867554878,
+            partner_uid_hint=8352,
+        )
+
+    assert seen["known_uid"] == 8352
+    assert result["_image_urls"] == ["fid-1", "fid-2"]
+
+
+def test_sticker_id_download_and_resend_use_only_replied_sticker():
+    from types import SimpleNamespace
+    import bot
+    from services.tg_ui import extract_sticker_details
+
+    sticker = SimpleNamespace(
+        file_id="reusable-file-id",
+        file_unique_id="unique-file-id",
+        set_name="OwnerPack",
+        emoji="",
+        file_size=8,
+        is_animated=False,
+        is_video=False,
+        file_name="",
+    )
+    msg = SimpleNamespace(
+        chat=SimpleNamespace(id=94005),
+        message_id=77,
+        reply_to_message=SimpleNamespace(sticker=sticker),
+        sticker=None,
+        message_thread_id=None,
+        business_connection_id=None,
+    )
+    details = extract_sticker_details(msg)
+    with patch("bot.send_rich") as send_card:
+        assert bot._handle_replied_sticker_request(msg, "sticker id", details) is True
+    assert "reusable-file-id" in send_card.call_args.args[2]
+    assert "unique-file-id" in send_card.call_args.args[2]
+    assert "✨" not in send_card.call_args.args[2]
+
+    with patch.object(bot.bot, "get_file", return_value=SimpleNamespace(file_path="stickers/a.webp")), patch.object(
+        bot.bot, "download_file", return_value=b"sticker-bytes"
+    ), patch.object(bot.bot, "send_document") as send_file:
+        assert bot._handle_replied_sticker_request(msg, "download sticker", details) is True
+    assert send_file.call_args.args[0] == 94005
+
+    with patch("bot._api_call", return_value={"ok": True}) as api_call:
+        assert bot._handle_replied_sticker_request(msg, "send sticker", details) is True
+    assert api_call.call_args.args[1] == {
+        "chat_id": 94005,
+        "sticker": "reusable-file-id",
+    }
+
+
 def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
     from services.ai_router import _execute_tool
     from services.tg_ui import buttons_from_tool_specs, create_topic
@@ -813,9 +1248,13 @@ def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
     assert dm_act and dm_act["action"] == "send_dm" and dm_act["text"] == "Hey Dev!"
 
     # 4. Topic tags, icons, and strict thread_id=0 vs topic isolation
-    with patch("services.tg_ui._api_call", return_value={"ok": True, "result": {"message_thread_id": 88, "name": "[Code] API Fixes"}}):
+    with patch("services.tg_ui.premium_emojis_enabled", return_value=False), patch(
+        "services.tg_ui._api_call",
+        return_value={"ok": True, "result": {"message_thread_id": 88, "name": "[Code] API Fixes"}},
+    ) as topic_api:
         t_res = create_topic(8063, "API Fixes", icon_key="code", tag="Code")
-    assert t_res["ok"] and t_res["tag"] == "Code" and t_res["icon_key"] == "code"
+    assert t_res["ok"] and t_res["tag"] == "Code" and t_res["icon_key"] == ""
+    assert "icon_custom_emoji_id" not in topic_api.call_args.args[1]
     assert len(db_mod.sync_list_topics_meta(8063)) == 1
 
     db_mod.sync_log_chat_message(8063, 8063, "Dev", "user", "main chat msg", thread_id=0, is_business=False)
@@ -838,7 +1277,7 @@ def test_dynamic_buttons_dm_contact_finder_topics_tags_and_thread_isolation():
         return {"ok": True, "result": {"message_id": 77}}
     with patch("services.tg_ui._api_call", side_effect=_fake_api):
         send_rich(None, 8063, "Congrats!", effect_key="party")
-    assert sent_payloads[0].get("message_effect_id") == "5046509860389126442"
+    assert "message_effect_id" not in sent_payloads[0]
 
 
 def test_thinking_in_place_edit_and_market_technicals():
@@ -907,7 +1346,7 @@ def test_thinking_in_place_edit_and_market_technicals():
     png = render_technical_chart_png(sample_meta, candles)
     assert png and png[:4] == b"\x89PNG"
 
-    # AnimatedThinkingCard: uses native <tg-thinking> sendRichMessageDraft in PM/Topics + in-place edit in Groups/Business PM
+    # Thinking status uses one concise draft and updates only when the stage changes.
     calls = []
     def _fake_tg(method, payload):
         calls.append((method, dict(payload)))
@@ -921,7 +1360,8 @@ def test_thinking_in_place_edit_and_market_technicals():
 
     methods = [m for m, _ in calls]
     assert methods[0] == "sendRichMessageDraft"
-    assert "<tg-thinking>" in calls[0][1]["rich_message"]["html"]
+    assert "<tg-thinking>" not in calls[0][1]["rich_message"]["html"]
+    assert "1s" not in calls[0][1]["rich_message"]["html"]
     # No half-chopped plain_preview ('▌') should be emitted in draft before full rich answer
     assert not any("▌" in str(p.get("rich_message", {}).get("html", "")) for _, p in calls)
     assert methods[-1] == "sendRichMessage"
@@ -969,7 +1409,7 @@ def test_thinking_in_place_edit_and_market_technicals():
             chat=SimpleNamespace(id=5567),
             reply_to_message=SimpleNamespace(from_user=SimpleNamespace(id=8063), text="TON Spot Price: $0.77"),
         )
-        assert bot_mod._is_kizora_addressed(hist_reply_msg, "target kya hai") is True
+        assert bot_mod._is_kizora_addressed(hist_reply_msg, "target kya hai") is False
 
     # Universal Stars invoice dispatch (works in Bot PM + Business PM via create_invoice_link)
     with patch.object(bot_mod.bot, "create_invoice_link", return_value="https://t.me/$fake_stars_link"), \
@@ -1000,6 +1440,10 @@ def test_thinking_in_place_edit_and_market_technicals():
     pm_stats = db_mod.sync_list_account_pms(owner_uid=9901)
     assert pm_stats["business_connected"] is True
     assert pm_stats["total_business_pms"] >= 1
+    assert pm_stats["pm_definitions"]["business"].startswith("External DMs")
+    assert pm_stats["personal_inbox_available"] is False
+    assert pm_stats["personal_inbox_count"] is None
+    assert "not zero" in pm_stats["limitation_note"]
 
     # Rich HTML preservation: <tg-thinking> stripped from sendRichMessage, force_rich_only fallback keeps rich via delete+sendRichMessage
     from services.ai_router import _compact_history_turns, _shrink_messages_for_413
@@ -1061,7 +1505,7 @@ def test_thinking_in_place_edit_and_market_technicals():
 def test_off_topic_discipline_premium_emojis_and_guest_calls():
     from types import SimpleNamespace
     from services.ai_router import _execute_tool
-    from services.tg_ui import buttons_from_tool_specs, upgrade_emojis_to_premium
+    from services.tg_ui import buttons_from_tool_specs, create_topic, upgrade_emojis_to_premium
     import bot as bot_mod
 
     # 1. Unrequested topic creation is blocked so ordinary questions stay cleanly in Off-topic
@@ -1075,6 +1519,23 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
             user_query="ton rate today",
         )
         assert res_off.get("ok") is False and res_off.get("kept_off_topic") is True
+        res_project = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "New Workspace", "tag": "Work"},
+            uid=8801,
+            chat_id=8801,
+            message_thread_id=None,
+            user_query="new project: prepare a dashboard",
+        )
+        assert res_project.get("kept_off_topic") is True
+        res_missing_context = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "Unrequested", "tag": ""},
+            uid=8801,
+            chat_id=8801,
+            user_query="",
+        )
+        assert res_missing_context.get("kept_off_topic") is True
         assert mock_create.call_count == 0
 
     # Explicit request still creates topic with verified Topics sticker ID
@@ -1089,7 +1550,17 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
             user_query="create a new topic for TON Lab",
         )
         assert res_on.get("ok") is True and res_on.get("message_thread_id") == 505
-        assert topic_calls[0][1]["icon_custom_emoji_id"] == "5377690785674175481"
+        assert "icon_custom_emoji_id" not in topic_calls[0][1]
+
+    topic_fallback_calls = []
+    def _topic_create(method, payload):
+        topic_fallback_calls.append((method, dict(payload)))
+        return {"ok": True, "result": {"message_thread_id": 506, "name": payload["name"]}}
+    with patch("services.tg_ui._api_call", side_effect=_topic_create):
+        fallback_topic = create_topic(8801, "Code Notes", icon_key="code")
+    assert fallback_topic["ok"]
+    assert len(topic_fallback_calls) == 1
+    assert topic_fallback_calls[0][1]["name"] == "Code Notes"
 
     # 2. Expanded curated Telegram Premium emoji upgrader upgrades headings cleanly without touching <code>
     sample_html = '<h3>📈 Market Brief</h3><p>🔥 Strong trend! <code>📈</code></p><tg-emoji emoji-id="6125069714277278817">✨</tg-emoji>'
@@ -1098,7 +1569,7 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
     assert '<tg-emoji emoji-id="5312241539987020022">🔥</tg-emoji>' in upgraded
     assert "<code>📈</code>" in upgraded
     kb_auto = buttons_from_tool_specs([{"text": "Weekly Chart", "prompt": "give weekly chart", "style": "primary"}], uid=8801)
-    assert kb_auto["inline_keyboard"][0][0]["icon_custom_emoji_id"] == "5350305691942788490"
+    assert "icon_custom_emoji_id" not in kb_auto["inline_keyboard"][0][0]
 
     # 3. Direct @KizoraAi guest_message + inline_message_id callback roundtrip
     with patch.object(bot_mod, "_get_bot_identity", return_value=(9111598464, "KizoraAi")):
@@ -1189,7 +1660,7 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
     min_card = AnimatedThinkingCard(None, 8063, business_connection_id="bc_1", enabled=True, minimal_mode=True)
     with patch("services.tg_ui._api_call", return_value={"ok": True, "result": {"message_id": 701}}):
         min_card.start("Inspecting secret tool...")
-        assert "Thinking..." in min_card._render_thinking_html(draft_mode=False)
+        assert "Working on it..." in min_card._render_thinking_html(draft_mode=False)
         assert "secret tool" not in min_card._render_thinking_html(draft_mode=False)
         min_card.update("Another internal step")
         assert len(min_card._stages) == 1
@@ -1207,6 +1678,7 @@ def test_pm_counting_across_reconnects_crm_storage_and_identity_isolation():
     db_mod.sync_save_tg_account(9501, username="ownerbiz", first_name="Khushi", business_conn_id="conn_old")
     db_mod.sync_log_chat_message(7701, 7701, "Payal", "user", "Need API payment rate", is_business=True, business_conn_id="conn_old", owner_uid=9501, chat_title="Payal")
     db_mod.sync_upsert_business_client_meta(9501, 7701, "Payal", "Need API payment rate", partner_username="payal_u", conn_id="conn_old")
+    db_mod.sync_add_client_business_fact(9501, 7701, "Client need: API payment rates", max_facts=25)
     # Reconnect Business with a brand-new connection ID
     db_mod.sync_save_tg_account(9501, username="ownerbiz", first_name="Khushi", business_conn_id="conn_new")
 
@@ -1226,7 +1698,8 @@ def test_pm_counting_across_reconnects_crm_storage_and_identity_isolation():
 
     # Owner can read client chat & talk directly via send_now
     rd = _execute_tool("find_dm_contacts", {"action": "read_chat", "name_query": "Payal"}, uid=9501, chat_id=9501, speaker_uid=9501)
-    assert rd["ok"] is True and rd["messages"]
+    assert rd["ok"] is True and rd["recent_messages"] == []
+    assert rd["business_facts"] == ["Client need: API payment rates"]
     with patch("services.tg_ui.send_rich") as mock_send:
         sn = _execute_tool("find_dm_contacts", {"action": "send_now", "name_query": "Payal", "message_text": "Hello Payal, sharing API rates!"}, uid=9501, chat_id=9501, speaker_uid=9501)
     assert sn["ok"] is True and sn["sent_to"] == "Payal" and mock_send.call_count == 1
@@ -1364,9 +1837,15 @@ def test_group_and_supergroup_handling(monkeypatch):
     ]
 
     reply_to_msgs = []
+    topic_fallback_sends = []
     with patch.object(tg_ui._TG_HTTP, "post", side_effect=fake_tg_post), \
          patch.object(bot, "run_agent_turn", side_effect=fake_turn), \
          patch.object(bot.bot, "send_chat_action", return_value=True), \
+         patch.object(
+             bot.bot,
+             "send_message",
+             side_effect=lambda *args, **kwargs: topic_fallback_sends.append(dict(kwargs)) or MagicMock(message_id=777),
+         ), \
          patch.object(bot.bot, "reply_to", side_effect=lambda m, txt, **kw: reply_to_msgs.append(txt)), \
          patch.object(bot.bot, "get_chat_member", side_effect=RuntimeError("400 user not found")):
         for idx, p in enumerate(updates):
@@ -1374,6 +1853,9 @@ def test_group_and_supergroup_handling(monkeypatch):
             bot.bot.process_new_updates([telebot.types.Update.de_json(p)])
             if idx != 5:  # All AI messages must send a Telegram reply
                 assert any(m in ("sendRichMessage", "editMessageText") for m, _ in tg_calls), f"No reply for case {idx+1}"
+
+        assert any(send.get("message_thread_id") == 999 for send in topic_fallback_sends)
+        assert all(send.get("message_thread_id") is not None for send in topic_fallback_sends)
 
         # Anonymous admin /chatbot on enabled auto-reply cleanly without "Cannot verify admin status"
         assert db_mod.sync_get_chatbot_enabled(-1001234567890) is True
@@ -1454,6 +1936,7 @@ def test_telegram_bot_api_10_features(monkeypatch):
 
     # 3. Group /help sends ephemeral message to receiver_user_id + /start bizChat<id> deep link works
     db_mod.sync_log_chat_message(7755, 7755, "ClientZ", "user", "Need API pricing", is_business=True, business_conn_id="bc1")
+    db_mod.sync_upsert_business_client_meta(8063, 7755, "ClientZ", "Need API pricing", conn_id="bc1")
     with patch.object(tg_ui._TG_HTTP, "post", side_effect=fake_tg_post):
         tg_calls.clear()
         bot.bot.process_new_updates([telebot.types.Update.de_json({
@@ -1483,6 +1966,21 @@ def test_telegram_bot_api_10_features(monkeypatch):
         bot._send_generated_media(7755, {"checklists": [cl_res["_checklist_spec"]]}, business_connection_id="bc1")
         assert any(m == "sendPoll" and p.get("type") == "quiz" for m, p in tg_calls)
         assert any(m == "sendChecklist" and p.get("business_connection_id") == "bc1" for m, p in tg_calls)
+        with patch.object(bot.bot, "send_photo") as send_photo:
+            photo_kb = tg_ui.rows_markup([[tg_ui.btn("Open details", callback_data="details")]])
+            bot._send_generated_media(
+                7755,
+                {"images": [{"bytes": b"image-bytes", "filename": "result.webp"}]},
+                thread_id=89,
+                response_html="<h3>Image ready</h3><p>Here is the result.</p>",
+                reply_markup=photo_kb,
+                reply_to=77,
+            )
+        photo_kwargs = send_photo.call_args.kwargs
+        assert "<b>Image ready</b>" in photo_kwargs["caption"]
+        assert photo_kwargs["message_thread_id"] == 89
+        assert photo_kwargs["reply_to_message_id"] == 77
+        assert photo_kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"] == "details"
 
     # 5. Bot-to-Bot loop prevention & empty inline query starter cards
     bot._BOT_LOOP_GUARD.clear()
@@ -1517,11 +2015,12 @@ def test_dual_owners_premium_emojis_credits_broadcast_and_send_pm(monkeypatch):
     assert db_mod._is_admin(8063392786) is True and db_mod._is_admin(8867554878) is True
     assert 8063392786 in config.ADMIN_IDS and 8867554878 in config.ADMIN_IDS
 
-    # 2. All common emojis upgrade cleanly to verified animated <tg-emoji> tags
+    # 2. Common emojis use a restrained premium-emoji budget to avoid visual noise
     sample = "👋 Welcome! 🚀 Launching 📊 stats, 💬 chat, ✅ done, ❌ zero issues, 👍 nice, 🙏 thanks!"
     upgraded = tg_ui.upgrade_emojis_to_premium(sample)
-    for icon in ("👋", "🚀", "📊", "💬", "✅", "❌", "👍", "🙏"):
-        assert f">{icon}</tg-emoji>" in upgraded
+    assert upgraded.count("<tg-emoji") <= 3
+    assert ">👋</tg-emoji>" in upgraded
+    assert "🙏 thanks!" in upgraded
 
     # 3. Conversational Credits: owner grant, deduct, set_plan, user-to-user transfer
     db_mod.sync_touch_user_identity(8867554878, first_name="Khushi", username="xorib")

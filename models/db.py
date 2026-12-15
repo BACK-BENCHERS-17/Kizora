@@ -1057,7 +1057,7 @@ def sync_log_chat_message(
     owner_uid: int = 0,
     chat_title: str = "",
 ):
-    """Persist every DM, Group, Topic & Business message to DB so full context is never lost."""
+    """Persist chat metadata; retain message text only for non-Business chats."""
     if not text:
         return
     try:
@@ -1067,7 +1067,8 @@ def sync_log_chat_message(
             "uid": int(uid),
             "sender": (sender_name or "User")[:64],
             "role": role,
-            "text": str(text)[:4000],
+            "text": "" if is_business else str(text)[:4000],
+            "text_redacted": bool(is_business),
             "thread_id": int(thread_id or 0),
             "is_business": bool(is_business),
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -1125,7 +1126,7 @@ def sync_upsert_business_client_meta(
                     "chat_id": int(chat_id),
                     "partner_name": (partner_name or existing.get("partner_name") or f"User {chat_id}")[:64],
                     "partner_username": (partner_username or existing.get("partner_username") or "")[:64],
-                    "last_message": str(last_message or "")[:240],
+                    "last_message": "",
                     "topics": topics[-6:],
                     "msg_count": msg_count,
                     "business_conn_id": conn_id or existing.get("business_conn_id", ""),
@@ -1138,6 +1139,112 @@ def sync_upsert_business_client_meta(
         pass
 
 
+def sync_add_client_business_fact(owner_uid: int, chat_id: int, fact: str, max_facts: int) -> bool:
+    """Atomically append a safe client fact while the per-client hard cap has room."""
+    content = (fact or "").strip()
+    if (
+        not owner_uid
+        or not chat_id
+        or int(chat_id) == int(owner_uid)
+        or not content
+        or len(content) > 160
+        or isinstance(max_facts, bool)
+        or not isinstance(max_facts, int)
+        or not 1 <= max_facts <= 25
+    ):
+        return False
+    db = get_sync_db()
+    key = f"crm:{int(owner_uid)}:{int(chat_id)}"
+    existing = db.business_crm.find_one({"key": key})
+    if not existing:
+        return False
+    facts = list(existing.get("business_facts") or [])
+    if content in facts:
+        return True
+    if len(facts) >= max_facts:
+        return False
+    if hasattr(db.business_crm, "push_array_if_room"):
+        db.business_crm.push_array_if_room(existing["_id"], "business_facts", content, max_facts)
+    else:
+        db.business_crm.update_one(
+            {
+                "key": key,
+                f"business_facts.{max_facts - 1}": {"$exists": False},
+                "business_facts": {"$ne": content},
+            },
+            {"$push": {"business_facts": content}},
+        )
+    updated = db.business_crm.find_one({"key": key}) or {}
+    return content in list(updated.get("business_facts") or [])
+
+
+def sync_list_client_business_facts(owner_uid: int, chat_id: int) -> list[str]:
+    if not owner_uid or not chat_id or int(chat_id) == int(owner_uid):
+        return []
+    key = f"crm:{int(owner_uid)}:{int(chat_id)}"
+    doc = get_sync_db().business_crm.find_one({"key": key}) or {}
+    return [str(f) for f in (doc.get("business_facts") or []) if isinstance(f, str)]
+
+
+def sync_clear_client_business_facts(owner_uid: int, chat_id: int) -> int:
+    if not owner_uid or not chat_id or int(chat_id) == int(owner_uid):
+        return 0
+    db = get_sync_db()
+    key = f"crm:{int(owner_uid)}:{int(chat_id)}"
+    doc = db.business_crm.find_one({"key": key})
+    if not doc:
+        return 0
+    removed = len(doc.get("business_facts") or [])
+    db.business_crm.update_one(
+        {"key": key},
+        {
+            "$set": {
+                "business_facts": [],
+                "business_facts_cleared_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+    return removed
+
+
+def sync_redact_business_history(owner_uid: int) -> int:
+    """Redact historical Business message bodies while preserving CRM metadata and facts."""
+    if not owner_uid:
+        return 0
+    db = get_sync_db()
+    owner = db.tg_accounts.find_one({"uid": int(owner_uid)}) or {}
+    connections = {
+        str(value)
+        for value in [owner.get("business_conn_id"), *(owner.get("conn_history") or [])]
+        if value
+    }
+    redacted = 0
+    for row in list(db.chat_logs.find({"is_business": True})):
+        row_owner = int(row.get("owner_uid") or 0)
+        row_conn = str(row.get("business_conn_id") or "")
+        if row_owner != int(owner_uid) and row_conn not in connections:
+            continue
+        if not row.get("text"):
+            continue
+        db.chat_logs.update_one(
+            {"_id": row["_id"], "is_business": True},
+            {"$set": {"text": "", "text_redacted": True}},
+        )
+        redacted += 1
+    for crm in list(db.business_crm.find({"owner_uid": int(owner_uid)})):
+        if crm.get("last_message"):
+            db.business_crm.update_one(
+                {"key": crm["key"], "owner_uid": int(owner_uid)},
+                {"$set": {"last_message": ""}},
+            )
+            redacted += 1
+    return redacted
+
+
+def sync_get_client_business_facts(owner_uid: int, chat_id: int) -> list[str]:
+    return sync_list_client_business_facts(owner_uid, chat_id)
+
+
 def sync_list_business_crm(owner_uid: int, limit: int = 15) -> list[dict]:
     if not owner_uid:
         return []
@@ -1148,7 +1255,8 @@ def sync_list_business_crm(owner_uid: int, limit: int = 15) -> list[dict]:
                 "partner_name": r.get("partner_name", "User"),
                 "partner_username": r.get("partner_username", ""),
                 "topics": r.get("topics") or [],
-                "last_message": r.get("last_message", ""),
+                "business_facts": r.get("business_facts") or [],
+                "last_message": "",
                 "msg_count": int(r.get("msg_count") or 0),
                 "last_ts": r.get("last_ts", ""),
                 "business_conn_id": r.get("business_conn_id", ""),
@@ -1161,6 +1269,26 @@ def sync_list_business_crm(owner_uid: int, limit: int = 15) -> list[dict]:
         return []
 
 
+def sync_has_business_client(owner_uid: int, chat_id: int) -> bool:
+    if not owner_uid or not chat_id:
+        return False
+    return bool(
+        get_sync_db().business_crm.find_one({
+            "owner_uid": int(owner_uid),
+            "chat_id": int(chat_id),
+        })
+    )
+
+
+def sync_get_business_client(owner_uid: int, chat_id: int) -> dict | None:
+    if not owner_uid or not chat_id:
+        return None
+    return get_sync_db().business_crm.find_one({
+        "owner_uid": int(owner_uid),
+        "chat_id": int(chat_id),
+    })
+
+
 def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 24, is_business: bool | None = None) -> list[dict]:
     try:
         db = get_sync_db()
@@ -1168,7 +1296,12 @@ def sync_get_recent_chat_context(chat_id: int, thread_id: int = 0, limit: int = 
         if is_business is not None:
             q["is_business"] = bool(is_business)
         rows = list(db.chat_logs.find(q).sort("ts", 1))
-        return rows[-limit:]
+        result = rows[-limit:]
+        for row in result:
+            if row.get("is_business"):
+                row["text"] = ""
+                row["text_redacted"] = True
+        return result
     except Exception:
         return []
 
@@ -1206,6 +1339,11 @@ def sync_lookup_uid_by_username(username: str) -> int:
             if str(udoc.get("username") or "").strip().lstrip("@").lower() == uname:
                 if udoc.get("uid"):
                     return int(udoc["uid"])
+        for crm in list(db.business_crm.find({})):
+            crm_uname = str(crm.get("partner_username") or "").strip().lstrip("@").lower()
+            if crm_uname == uname:
+                if crm.get("chat_id"):
+                    return int(crm["chat_id"])
     except Exception:
         pass
     return 0
@@ -1250,7 +1388,7 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
         sender = str(row.get("sender") or "User").strip()
         chat_title = str(row.get("chat_title") or "").strip()
         role = str(row.get("role") or "user")
-        txt = str(row.get("text") or "")[:90]
+        txt = "" if is_biz else str(row.get("text") or "")[:90]
         ts = str(row.get("ts") or "")
         row_uid = int(row.get("uid") or cid)
 
@@ -1313,12 +1451,20 @@ def sync_list_account_pms(owner_uid: int = 0, limit: int = 20) -> dict:
     return {
         "business_connected": bool(owner_conn or biz_list),
         "total_business_pms": len(biz_list),
+        "total_kizora_bot_pms": len(pm_list),
         "total_other_pms": len(pm_list),
         "total_tracked_pms": len(biz_list) + len(pm_list),
+        "personal_inbox_available": False,
+        "personal_inbox_count": None,
+        "pm_definitions": {
+            "business": "External DMs accessible through the connected Telegram Business connection.",
+            "personal": "The owner's full Telegram account inbox; unavailable to the Bot API without an authorized MTProto session.",
+            "kizora_bot": "Personal chats that users have started with the Kizora bot.",
+        },
         "contacts": combined,
         "client_crm": crm_rows[:12],
         "limitation_note": (
-            "Telegram Bot API exposes Business DMs active after connecting Kizora (not pre-connection personal inbox history)."
+            "Personal Telegram inbox is not connected, so its count is unavailable (not zero). These totals cover only Kizora-tracked Bot chats and Business DMs since connection."
         ),
     }
 
@@ -1378,7 +1524,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
             "name": sender,
             "is_business": is_biz,
             "business_conn_id": conn_id,
-            "last_text": str(row.get("text") or "")[:60],
+            "last_text": "" if is_biz else str(row.get("text") or "")[:60],
         }
 
     if owner_uid:
@@ -1394,7 +1540,7 @@ def sync_find_known_contacts(name_query: str, owner_uid: int = 0, limit: int = 6
                         "username": crm.get("partner_username") or "",
                         "is_business": True,
                         "business_conn_id": owner_conn or crm.get("business_conn_id", ""),
-                        "last_text": crm.get("last_message", "")[:60],
+                        "last_text": "",
                     }
 
     for acc in list(db.tg_accounts.find({})):
@@ -1457,6 +1603,96 @@ def sync_get_action_token(tok: str) -> dict | None:
     out = dict(doc.get("data") or {})
     out["_uid"] = doc.get("uid")
     return out
+
+
+_FEATURE_GAP_CAPABILITIES = {
+    "generate_image",
+    "generate_video",
+    "fetch_webpage",
+    "web_search",
+    "market_analysis",
+    "inspect_telegram_profile",
+    "unsupported_tool",
+}
+_FEATURE_GAP_REASON_CODES = {
+    "provider_not_configured",
+    "provider_unavailable",
+    "timeout",
+    "tool_failed",
+    "unsupported_tool",
+}
+
+
+def sync_claim_feature_gap_alert(owner_uid: int, capability: str, reason_code: str) -> bool:
+    if (
+        not owner_uid
+        or capability not in _FEATURE_GAP_CAPABILITIES
+        or reason_code not in _FEATURE_GAP_REASON_CODES
+    ):
+        return False
+    from pymongo.errors import DuplicateKeyError
+    db = get_sync_db()
+    collection = db.feature_gap_alerts
+    now = datetime.now(timezone.utc).isoformat()
+    if hasattr(collection, "claim_feature_gap"):
+        return bool(collection.claim_feature_gap(int(owner_uid), capability, reason_code, now))
+    collection.create_index([("owner_uid", 1), ("capability", 1)], unique=True)
+    existing = collection.find_one({"owner_uid": int(owner_uid), "capability": capability})
+    if existing and existing.get("status") == "open":
+        return False
+    try:
+        collection.update_one(
+            {
+                "owner_uid": int(owner_uid),
+                "capability": capability,
+                "status": {"$ne": "open"},
+            },
+            {
+                "$set": {
+                    "owner_uid": int(owner_uid),
+                    "capability": capability,
+                    "reason_code": reason_code,
+                    "status": "open",
+                    "delivery_state": "pending",
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        return False
+    claimed = collection.find_one({"owner_uid": int(owner_uid), "capability": capability}) or {}
+    return claimed.get("status") == "open" and claimed.get("delivery_state") == "pending"
+
+
+def sync_mark_feature_gap_delivery(owner_uid: int, capability: str, delivered: bool) -> bool:
+    status = "open" if delivered else "failed"
+    db = get_sync_db()
+    db.feature_gap_alerts.update_one(
+        {"owner_uid": int(owner_uid), "capability": capability, "status": "open"},
+        {"$set": {"status": status, "delivery_state": "delivered" if delivered else "failed"}},
+    )
+    row = db.feature_gap_alerts.find_one({"owner_uid": int(owner_uid), "capability": capability}) or {}
+    return row.get("status") == status
+
+
+def sync_ack_feature_gap_alert(owner_uid: int, capability: str) -> bool:
+    db = get_sync_db()
+    row = db.feature_gap_alerts.find_one({"owner_uid": int(owner_uid), "capability": capability}) or {}
+    if row.get("status") != "open" or row.get("delivery_state") != "delivered":
+        return False
+    db.feature_gap_alerts.update_one(
+        {"owner_uid": int(owner_uid), "capability": capability, "status": "open"},
+        {
+            "$set": {
+                "status": "acknowledged",
+                "acknowledged_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+    updated = db.feature_gap_alerts.find_one({"owner_uid": int(owner_uid), "capability": capability}) or {}
+    return updated.get("status") == "acknowledged"
 
 
 def sync_save_topic_meta(chat_id: int, thread_id: int, name: str, tag: str = "", icon_key: str = "sparkle"):

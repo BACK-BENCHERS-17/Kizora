@@ -106,6 +106,7 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL   = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
 FREELLMAPI_URL     = os.getenv("FREELLMAPI_URL", "" if IS_VERCEL else "http://127.0.0.1:31415")
 OLLAMA_URL         = os.getenv("OLLAMA_URL", "" if IS_VERCEL else "http://127.0.0.1:11434")
+HF_TOKEN           = os.getenv("HF_TOKEN", "")
 POLLINATIONS_TEXT  = os.getenv("POLLINATIONS_TEXT_URL", "https://text.pollinations.ai/openai")
 POLLINATIONS_IMAGE = os.getenv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt")
 START_SELENIUM_ON_BOOT = _env_bool("START_SELENIUM_ON_BOOT", False)
@@ -114,6 +115,10 @@ START_SELENIUM_ON_BOOT = _env_bool("START_SELENIUM_ON_BOOT", False)
 TG_API_ID      = _env_int("TG_API_ID", 0)
 TG_API_HASH    = os.getenv("TG_API_HASH", "")
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "")
+CLIENT_MEMORY_HARD_MAX_FACTS = 25
+CLIENT_MEMORY_MAX_FACTS = _env_int("KIZORA_CLIENT_MEMORY_MAX_FACTS", CLIENT_MEMORY_HARD_MAX_FACTS)
+if not 1 <= CLIENT_MEMORY_MAX_FACTS <= CLIENT_MEMORY_HARD_MAX_FACTS:
+    raise RuntimeError("KIZORA_CLIENT_MEMORY_MAX_FACTS must be between 1 and 25.")
 
 # TON Blockchain
 TON_NETWORK = os.getenv("TON_NETWORK", "testnet")

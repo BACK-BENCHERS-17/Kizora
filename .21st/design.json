@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "project": {
+    "name": "Kizora",
+    "productType": "Telegram AI assistant",
+    "stack": [
+      "Python",
+      "pyTelegramBotAPI",
+      "Telegram Bot API Rich UI",
+      "HTML/CSS Hub widget"
+    ]
+  },
+  "sources": {
+    "tokens": [],
+    "components": [],
+    "assets": [
+      "assets"
+    ],
+    "instructions": []
+  },
+  "design": {
+    "colorMode": "dark",
+    "colors": {
+      "brand": "Indigo, electric blue, and cyan from the Kizora profile artwork",
+      "surface": "Deep navy",
+      "text": "Cool white with muted blue-gray secondary text"
+    },
+    "typography": {},
+    "spacing": {},
+    "radius": {},
+    "shadows": {},
+    "motion": {
+      "default": "Static chat and controls; subtle mascot float only in the Hub",
+      "reducedMotion": "Disable mascot animation"
+    },
+    "density": "compact"
+  },
+  "components": {
+    "installed": [],
+    "preferredPrimitives": [],
+    "patterns": []
+  },
+  "constraints": {
+    "must": [
+      "Use the supplied Kizora profile artwork for the Hub mascot",
+      "Keep Telegram controls readable and functional without Premium emoji support"
+    ],
+    "avoid": [
+      "Constant timer-driven status updates",
+      "Decorative screen effects on routine actions",
+      "Dense animated emoji decoration"
+    ]
+  },
+  "decisions": [
+    "Use a restrained, reduced-motion-aware animated Kizora mascot in the Hub; keep chat status updates static and concise."
+  ],
+  "evidence": [],
+  "generatedAt": "2026-12-15T08:28:08.803Z"
+}

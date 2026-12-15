@@ -214,6 +214,12 @@ class PgCollection:
         _apply_update(existing, update)
         self._db._upsert_row(self._name, doc_id, _encode_value(existing))
 
+    def push_array_if_room(self, doc_id: str, field: str, value: str, limit: int) -> bool:
+        return self._db._push_array_if_room(self._name, str(doc_id), field, value, limit)
+
+    def claim_feature_gap(self, owner_uid: int, capability: str, reason_code: str, now: str) -> bool:
+        return self._db._claim_feature_gap(self._name, owner_uid, capability, reason_code, now)
+
     def delete_one(self, query: dict) -> _PgDeleteResult:
         existing = self.find_one(query)
         if not existing:
@@ -350,6 +356,58 @@ class PgDatabase:
                     (collection, doc_id, payload),
                 )
         self._run_sql(_q)
+
+    def _push_array_if_room(self, collection: str, doc_id: str, field: str, value: str, limit: int) -> bool:
+        def _q(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE kizora_docs
+                    SET doc = jsonb_set(
+                        doc,
+                        ARRAY[%s]::text[],
+                        COALESCE(doc -> %s, '[]'::jsonb) || to_jsonb(%s::text),
+                        true
+                    )
+                    WHERE collection = %s
+                      AND doc_id = %s
+                      AND jsonb_array_length(COALESCE(doc -> %s, '[]'::jsonb)) < %s
+                      AND NOT (COALESCE(doc -> %s, '[]'::jsonb) @> jsonb_build_array(%s::text))
+                    RETURNING doc_id
+                    """,
+                    (field, field, value, collection, doc_id, field, limit, field, value),
+                )
+                return cur.fetchone() is not None
+        return bool(self._run_sql(_q))
+
+    def _claim_feature_gap(self, collection: str, owner_uid: int, capability: str, reason_code: str, now: str) -> bool:
+        doc_id = f"{int(owner_uid)}:{capability}"
+        payload = json.dumps({
+            "_id": doc_id,
+            "owner_uid": int(owner_uid),
+            "capability": capability,
+            "reason_code": reason_code,
+            "status": "open",
+            "delivery_state": "pending",
+            "created_at": now,
+            "updated_at": now,
+        })
+
+        def _q(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO kizora_docs (collection, doc_id, doc)
+                    VALUES (%s, %s, %s::jsonb)
+                    ON CONFLICT (collection, doc_id) DO UPDATE
+                    SET doc = kizora_docs.doc || EXCLUDED.doc
+                    WHERE kizora_docs.doc->>'status' IS DISTINCT FROM 'open'
+                    RETURNING doc_id
+                    """,
+                    (collection, doc_id, payload),
+                )
+                return cur.fetchone() is not None
+        return bool(self._run_sql(_q))
 
     def _delete_ids(self, collection: str, ids: list[str]) -> int:
         def _q(conn):

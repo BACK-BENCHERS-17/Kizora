@@ -16,6 +16,7 @@
 import os
 import re
 import io
+import html as html_lib
 import json
 import random
 import base64
@@ -65,10 +66,11 @@ from services.memory_service import add_memory, clear_memories, is_private_mode,
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
 from services.tg_ui import (
     AnimatedThinkingCard, _api_call, answer_guest_query, btn, build_emoji_inspector_card, build_kizora_hub_widget,
+    build_sticker_inspector_card, extract_sticker_details,
     buttons_from_tool_specs, edit_inline_rich, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
     feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
     premium_emojis_enabled, react_message, rows_markup, send_ephemeral_rich, send_rich, send_typing,
-    send_widget, set_premium_emojis_enabled, should_show_thinking, to_classic_html,
+    send_widget, set_premium_emojis_enabled, should_show_thinking, strip_tg_emoji, to_classic_html,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -76,6 +78,12 @@ from services.wallet_service import (
 )
 
 DL_DIRECT_PLATFORMS = ["instagram.com","tiktok.com","pinterest.com","pin.it"]
+_IMAGE_TO_VIDEO_RE = re.compile(
+    r"\b(?:animate|animated|animation|make\s+it\s+move|bring\s+(?:this|the\s+photo|the\s+picture)\s+to\s+life|"
+    r"turn\s+(?:this|the|my)\s+(?:photo|picture|image)\s+into\s+(?:a\s+)?(?:video|clip)|"
+    r"(?:video|clip)\s+bana(?:o|na)|photo\s+ko\s+animate)\b",
+    re.I,
+)
 DL_LINK_ONLY_PLATFORMS = [
     "youtube.com","youtu.be","facebook.com","fb.com","fb.watch",
     "twitter.com","x.com","bandcamp.com","vimeo.com","dailymotion.com","reddit.com",
@@ -761,7 +769,7 @@ def _do_broadcast(origin_msg, text: str):
 def main_menu_markup(uid: int) -> dict:
     priv = is_private_mode(uid)
     rows = [
-        [btn("✨ Live Hub", callback_data="kizora_widget", style="primary"), btn("⚡ AI Mode", callback_data="kizora_models")],
+        [btn("✨ Live Hub", callback_data="kizora_widget", style="primary"), btn("🧠 AI Mode", callback_data="kizora_models")],
         [btn("⭐ Plans / Stars", callback_data="kizora_stars", style="primary"), btn("💎 Wallet", callback_data="kizora_wallet")],
         [btn(f"🔒 Private: {'ON' if priv else 'OFF'}", callback_data="kizora_toggle_private", style="danger" if priv else None), btn("🗑 New Chat", callback_data="menu_newchat")],
     ]
@@ -986,9 +994,9 @@ def handle_callback(call):
             bot,
             call.message.chat.id,
             w_html,
-            height=215,
+            height=270,
             caption=f"{pe('sparkle')} <b>Kizora Live Hub</b>",
-            reply_markup=rows_markup([[btn("⚡ AI Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
+            reply_markup=rows_markup([[btn("🧠 AI Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
             fallback_rich_html=_build_welcome(uid, call.from_user.first_name or "there", lang),
         )
         return
@@ -1070,6 +1078,26 @@ def handle_callback(call):
             answer("Action expired — please ask Kizora again.")
             return
         atype = act.get("action")
+        if atype == "ack_feature_gap":
+            owner_uid = int(act.get("_uid") or 0)
+            capability = str(act.get("capability") or "")
+            if uid != owner_uid:
+                answer("Only the notified owner can acknowledge this.")
+                return
+            from models.db import sync_ack_feature_gap_alert
+            if sync_ack_feature_gap_alert(owner_uid, capability):
+                answer("Acknowledged.")
+                edit_rich(
+                    bot,
+                    call.message.chat.id,
+                    call.message.message_id,
+                    f"<p>Acknowledged: <b>{html_lib.escape(capability)}</b>. Kizora may report a later failure again.</p>",
+                    None,
+                )
+            else:
+                answer("This alert is no longer open.")
+            return
+
         if atype == "send_dm":
             target_cid = int(act.get("target_chat_id") or 0)
             target_conn = act.get("conn_id") or ""
@@ -1168,9 +1196,6 @@ def handle_callback(call):
             b = sync_get_user_bundle(uid, thread_id=tid)
             is_biz = bool(conn_id)
             hist = b["chat_history"] if (not is_biz and not b["private_mode"]) else []
-            if is_biz:
-                dm_logs = sync_get_recent_chat_context(cid_target, thread_id=tid, limit=12, is_business=True)
-                hist = [{"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")} for r in dm_logs if r.get("text")]
             theme = pick_question_theme(p_txt)
             card = AnimatedThinkingCard(
                 bot,
@@ -2070,21 +2095,33 @@ def cmd_start(msg):
         except Exception:
             partner_cid = 0
         if partner_cid:
+            from models.db import sync_get_business_client
+            crm_contact = sync_get_business_client(uid, partner_cid)
+            if not crm_contact:
+                send_rich(
+                    bot,
+                    msg.chat.id,
+                    "<b>Client not found.</b><p>This chat is not in your Business CRM.</p>",
+                    reply_to=msg.message_id,
+                    message_thread_id=thread_id,
+                )
+                return
             cfg = sync_get_business_chat_mode(partner_cid)
-            recent = sync_get_recent_chat_context(partner_cid, thread_id=0, limit=6, is_business=True)
-            partner_label = next((r.get("sender") for r in recent if r.get("role") == "user" and int(r.get("uid") or 0) == partner_cid), "") or f"Chat {partner_cid}"
-            last_preview = (recent[-1].get("text", "")[:140] if recent else "No recent messages logged yet.")
+            partner_label = crm_contact.get("partner_name") or f"Chat {partner_cid}"
+            topics = ", ".join(crm_contact.get("topics") or []) or "No topic tags yet"
+            fact_count = len(crm_contact.get("business_facts") or [])
             biz_html = (
                 f"{pe('sparkle')} <h3>Business Chat Control — {partner_label}</h3>\n"
                 f"<table bordered striped compact>"
                 f"<tr><th>Chat ID</th><td><code>{partner_cid}</code></td></tr>"
                 f"<tr><th>Reply Mode</th><td><code>{cfg.get('mode', 'branded')}</code></td></tr>"
                 f"<tr><th>Auto-Reply</th><td><b>{'ON' if cfg.get('auto_reply') else 'OFF'}</b></td></tr>"
+                f"<tr><th>Business facts</th><td>{fact_count}/{config.CLIENT_MEMORY_MAX_FACTS}</td></tr>"
                 f"</table>\n"
-                f"<blockquote><b>Latest:</b> {last_preview}</blockquote>"
+                f"<blockquote><b>Topics:</b> {topics}<br>New raw DM text is not stored; older text is hidden pending owner-confirmed purge.</blockquote>"
             )
             kb = buttons_from_tool_specs([
-                {"text": "Read & Suggest Reply", "prompt": f"Read recent chat with {partner_label} (chat_id={partner_cid}) and summarize what they asked plus suggest a reply", "style": "primary", "emoji_key": "search"},
+                {"text": "Review Client Facts", "prompt": f"Review business facts for client chat_id={partner_cid}", "style": "primary", "emoji_key": "search"},
                 {"text": "Ghost Mode", "prompt": f"Set Business PM mode for chat_id={partner_cid} to ghost", "emoji_key": "lock"},
                 {"text": "Branded Mode", "prompt": f"Set Business PM mode for chat_id={partner_cid} to branded", "emoji_key": "sparkle"},
             ], include_feedback=False, uid=uid)
@@ -2221,7 +2258,7 @@ def model_select_markup(current: str = "auto:smart") -> dict:
         active = key == current
         rows.append([
             btn(
-                f"{'✅ ' if active else '⚡ '}{info['label']}",
+                f"{'✅ ' if active else '• '}{info['label']}",
                 callback_data=f"set_model_{key}",
                 style="primary" if active else None,
             )
@@ -2268,9 +2305,9 @@ def cmd_widget(msg):
         bot,
         msg.chat.id,
         w_html,
-        height=215,
+        height=270,
         caption=f"{pe('sparkle')} <b>Kizora Interactive Hub</b>",
-        reply_markup=rows_markup([[btn("⚡ Switch Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
+        reply_markup=rows_markup([[btn("🧠 Switch Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
         fallback_rich_html=_build_welcome(uid, msg.from_user.first_name or "there", ulang(uid)),
     )
 
@@ -2593,7 +2630,31 @@ def _resolve_business_owner(conn_id: str) -> dict:
     return {"uid": 0, "first_name": "Owner", "username": ""}
 
 
-def _send_generated_media(chat_id: int, res: dict, thread_id: int = 0, business_connection_id: str = None):
+def _telegram_media_caption(rich_html: str) -> str:
+    caption = strip_tg_emoji(to_classic_html(rich_html or "")).strip()
+    if len(caption) <= 1024:
+        return caption
+    plain = html_lib.unescape(re.sub(r"<[^>]+>", "", caption))
+    short = plain[:950].rsplit(" ", 1)[0].strip()
+    return f"<b>{html_lib.escape(short)}…</b>"
+
+
+def _telegram_photo_markup(reply_markup):
+    if not isinstance(reply_markup, dict):
+        return reply_markup
+    from services.tg_ui import _dict_to_telebot_markup, _serialize_markup
+    return _dict_to_telebot_markup(_serialize_markup(reply_markup, strip_icons=True))
+
+
+def _send_generated_media(
+    chat_id: int,
+    res: dict,
+    thread_id: int = 0,
+    business_connection_id: str = None,
+    response_html: str = "",
+    reply_markup=None,
+    reply_to: int = None,
+):
     """Send generated PDFs, files, FLUX images, and LTX videos cleanly in PM, Groups, Topics & Business DMs."""
     import io as _io
     base_kw: dict = {"parse_mode": "HTML"}
@@ -2601,28 +2662,54 @@ def _send_generated_media(chat_id: int, res: dict, thread_id: int = 0, business_
         base_kw["message_thread_id"] = int(thread_id)
     if business_connection_id:
         base_kw["business_connection_id"] = business_connection_id
+    response_caption = _telegram_media_caption(response_html)
+    photo_markup = _telegram_photo_markup(reply_markup) if reply_markup else None
+    caption_sent = False
+    markup_sent = False
+    reply_sent = False
 
     for pdf_doc in (res.get("pdfs") or [])[:2]:
         try:
             fobj = _io.BytesIO(pdf_doc["bytes"])
             fname = pdf_doc.get("filename") or "kizora_document.pdf"
             fobj.name = fname
-            icon = "📄" if fname.endswith(".pdf") else "📁"
-            bot.send_document(chat_id, fobj, caption=f"{icon} <b>{pdf_doc.get('title', 'Document')}</b>", **base_kw)
+            bot.send_document(chat_id, fobj, caption=f"<b>{pdf_doc.get('title', 'Document')}</b>", **base_kw)
         except Exception as _pe:
             print(f"[media pdf] error: {_pe}")
 
     imgs = list(res.get("images") or [])[:12]
-    url_only_imgs = [im for im in imgs if not (isinstance(im, dict) and im.get("bytes"))]
-    byte_imgs = [im for im in imgs if isinstance(im, dict) and im.get("bytes")]
+    if imgs:
+        img = imgs[0]
+        img_ref = img.get("url") if isinstance(img, dict) else img
+        img_bytes = img.get("bytes") if isinstance(img, dict) else None
+        if img_ref or img_bytes:
+            try:
+                photo = _io.BytesIO(img_bytes) if img_bytes else img_ref
+                if img_bytes:
+                    photo.name = img.get("filename") or "kizora_image.webp"
+                kwargs = dict(base_kw)
+                kwargs["caption"] = response_caption or (
+                    (img.get("caption") if isinstance(img, dict) else "") or "Generated by Kizora AI"
+                )
+                used_markup = bool(response_caption and reply_markup)
+                if used_markup:
+                    kwargs["reply_markup"] = photo_markup
+                used_reply = bool(reply_to and not reply_sent)
+                if used_reply:
+                    kwargs["reply_to_message_id"] = int(reply_to)
+                bot.send_photo(chat_id, photo, **kwargs)
+                caption_sent = bool(response_caption)
+                markup_sent = used_markup
+                reply_sent = used_reply
+            except Exception as _ie:
+                print(f"[media img] error: {_ie}")
 
-    for img in byte_imgs[:4]:
-        try:
-            fobj = _io.BytesIO(img["bytes"])
-            fobj.name = img.get("filename") or "kizora_image.webp"
-            bot.send_photo(chat_id, fobj, caption=(img.get("caption") or "Generated by Kizora AI"), **base_kw)
-        except Exception as _ie:
-            print(f"[media img] error: {_ie}")
+    remaining_imgs = imgs[1:]
+    url_only_imgs = [
+        im for im in remaining_imgs
+        if (im.get("url") if isinstance(im, dict) else im) and not (isinstance(im, dict) and im.get("bytes"))
+    ]
+    byte_imgs = [im for im in remaining_imgs if isinstance(im, dict) and im.get("bytes")]
 
     if len(url_only_imgs) >= 2:
         try:
@@ -2649,20 +2736,42 @@ def _send_generated_media(chat_id: int, res: dict, thread_id: int = 0, business_
     for img in url_only_imgs:
         try:
             img_ref = img.get("url") if isinstance(img, dict) else img
-            cap = (img.get("caption") or "Generated by Kizora AI") if isinstance(img, dict) else "Generated by Kizora AI"
             if img_ref:
-                bot.send_photo(chat_id, img_ref, caption=cap[:1024], **base_kw)
+                bot.send_photo(chat_id, img_ref, caption=(img.get("caption") or "")[:1024] if isinstance(img, dict) else "", **base_kw)
+        except Exception as _ie:
+            print(f"[media img] error: {_ie}")
+
+    for img in byte_imgs[:4]:
+        try:
+            fobj = _io.BytesIO(img["bytes"])
+            fobj.name = img.get("filename") or "kizora_image.webp"
+            bot.send_photo(chat_id, fobj, caption=(img.get("caption") or ""), **base_kw)
         except Exception as _ie:
             print(f"[media img] error: {_ie}")
 
     for vid in (res.get("videos") or [])[:5]:
         try:
+            kwargs = dict(base_kw)
+            used_caption = bool(response_caption and not caption_sent)
+            used_markup = bool(used_caption and reply_markup and not markup_sent)
+            if used_caption:
+                kwargs["caption"] = response_caption
+                if used_markup:
+                    kwargs["reply_markup"] = photo_markup
+            else:
+                kwargs["caption"] = (vid.get("caption") or "Generated by Kizora AI") if isinstance(vid, dict) else "Generated by Kizora AI"
+            used_reply = bool(reply_to and not reply_sent)
+            if used_reply:
+                kwargs["reply_to_message_id"] = int(reply_to)
             if isinstance(vid, dict) and vid.get("bytes"):
                 fobj = _io.BytesIO(vid["bytes"])
                 fobj.name = vid.get("filename") or "kizora_video.mp4"
-                bot.send_video(chat_id, fobj, caption=(vid.get("caption") or "Generated by Kizora AI"), **base_kw)
+                bot.send_video(chat_id, fobj, **kwargs)
             elif isinstance(vid, dict) and vid.get("url"):
-                bot.send_video(chat_id, vid["url"], caption=(vid.get("caption") or "Generated by Kizora AI"), **base_kw)
+                bot.send_video(chat_id, vid["url"], **kwargs)
+            caption_sent = caption_sent or used_caption
+            markup_sent = markup_sent or used_markup
+            reply_sent = reply_sent or used_reply
         except Exception as _ve:
             print(f"[media vid] error: {_ve}")
 
@@ -2703,6 +2812,72 @@ def _send_generated_media(chat_id: int, res: dict, thread_id: int = 0, business_
                 )
         except Exception as _cle:
             print(f"[media checklist] error: {_cle}")
+
+
+_FEATURE_GAP_GUIDANCE = {
+    "generate_image": "Check the Hugging Face token, model access, and image-generation service health.",
+    "generate_video": "Check the Hugging Face token, image upload access, and video-generation service health.",
+    "fetch_webpage": "Review the page-fetcher support for the requested public site; do not bypass site access controls.",
+    "web_search": "Review search-provider availability and the configured web-search route.",
+    "market_analysis": "Review the market-data provider and symbol coverage.",
+    "inspect_telegram_profile": "Review public Telegram profile access or configure an authorized account connection.",
+    "unsupported_tool": "Add the missing capability through an owner-reviewed update; Kizora does not modify or deploy its own code.",
+}
+
+
+def _feature_gap_owner_uid() -> int:
+    admins = getattr(config, "ADMIN_IDS", None) or []
+    return int(admins[0]) if admins else 0
+
+
+def _notify_owner_feature_gap(owner_uid: int, gap: dict, current_chat_id: int = 0) -> bool:
+    owner_uid = int(owner_uid or 0)
+    if not owner_uid or owner_uid == int(current_chat_id or 0):
+        return False
+    capability = str((gap or {}).get("capability") or "").strip()
+    reason_code = str((gap or {}).get("reason_code") or "").strip()
+    if capability not in _FEATURE_GAP_GUIDANCE:
+        return False
+
+    from models.db import (
+        sync_claim_feature_gap_alert,
+        sync_mark_feature_gap_delivery,
+        sync_save_action_token,
+    )
+    if not sync_claim_feature_gap_alert(owner_uid, capability, reason_code):
+        return False
+
+    token = sync_save_action_token(owner_uid, {
+        "action": "ack_feature_gap",
+        "capability": capability,
+    })
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("Acknowledge", callback_data=token))
+    reason_labels = {
+        "provider_not_configured": "Required provider configuration is missing.",
+        "provider_unavailable": "The provider is unavailable or denied access.",
+        "timeout": "The provider timed out.",
+        "tool_failed": "The capability returned an error.",
+        "unsupported_tool": "The requested tool is not implemented.",
+    }
+    html = (
+        f"<h3>Feature gap: {html_lib.escape(capability)}</h3>"
+        f"<p>{html_lib.escape(reason_labels.get(reason_code, 'The capability could not complete the request.'))}</p>"
+        f"<p><b>Suggested next step:</b> {html_lib.escape(_FEATURE_GAP_GUIDANCE[capability])}</p>"
+        "<footer>No code changes or deployments happen automatically. Acknowledging this alert allows a later report if the same capability fails again.</footer>"
+    )
+    try:
+        delivered = bool(send_rich(bot, owner_uid, html, reply_markup=markup))
+    except Exception as exc:
+        print(f"[feature gap alert] delivery failed: {exc}")
+        delivered = False
+    sync_mark_feature_gap_delivery(owner_uid, capability, delivered)
+    return delivered
+
+
+def _notify_feature_gap_for_request(gap: dict, current_chat_id: int = 0, business_owner_uid: int = 0) -> bool:
+    target_uid = int(business_owner_uid or _feature_gap_owner_uid())
+    return _notify_owner_feature_gap(target_uid, gap, current_chat_id=current_chat_id)
 
 
 if hasattr(bot, "business_connection_handler"):
@@ -2970,6 +3145,77 @@ def _is_emoji_id_request(prompt: str, content_type: str, emoji_ids: list[str], h
     return False
 
 
+_STICKER_ID_REQUEST_RE = re.compile(
+    r"\b(?:sticker\s*(?:file\s*)?id|file\s*id|sticker\s*details|sticker\s*info)\b",
+    re.I,
+)
+_STICKER_DOWNLOAD_REQUEST_RE = re.compile(r"\b(?:download|save|export)\b", re.I)
+_STICKER_SEND_REQUEST_RE = re.compile(r"\b(?:send|resend|forward|again|repeat|bhej|wapis)\b", re.I)
+
+
+def _handle_replied_sticker_request(msg, prompt: str, details: list[dict]) -> bool:
+    if not details:
+        return False
+    has_reply = bool(getattr(msg, "reply_to_message", None))
+    file_id = details[0]["file_id"]
+    handled = False
+
+    if _STICKER_ID_REQUEST_RE.search(prompt or "") or (
+        has_reply and re.fullmatch(r"\s*(?:id|iska id|give id)\s*[?.!]*\s*", prompt or "", re.I)
+    ):
+        card_html, card_kb = build_sticker_inspector_card(details)
+        send_rich(
+            bot,
+            msg.chat.id,
+            card_html,
+            reply_to=msg.message_id,
+            reply_markup=card_kb,
+            message_thread_id=getattr(msg, "message_thread_id", None) or None,
+            business_connection_id=getattr(msg, "business_connection_id", None),
+        )
+        handled = True
+
+    if _STICKER_DOWNLOAD_REQUEST_RE.search(prompt or "") and (
+        has_reply or getattr(msg, "sticker", None)
+    ):
+        try:
+            import io as _io
+            file_info = bot.get_file(file_id)
+            file_path = str(getattr(file_info, "file_path", "") or "")
+            data = bot.download_file(file_path) if file_path else b""
+            if not data:
+                send_rich(bot, msg.chat.id, "<p>Telegram did not return the sticker file.</p>", reply_to=msg.message_id)
+            else:
+                suffix = os.path.splitext(file_path)[1].lower()
+                if suffix not in (".webp", ".tgs", ".webm", ".png"):
+                    suffix = ".sticker"
+                document = _io.BytesIO(data)
+                document.name = f"sticker{suffix}"
+                send_kwargs = {"caption": "Sticker file", "reply_to_message_id": msg.message_id}
+                if getattr(msg, "business_connection_id", None):
+                    send_kwargs["business_connection_id"] = msg.business_connection_id
+                if getattr(msg, "message_thread_id", None):
+                    send_kwargs["message_thread_id"] = int(msg.message_thread_id)
+                bot.send_document(msg.chat.id, document, **send_kwargs)
+        except Exception as exc:
+            print(f"[sticker download] failed: {type(exc).__name__}")
+            send_rich(bot, msg.chat.id, "<p>Could not download that sticker from Telegram.</p>", reply_to=msg.message_id)
+        handled = True
+
+    if _STICKER_SEND_REQUEST_RE.search(prompt or "") and re.search(r"\bsticker\b", prompt or "", re.I):
+        payload = {"chat_id": msg.chat.id, "sticker": file_id}
+        if getattr(msg, "message_thread_id", None):
+            payload["message_thread_id"] = int(msg.message_thread_id)
+        if getattr(msg, "business_connection_id", None):
+            payload["business_connection_id"] = msg.business_connection_id
+        result = _api_call("sendSticker", payload)
+        if not result.get("ok"):
+            send_rich(bot, msg.chat.id, "<p>Telegram could not resend that sticker.</p>", reply_to=msg.message_id)
+        handled = True
+
+    return handled
+
+
 if hasattr(bot, "business_message_handler"):
     @bot.business_message_handler(func=lambda m: True)
     def handle_business_message(msg):
@@ -2986,6 +3232,7 @@ if hasattr(bot, "business_message_handler"):
             ctype = getattr(msg, "content_type", "text")
             thread_id = getattr(msg, "message_thread_id", None) or 0
             emoji_ids = extract_custom_emoji_ids(msg)
+            sticker_details = extract_sticker_details(msg)
 
             owner = _resolve_business_owner(conn_id)
             owner_uid = owner["uid"] or sender.id
@@ -3016,6 +3263,9 @@ if hasattr(bot, "business_message_handler"):
                         partner_username=getattr(sender, "username", "") or "",
                         conn_id=conn_id,
                     )
+
+            if _handle_replied_sticker_request(msg, raw_text, sticker_details):
+                return
 
             if _is_emoji_id_request(raw_text, ctype, emoji_ids, has_reply=bool(getattr(msg, "reply_to_message", None))):
                 details = inspect_custom_emojis(emoji_ids)
@@ -3062,15 +3312,7 @@ if hasattr(bot, "business_message_handler"):
                 return
 
             reply_ctx = _extract_reply_context(msg)
-            dm_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=24, is_business=True)
-            history = [
-                {
-                    "role": "assistant" if row.get("role") == "assistant" else "user",
-                    "content": row.get("text", "") if row.get("role") == "assistant" else f"{row.get('sender', 'User')}: {row.get('text', '')}",
-                }
-                for row in dm_logs[:-1]
-                if row.get("text")
-            ]
+            history = []
 
             bundle = sync_get_user_bundle(owner_uid, thread_id=thread_id)
             chosen_model = bundle["ai_model"] if bundle["ai_model"].startswith("auto:") else "auto:smart"
@@ -3134,20 +3376,43 @@ if hasattr(bot, "business_message_handler"):
                 chat_context_hint=role_ctx,
                 partner_uid_hint=(msg.chat.id if (is_owner_speaker and msg.chat.id != owner_uid) else (owner_uid if not is_owner_speaker else 0)),
             )
+            _notify_feature_gap_for_request(res.get("feature_gap"), msg.chat.id, business_owner_uid=owner_uid)
             reply_html = res.get("response", "")
             if reply_html:
                 from services.tg_ui import strip_leading_emojis
                 reply_html = strip_leading_emojis(reply_html)
                 reply_kb = buttons_from_tool_specs(res.get("ui_buttons"), include_feedback=False, uid=owner_uid)
+                has_caption_media = bool(res.get("images") or res.get("videos"))
                 if mode == "private" and owner_uid:
-                    send_rich(bot, owner_uid, f"<b>Business DM ({partner_name})</b>\n\n{reply_html}", reply_markup=reply_kb, effect_key=res.get("effect"))
-                    _send_generated_media(owner_uid, res, thread_id=0)
+                    private_reply = f"<b>Business DM ({partner_name})</b>\n\n{reply_html}"
+                    if has_caption_media:
+                        _send_generated_media(
+                            owner_uid,
+                            res,
+                            thread_id=0,
+                            response_html=private_reply,
+                            reply_markup=reply_kb,
+                        )
+                    else:
+                        send_rich(bot, owner_uid, private_reply, reply_markup=reply_kb, effect_key=res.get("effect"))
+                        _send_generated_media(owner_uid, res, thread_id=0)
                 else:
-                    card.stream_finish(reply_html, reply_markup=reply_kb, effect_key=res.get("effect"))
+                    if has_caption_media:
+                        card.stream_finish("", suppress_response=True)
+                    else:
+                        card.stream_finish(reply_html, reply_markup=reply_kb, effect_key=res.get("effect"))
                     sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", reply_html, thread_id=thread_id, is_business=True, business_conn_id=conn_id, owner_uid=owner_uid, chat_title=partner_name)
                     if res.get("reaction"):
                         react_message(bot, msg.chat.id, msg.message_id, res["reaction"])
-                    _send_generated_media(msg.chat.id, res, thread_id=thread_id, business_connection_id=conn_id)
+                    _send_generated_media(
+                        msg.chat.id,
+                        res,
+                        thread_id=thread_id,
+                        business_connection_id=conn_id,
+                        response_html=reply_html if has_caption_media else "",
+                        reply_markup=reply_kb if has_caption_media else None,
+                        reply_to=msg.message_id if has_caption_media else None,
+                    )
             elif show_thinking:
                 card.stream_finish("I couldn't generate a response right now. Please try again.")
         except Exception as e:
@@ -3240,19 +3505,27 @@ def cmd_img(msg):
     thinking = bot.reply_to(msg, " <b>Generating...</b>\n 40%", parse_mode="HTML")
     result   = api_image(prompt, uid)
     _safe_delete(msg.chat.id, thinking.message_id)
+    if result.get("status") == "error":
+        from services.ai_router import _feature_gap_from_tool_result
+        _notify_feature_gap_for_request(
+            _feature_gap_from_tool_result("generate_image", result),
+            current_chat_id=msg.chat.id,
+        )
     if result.get("status") == "limit":
         bot.reply_to(msg, tf("error.img_limit", lang, limit=result.get("limit","?"))); return
     if result.get("status") == "success":
         sync_set_last_msg(uid)
         img_bytes = result.get("bytes")
         url = result.get("image_url", "")
+        caption = _telegram_media_caption(f"<b>Generated image</b>\n{html_lib.escape(prompt)}")
+        thread_id = getattr(msg, "message_thread_id", None) or None
         if img_bytes:
             import io as _io
             fobj = _io.BytesIO(img_bytes)
             fobj.name = result.get("filename", "kizora_image.webp")
-            bot.send_photo(msg.chat.id, fobj, reply_to_message_id=msg.message_id, caption="Generated by Kizora AI")
+            bot.send_photo(msg.chat.id, fobj, reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         elif url.startswith("http"):
-            bot.send_photo(msg.chat.id, url, reply_to_message_id=msg.message_id, caption="Generated by Kizora AI")
+            bot.send_photo(msg.chat.id, url, reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         else:
             bot.reply_to(msg, t("ai.no_response", lang))
     else:
@@ -3268,16 +3541,29 @@ def cmd_video(msg):
         bot.reply_to(msg, "Usage: <code>/video your prompt here</code>", parse_mode="HTML")
         return
     thinking = bot.reply_to(msg, "<b>Generating AI video...</b>", parse_mode="HTML")
-    res = generate_video_free(prompt)
+    source_image = None
+    source_photos = getattr(getattr(msg, "reply_to_message", None), "photo", None) or []
+    if source_photos:
+        source_file = bot.get_file(source_photos[-1].file_id)
+        source_image = bot.download_file(source_file.file_path)
+    res = generate_video_free(prompt, image_bytes=source_image)
     _safe_delete(msg.chat.id, thinking.message_id)
+    if res.get("status") == "error":
+        from services.ai_router import _feature_gap_from_tool_result
+        _notify_feature_gap_for_request(
+            _feature_gap_from_tool_result("generate_video", res),
+            current_chat_id=msg.chat.id,
+        )
     if res.get("status") == "success":
         import io as _io
+        caption = _telegram_media_caption(f"<b>Generated video</b>\n{html_lib.escape(prompt)}")
+        thread_id = getattr(msg, "message_thread_id", None) or None
         if res.get("bytes"):
             fobj = _io.BytesIO(res["bytes"])
             fobj.name = res.get("filename", "kizora_video.mp4")
-            bot.send_video(msg.chat.id, fobj, reply_to_message_id=msg.message_id, caption="Generated by Kizora AI")
+            bot.send_video(msg.chat.id, fobj, reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         elif res.get("video_url"):
-            bot.send_video(msg.chat.id, res["video_url"], reply_to_message_id=msg.message_id, caption="Generated by Kizora AI")
+            bot.send_video(msg.chat.id, res["video_url"], reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         else:
             bot.reply_to(msg, "Video generation returned empty.")
     else:
@@ -3561,6 +3847,7 @@ def handle_text(msg):
     prompt = (msg.text or msg.caption or "").strip()
     thread_id = getattr(msg, "message_thread_id", None) or 0
     emoji_ids = extract_custom_emoji_ids(msg)
+    sticker_details = extract_sticker_details(msg)
 
     if prompt.startswith("/"):
         return # Commands are handled by their own handlers
@@ -3573,6 +3860,9 @@ def handle_text(msg):
 
     is_addressed = _is_kizora_addressed(msg, prompt)
     if not is_pm and not sync_get_chatbot_enabled(msg.chat.id) and not is_addressed:
+        return
+
+    if _handle_replied_sticker_request(msg, prompt, sticker_details):
         return
 
     if _is_emoji_id_request(prompt, content_type, emoji_ids, has_reply=bool(getattr(msg, "reply_to_message", None))):
@@ -3644,6 +3934,35 @@ def handle_text(msg):
                 vision_prompt = prompt or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
                 if not is_pm:
                     vision_prompt = _strip_kizora_mention(vision_prompt) or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
+
+                if prompt and _IMAGE_TO_VIDEO_RE.search(prompt):
+                    video_result = generate_video_free(vision_prompt, image_bytes=downloaded_file)
+                    if video_result.get("status") == "success":
+                        _send_generated_media(
+                            msg.chat.id,
+                            {"videos": [{
+                                "bytes": video_result.get("bytes"),
+                                "url": video_result.get("video_url"),
+                                "filename": video_result.get("filename", "kizora_video.mp4"),
+                            }]},
+                            thread_id=thread_id,
+                            response_html="<h3>Animated video</h3><p>Created from your photo.</p>",
+                            reply_to=msg.message_id,
+                        )
+                    else:
+                        from services.ai_router import _feature_gap_from_tool_result
+                        _notify_feature_gap_for_request(
+                            _feature_gap_from_tool_result("generate_video", video_result),
+                            current_chat_id=msg.chat.id,
+                        )
+                        send_rich(
+                            bot,
+                            msg.chat.id,
+                            f"<b>Could not animate this photo.</b>\n<p>{html_lib.escape(video_result.get('message', 'Video generation failed.'))}</p>",
+                            reply_to=msg.message_id,
+                            message_thread_id=thread_id or None,
+                        )
+                    return
                 
                 # Fetch history (respect Private Mode; groups read group timeline only)
                 priv_vis = is_private_mode(uid)
@@ -3993,6 +4312,11 @@ def handle_text(msg):
     if "response" in result and "status" not in result:
         result = {"status": "success", "response": result["response"]}
 
+    _notify_feature_gap_for_request(
+        result.get("feature_gap"),
+        current_chat_id=msg.chat.id,
+    )
+
     if result.get("status") == "success":
         if card.was_stopped:
             return
@@ -4011,7 +4335,11 @@ def handle_text(msg):
         sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
 
         reply_kb = buttons_from_tool_specs(result.get("ui_buttons"), include_feedback=False, uid=uid)
-        card.stream_finish(response, footer_html="", reply_markup=reply_kb, effect_key=result.get("effect"))
+        has_caption_media = bool(result.get("images") or result.get("videos"))
+        if has_caption_media:
+            card.stream_finish("", suppress_response=True)
+        else:
+            card.stream_finish(response, footer_html="", reply_markup=reply_kb, effect_key=result.get("effect"))
         if result.get("reaction"):
             react_message(bot, msg.chat.id, msg.message_id, result["reaction"])
 
@@ -4023,14 +4351,21 @@ def handle_text(msg):
                 bot,
                 msg.chat.id,
                 w_html,
-                height=215,
+                height=270,
                 caption=f"{pe('sparkle')} <b>Kizora Live Hub</b>",
                 reply_markup=main_menu_markup(uid),
                 fallback_rich_html=response,
                 message_thread_id=thread_id or None,
             )
 
-        _send_generated_media(msg.chat.id, result, thread_id=thread_id)
+        _send_generated_media(
+            msg.chat.id,
+            result,
+            thread_id=thread_id,
+            response_html=response if has_caption_media else "",
+            reply_markup=reply_kb if has_caption_media else None,
+            reply_to=msg.message_id if has_caption_media else None,
+        )
     else:
         err = result.get("message", "unknown")
         card.stream_finish(t("error.timeout", lang) if err == "timeout" else tf("error.api_error", lang, message=err))

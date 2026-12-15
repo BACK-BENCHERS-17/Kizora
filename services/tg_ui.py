@@ -1,10 +1,13 @@
 """Telegram Bot API 10.x Rich UI Engine: zero-overhead Rich Messages, Widgets, colored buttons & clean iOS icons."""
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
+import html
 import os
 import re
 import threading
 import time
+from pathlib import Path
 import httpx
 
 import config
@@ -43,7 +46,7 @@ def is_draft_stopped(chat_id: int, draft_id: int) -> bool:
 # Combined catalog: Kizora bespoke animated pack (kizora_ai_by_KizoraAi / AIActions) + official Telegram Topics animated custom emojis
 AI_EMOJIS = {
     "ai_think":   ("5535034915403333642", "✨"),
-    "ai_pulse":   ("5535219096485888134", "⚡"),
+    "ai_pulse":   ("", "🧠"),
     "poll":       ("5431577498364158238", "📊"),
     "checklist":  ("5237699328843200968", "✅"),
     "sparkle":    ("6125069714277278817", "✨"),
@@ -51,7 +54,7 @@ AI_EMOJIS = {
     "search":     ("6125333674377356258", "🔍"),
     "globe":      ("6125058354088781157", "🌐"),
     "code":       ("6125452408748254251", "💻"),
-    "bolt":       ("6124946122298368905", "⚡"),
+    "bolt":       ("", "💡"),
     "mascot":     ("6123007051938409030", "🤖"),
     "rocket":     ("5445284980978621387", "🚀"),
     "robot":      ("6123007051938409030", "🤖"),
@@ -91,7 +94,7 @@ AI_EMOJIS = {
     # Official Telegram Topics animated sticker pack
     "news":       ("5434144690511290129", "📰"),
     "idea":       ("5312536423851630001", "💡"),
-    "zap":        ("5312016608254762256", "⚡"),
+    "zap":        ("", "💡"),
     "mic":        ("5377544228505134960", "🎙"),
     "top":        ("5418085807791545980", "🔝"),
     "alert":      ("5379748062124056162", "❗"),
@@ -139,8 +142,6 @@ _UNICODE_TO_PREMIUM_KEY = {
     "🔎": "magnify",
     "🌐": "globe",
     "💻": "laptop",
-    "⚡": "bolt",
-    "⚡️": "zap",
     "🚀": "rocket",
     "🤖": "mascot",
     "🎨": "art",
@@ -251,6 +252,10 @@ _UPGRADE_EMOJI_RE = re.compile(
 )
 
 _TG_EMOJI_RE = re.compile(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", re.S | re.I)
+_BLOCKED_LIGHTNING_EMOJI_RE = re.compile(
+    r"<tg-emoji\b(?=[^>]*emoji-id=[\"'](?:5535219096485888134|6124946122298368905|5312016608254762256)[\"'])[^>]*>(.*?)</tg-emoji>",
+    re.S | re.I,
+)
 _TG_THINK_RE = re.compile(r"</?tg-thinking>", re.I)
 
 # Official built-in Telegram Bot API animated screen effects
@@ -309,11 +314,21 @@ def pe(name: str, fallback: str = "") -> str:
 
 def upgrade_emojis_to_premium(html_text: str) -> str:
     """Upgrade tasteful Unicode emojis outside code/existing tags into verified Telegram <tg-emoji> icons."""
-    if not html_text or not premium_emojis_enabled():
+    if not html_text:
+        return html_text
+    html_text = _BLOCKED_LIGHTNING_EMOJI_RE.sub(r"\1", html_text)
+    if not premium_emojis_enabled():
         return html_text
     protected: list[str] = []
 
+    existing_icons = 0
+
     def _stash(m):
+        nonlocal existing_icons
+        if m.group(0).lower().startswith("<tg-emoji"):
+            existing_icons += 1
+            if existing_icons > 3:
+                return _TG_EMOJI_RE.sub(r"\1", m.group(0))
         protected.append(m.group(0))
         return f"@@KPE_{len(protected) - 1}@@"
 
@@ -324,7 +339,7 @@ def upgrade_emojis_to_premium(html_text: str) -> str:
         flags=re.S | re.I,
     )
     existing_count = len(re.findall(r"<tg-emoji", html_text, flags=re.I))
-    budget = max(0, 14 - existing_count)
+    budget = max(0, 3 - existing_count)
 
     def _repl(m):
         nonlocal budget
@@ -361,6 +376,11 @@ def strip_leading_emojis(html_text: str) -> str:
     s = re.sub(r"^\s*<tg-emoji[^>]*>.*?</tg-emoji>\s*", "", s, flags=re.S | re.I)
     s = _LEADING_EMOJI_RE.sub("", s).strip()
     return s
+
+
+def strip_all_emojis(text: str) -> str:
+    without_tags = re.sub(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", "", text or "", flags=re.I | re.S)
+    return re.sub(r"[\u2600-\u27BF\U0001F1E6-\U0001FAFF\uFE0E\uFE0F\u20E3]", "", without_tags).strip()
 
 
 def sanitize_rich_html(text: str) -> str:
@@ -463,13 +483,12 @@ def btn(
     style: str = None,
     emoji_key: str = None,
 ) -> dict:
-    """Create a Bot API 10.x InlineKeyboardButton dict with clean iOS label + style + copy_text."""
-    b: dict = {"text": text}
+    """Create a text-only Bot API button."""
+    label = strip_all_emojis(str(text or "").strip())
+    b: dict = {"text": label}
     # Telegram spec: primary/success/danger work everywhere; "link" is valid for callback buttons
     if style in ("primary", "success", "danger") or (style == "link" and callback_data is not None):
         b["style"] = style
-    if emoji_key and emoji_key in AI_EMOJIS and premium_emojis_enabled():
-        b["icon_custom_emoji_id"] = AI_EMOJIS[emoji_key][0]
     if callback_data is not None:
         b["callback_data"] = callback_data
     elif web_app_url is not None:
@@ -495,13 +514,14 @@ def _serialize_markup(reply_markup, strip_icons: bool = False) -> dict | None:
             clean_row = []
             for item in row:
                 d = dict(item)
-                if strip_icons:
-                    d.pop("icon_custom_emoji_id", None)
+                d.pop("_fallback_icon", None)
+                d.pop("icon_custom_emoji_id", None)
+                d["text"] = strip_all_emojis(str(d.get("text") or ""))
                 clean_row.append(d)
             clean_rows.append(clean_row)
         return {"inline_keyboard": clean_rows}
     if hasattr(reply_markup, "to_dict"):
-        return reply_markup.to_dict()
+        return _serialize_markup(reply_markup.to_dict(), strip_icons=True)
     return None
 
 
@@ -517,7 +537,7 @@ def _api_call(method: str, payload: dict) -> dict:
         return {"ok": False, "description": str(e)}
 
 
-def react_message(bot, chat_id: int, message_id: int, emoji: str = "⚡"):
+def react_message(bot, chat_id: int, message_id: int, emoji: str = "✨"):
     def _fire():
         _api_call("setMessageReaction", {
             "chat_id": chat_id,
@@ -564,56 +584,37 @@ _TAG_ICON_MAP = {
 
 
 def create_topic(chat_id: int, name: str, icon_key: str = "", tag: str = "") -> dict:
-    """Create a Telegram Forum Topic (supergroup or Bot API private threaded mode) with verified Topics icon & tag."""
-    clean_tag = (tag or "").strip().strip("[]")
-    ikey = (icon_key or "").strip().lower()
-    if not ikey or ikey not in AI_EMOJIS:
-        ikey = _TAG_ICON_MAP.get(clean_tag.lower(), "idea")
-    topic_alias = {
-        "sparkle": "idea", "think": "idea", "brain": "idea",
-        "search": "magnify", "globe": "news", "code": "laptop",
-        "bolt": "zap", "art": "party", "wallet": "gem",
-        "bell": "calendar", "robot": "bot", "mascot": "bot",
-    }
-    topic_sticker_key = topic_alias.get(ikey, ikey)
-
-    clean_name = (name or "New Topic").strip()
+    """Create an emoji-free Telegram Forum Topic with an optional text tag."""
+    clean_tag = strip_all_emojis((tag or "").strip().strip("[]"))
+    clean_name = strip_all_emojis(name or "New Topic")
     full_name = f"[{clean_tag}] {clean_name}" if (clean_tag and f"[{clean_tag.lower()}]" not in clean_name.lower()) else clean_name
     payload: dict = {"chat_id": chat_id, "name": full_name[:128]}
-    emoji_id = AI_EMOJIS.get(topic_sticker_key, AI_EMOJIS.get(ikey, ("", "")))[0]
-    if emoji_id and premium_emojis_enabled():
-        payload["icon_custom_emoji_id"] = emoji_id
     res = _api_call("createForumTopic", payload)
-    if not res.get("ok") and "icon_custom_emoji_id" in payload:
-        payload.pop("icon_custom_emoji_id", None)
-        res = _api_call("createForumTopic", payload)
     if res.get("ok") and isinstance(res.get("result"), dict):
         tid = res["result"].get("message_thread_id")
         final_name = res["result"].get("name", payload["name"])
         if tid:
-            sync_save_topic_meta(chat_id, int(tid), final_name, tag=clean_tag, icon_key=ikey)
+            sync_save_topic_meta(chat_id, int(tid), final_name, tag=clean_tag, icon_key="")
         return {
             "ok": True,
             "message_thread_id": tid,
             "name": final_name,
             "tag": clean_tag,
-            "icon_key": ikey,
+            "icon_key": "",
         }
     return {"ok": False, "error": res.get("description", "Topics require threaded mode or forum supergroup.")}
 
 
 def edit_topic(chat_id: int, message_thread_id: int, name: str = None, icon_key: str = None, tag: str = "") -> dict:
-    clean_tag = (tag or "").strip().strip("[]")
+    clean_tag = strip_all_emojis((tag or "").strip().strip("[]"))
     payload: dict = {"chat_id": chat_id, "message_thread_id": int(message_thread_id)}
     if name:
-        full_name = f"[{clean_tag}] {name.strip()}" if (clean_tag and f"[{clean_tag.lower()}]" not in name.lower()) else name.strip()
+        clean_name = strip_all_emojis(name)
+        full_name = f"[{clean_tag}] {clean_name}" if (clean_tag and f"[{clean_tag.lower()}]" not in clean_name.lower()) else clean_name
         payload["name"] = full_name[:128]
-    ikey = (icon_key or "").strip().lower()
-    if ikey and ikey in AI_EMOJIS and premium_emojis_enabled():
-        payload["icon_custom_emoji_id"] = AI_EMOJIS[ikey][0]
     res = _api_call("editForumTopic", payload)
     if res.get("ok") and name:
-        sync_save_topic_meta(chat_id, int(message_thread_id), payload["name"], tag=clean_tag, icon_key=ikey or "sparkle")
+        sync_save_topic_meta(chat_id, int(message_thread_id), payload["name"], tag=clean_tag, icon_key="")
     return {"ok": bool(res.get("ok")), "error": res.get("description", "")}
 
 
@@ -627,7 +628,7 @@ _QUESTION_THEMES = (
     (re.compile(r"\b(table|compare|comparison|breakdown|matrix|rows|columns|summary|summarize|overview)\b", re.I),
      {"reaction": "📊", "icon_key": "search", "stage": "Analyzing data & building table...", "done_reaction": "✨"}),
     (re.compile(r"\b(code|python|js|typescript|html|css|sql|bug|error|fix|debug|script|function|api|fastapi|react)\b", re.I),
-     {"reaction": "⚡", "icon_key": "code", "stage": "Analyzing code & crafting solution...", "done_reaction": "🔥"}),
+     {"reaction": "💻", "icon_key": "code", "stage": "Analyzing code & crafting solution...", "done_reaction": "🔥"}),
     (re.compile(r"\b(draw|image|photo|picture|art|logo|render|wallpaper|generate image|sketch)\b", re.I),
      {"reaction": "🎨", "icon_key": "art", "stage": "Composing high-res artwork...", "done_reaction": "🎉"}),
     (re.compile(r"\b(youtube|youtu\.be|instagram|tiktok|terabox|download|reel|shorts|video)\b", re.I),
@@ -663,7 +664,7 @@ def send_rich_draft(
     payload: dict = {
         "chat_id": chat_id,
         "draft_id": max(1, int(draft_id)),
-        "rich_message": {"html": sanitize_rich_html(html_text)[:32000]},
+        "rich_message": {"html": strip_all_emojis(sanitize_rich_html(html_text))[:32000]},
         "can_stop": bool(can_stop),
         "keep_on_stop": True,
     }
@@ -672,7 +673,7 @@ def send_rich_draft(
     res = _api_call("sendRichMessageDraft", payload)
     if not res.get("ok") and any(k in res.get("description", "").lower() for k in ("custom_emoji_invalid", "document_invalid", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
-        payload["rich_message"] = {"html": strip_tg_emoji(sanitize_rich_html(html_text))[:32000]}
+        payload["rich_message"] = {"html": strip_all_emojis(sanitize_rich_html(html_text))[:32000]}
         res = _api_call("sendRichMessageDraft", payload)
     return bool(res.get("ok"))
 
@@ -697,13 +698,9 @@ def send_rich(
     message_thread_id: int = None,
     effect_key: str = None,
 ):
-    """Send Bot API 10.x Rich Message with one-shot custom-emoji caching, topic & animated effect support."""
+    """Send a clean emoji-free Bot API 10.x Rich Message."""
     global _CUSTOM_EMOJI_SUPPORTED
-    rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
-    if _CUSTOM_EMOJI_SUPPORTED is False:
-        rich_html = strip_tg_emoji(rich_html)
-    else:
-        rich_html = upgrade_emojis_to_premium(rich_html)
+    rich_html = strip_all_emojis(_TG_THINK_RE.sub("", sanitize_rich_html(text)).strip())
 
     payload: dict = {
         "chat_id": chat_id,
@@ -715,10 +712,7 @@ def send_rich(
         payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
     if business_connection_id:
         payload["business_connection_id"] = business_connection_id
-    eff_id = resolve_effect_id(effect_key) if int(chat_id or 0) > 0 else ""
-    if eff_id and not business_connection_id:
-        payload["message_effect_id"] = eff_id
-    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    mk = _serialize_markup(reply_markup, strip_icons=True)
     if mk:
         payload["reply_markup"] = mk
 
@@ -727,19 +721,6 @@ def send_rich(
         return _DictMsg(res.get("result", {}))
 
     desc = (res.get("description") or "").lower()
-    if "effect" in desc and "message_effect_id" in payload:
-        payload.pop("message_effect_id", None)
-        res_eff = _api_call("sendRichMessage", payload)
-        if res_eff.get("ok"):
-            return _DictMsg(res_eff.get("result", {}))
-        desc = (res_eff.get("description") or "").lower()
-
-    if ("thread" in desc or "topic" in desc) and "message_thread_id" in payload:
-        payload.pop("message_thread_id", None)
-        res_th = _api_call("sendRichMessage", payload)
-        if res_th.get("ok"):
-            return _DictMsg(res_th.get("result", {}))
-        desc = (res_th.get("description") or "").lower()
 
     if ("reply" in desc or "replied" in desc) and "reply_parameters" in payload:
         payload.pop("reply_parameters", None)
@@ -776,10 +757,8 @@ def send_rich(
         kwargs["message_thread_id"] = int(message_thread_id)
     if reply_to and "reply_parameters" in payload:
         kwargs["reply_to_message_id"] = reply_to
-    if reply_markup is not None and not isinstance(reply_markup, dict):
-        kwargs["reply_markup"] = reply_markup
-    elif mk:
-        kwargs["reply_markup"] = _dict_to_telebot_markup(_serialize_markup(reply_markup, strip_icons=True))
+    if mk:
+        kwargs["reply_markup"] = _dict_to_telebot_markup(mk)
     if business_connection_id:
         kwargs["business_connection_id"] = business_connection_id
 
@@ -787,6 +766,10 @@ def send_rich(
         raw_p: dict = {"chat_id": chat_id, "text": classic, "parse_mode": "HTML", "disable_web_page_preview": True}
         if message_thread_id and "message_thread_id" in payload:
             raw_p["message_thread_id"] = int(message_thread_id)
+        if reply_to and "reply_parameters" in payload:
+            raw_p["reply_to_message_id"] = int(reply_to)
+        if mk:
+            raw_p["reply_markup"] = _serialize_markup(reply_markup, strip_icons=True)
         if business_connection_id:
             raw_p["business_connection_id"] = business_connection_id
         r_sm = _api_call("sendMessage", raw_p)
@@ -798,8 +781,6 @@ def send_rich(
         return bot.send_message(chat_id, classic, **kwargs)
     except Exception as exc:
         err_s = str(exc).lower()
-        if ("thread" in err_s or "topic" in err_s) and "message_thread_id" in kwargs:
-            kwargs.pop("message_thread_id", None)
         if ("reply" in err_s or "replied" in err_s) and "reply_to_message_id" in kwargs:
             kwargs.pop("reply_to_message_id", None)
         try:
@@ -823,8 +804,7 @@ def send_ephemeral_rich(
     """Send a Bot API 10.x Ephemeral Rich Message visible only to the target user or button clicker."""
     if not callback_query_id and not (chat_id and receiver_user_id):
         return send_rich(bot, chat_id, text, reply_to=reply_to, reply_markup=reply_markup) if chat_id else None
-    rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
-    rich_html = strip_tg_emoji(rich_html) if _CUSTOM_EMOJI_SUPPORTED is False else upgrade_emojis_to_premium(rich_html)
+    rich_html = strip_all_emojis(_TG_THINK_RE.sub("", sanitize_rich_html(text)).strip())
     eph_params: dict = {}
     if callback_query_id:
         eph_params["callback_query_id"] = str(callback_query_id)
@@ -839,7 +819,7 @@ def send_ephemeral_rich(
         payload["chat_id"] = int(chat_id)
     if reply_to:
         payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
-    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    mk = _serialize_markup(reply_markup, strip_icons=True)
     if mk:
         payload["reply_markup"] = mk
     res = _api_call("sendRichMessage", payload)
@@ -860,11 +840,7 @@ def edit_rich(
     force_rich_only: bool = False,
 ):
     global _CUSTOM_EMOJI_SUPPORTED
-    rich_html = _TG_THINK_RE.sub("", sanitize_rich_html(text)).strip()
-    if _CUSTOM_EMOJI_SUPPORTED is False:
-        rich_html = strip_tg_emoji(rich_html)
-    else:
-        rich_html = upgrade_emojis_to_premium(rich_html)
+    rich_html = strip_all_emojis(_TG_THINK_RE.sub("", sanitize_rich_html(text)).strip())
 
     payload: dict = {
         "chat_id": chat_id,
@@ -873,7 +849,7 @@ def edit_rich(
     }
     if business_connection_id:
         payload["business_connection_id"] = business_connection_id
-    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    mk = _serialize_markup(reply_markup, strip_icons=True)
     if mk:
         payload["reply_markup"] = mk
 
@@ -930,11 +906,7 @@ def edit_rich(
         return None
     kwargs: dict = {"parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup is not None:
-        kwargs["reply_markup"] = (
-            _dict_to_telebot_markup(_serialize_markup(reply_markup, strip_icons=True))
-            if isinstance(reply_markup, dict)
-            else reply_markup
-        )
+        kwargs["reply_markup"] = _dict_to_telebot_markup(_serialize_markup(reply_markup, strip_icons=True))
     try:
         return bot.edit_message_text(classic, chat_id, message_id, **kwargs)
     except Exception:
@@ -982,7 +954,7 @@ def send_widget(
 def _dict_to_telebot_markup(mk_dict: dict | None):
     if not mk_dict:
         return None
-    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+    from telebot.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
     kb = InlineKeyboardMarkup()
     for row in mk_dict.get("inline_keyboard", []):
         btns = []
@@ -992,8 +964,14 @@ def _dict_to_telebot_markup(mk_dict: dict | None):
                 kw["callback_data"] = item["callback_data"]
             elif "url" in item:
                 kw["url"] = item["url"]
+            elif "web_app" in item:
+                kw["web_app"] = WebAppInfo(**item["web_app"])
             elif "copy_text" in item:
-                kw["callback_data"] = "noop_copy"
+                kw["copy_text"] = CopyTextButton(**item["copy_text"])
+            if item.get("icon_custom_emoji_id"):
+                kw["icon_custom_emoji_id"] = item["icon_custom_emoji_id"]
+            if item.get("style") in ("primary", "success", "danger"):
+                kw["style"] = item["style"]
             btns.append(InlineKeyboardButton(item["text"], **kw))
         if btns:
             kb.row(*btns)
@@ -1001,33 +979,41 @@ def _dict_to_telebot_markup(mk_dict: dict | None):
 
 
 def build_kizora_hub_widget(name: str, plan: str, model_label: str, credits: int, private_on: bool) -> str:
+    mascot_path = Path(__file__).resolve().parents[1] / "assets" / "kizora_mascot.png"
+    mascot_data = base64.b64encode(mascot_path.read_bytes()).decode("ascii")
+    name = html.escape(str(name or "there"), quote=True)
+    plan = html.escape(str(plan or "free"), quote=True)
+    model_label = html.escape(str(model_label or "Kizora Pro"), quote=True)
     priv_pill = "ON" if private_on else "OFF"
     priv_col = "#ff375f" if private_on else "#30d158"
-    return f"""<!doctype html><html><head><meta charset="utf-8"><style>
-*{{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,SF Pro Display,Inter,sans-serif}}
-body{{background:transparent;color:#f5f5f7;padding:2px}}
-.card{{background:linear-gradient(145deg,#0d0d10,#18181f);border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:14px}}
-.top{{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}}
-.logo{{display:flex;align-items:center;gap:8px}}
-.orb{{width:30px;height:30px;border-radius:10px;background:linear-gradient(135deg,#0a84ff,#5e5ce6);display:grid;place-items:center;font-weight:800;font-size:15px}}
-.ttl{{font-size:15px;font-weight:700;letter-spacing:-.2px}}
-.sub{{font-size:11px;color:#98989f}}
-.pill{{font-size:10px;font-weight:700;padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.07);color:{priv_col};border:1px solid rgba(255,255,255,.1)}}
-.grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}}
-.stat{{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:8px}}
-.k{{font-size:10px;color:#98989f;margin-bottom:2px}}
-.v{{font-size:12px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.caps{{display:flex;flex-wrap:wrap;gap:5px}}
-.tag{{font-size:10px;padding:4px 8px;border-radius:8px;background:rgba(10,132,255,.16);color:#cce5ff;border:1px solid rgba(10,132,255,.28)}}
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+*{{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+body{{background:transparent;color:#f5f7ff;padding:3px}}
+.card{{background:#111522;border:1px solid rgba(170,190,255,.16);border-radius:20px;padding:16px;color:#f5f7ff}}
+.top{{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:15px}}
+.logo{{display:flex;align-items:center;gap:12px;min-width:0}}
+.avatar{{width:48px;height:48px;flex:0 0 48px;display:grid;place-items:center;border-radius:16px;background:#1a2440;border:1px solid rgba(112,157,255,.28);box-shadow:0 5px 18px rgba(22,112,255,.14)}}
+.avatar img{{width:38px;height:38px;object-fit:contain;animation:mascot-float 3.2s ease-in-out infinite}}
+.ttl{{font-size:16px;font-weight:720;letter-spacing:-.35px}}
+.sub{{font-size:12px;color:#9da8c1;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}}
+.pill{{font-size:10px;font-weight:650;padding:6px 9px;border-radius:999px;background:rgba(255,255,255,.05);color:{priv_col};border:1px solid rgba(255,255,255,.09);white-space:nowrap}}
+.grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:13px}}
+.stat{{background:#171d2c;border:1px solid rgba(255,255,255,.06);border-radius:13px;padding:10px;min-width:0}}
+.k{{font-size:10px;color:#9da8c1;margin-bottom:4px}}
+.v{{font-size:12px;font-weight:680;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.caps{{display:flex;flex-wrap:wrap;gap:6px}}
+.tag{{font-size:10px;padding:6px 9px;border-radius:9px;background:#19233a;color:#c9d8fa;border:1px solid rgba(123,158,230,.12)}}
+@keyframes mascot-float{{0%,100%{{transform:translateY(0)}}50%{{transform:translateY(-3px)}}}}
+@media(prefers-reduced-motion:reduce){{.avatar img{{animation:none}}}}
 </style></head><body><div class="card">
-<div class="top"><div class="logo"><div class="orb">K</div><div><div class="ttl">Kizora AI</div><div class="sub">Hi, {name}</div></div></div><div class="pill">Private {priv_pill}</div></div>
+<div class="top"><div class="logo"><div class="avatar"><img src="data:image/png;base64,{mascot_data}" alt="Kizora mascot"></div><div><div class="ttl">Kizora AI</div><div class="sub">Hi, {name}</div></div></div><div class="pill">Private {priv_pill}</div></div>
 <div class="grid">
 <div class="stat"><div class="k">Model</div><div class="v">{model_label}</div></div>
 <div class="stat"><div class="k">Plan</div><div class="v">{plan.upper()}</div></div>
-<div class="stat"><div class="k">Credits</div><div class="v">{credits}</div></div>
+<div class="stat"><div class="k">Credits</div><div class="v">{int(credits or 0)}</div></div>
 </div>
 <div class="caps">
-<span class="tag">🔍 Live Search</span><span class="tag">🧠 Memory</span><span class="tag">🎨 Image AI</span><span class="tag">🔗 Auth Apps</span><span class="tag">💎 TON</span><span class="tag">⏰ Reminders</span>
+<span class="tag">⌕ Live Search</span><span class="tag">◈ Memory</span><span class="tag">✦ Image AI</span><span class="tag">↗ Connected Apps</span><span class="tag">◇ TON</span><span class="tag">◷ Reminders</span>
 </div></div></body></html>"""
 
 
@@ -1087,13 +1073,71 @@ def inspect_custom_emojis(emoji_ids: list[str]) -> list[dict]:
     return out
 
 
-def build_emoji_inspector_card(details: list[dict]) -> tuple[str, dict | None]:
-    """Render a crisp Bot API 10.x Rich HTML card for custom emoji IDs with one-tap copy buttons."""
+def extract_sticker_details(msg) -> list[dict]:
+    """Return reusable Telegram sticker identifiers from a message and its reply."""
+    found = []
+    seen = set()
+    for candidate in (msg, getattr(msg, "reply_to_message", None)):
+        sticker = getattr(candidate, "sticker", None) if candidate else None
+        if not sticker:
+            continue
+        file_id = str(getattr(sticker, "file_id", "") or "")
+        unique_id = str(getattr(sticker, "file_unique_id", "") or "")
+        key = unique_id or file_id
+        if not file_id or key in seen:
+            continue
+        seen.add(key)
+        found.append({
+            "file_id": file_id,
+            "file_unique_id": unique_id,
+            "set_name": str(getattr(sticker, "set_name", "") or "")[:64],
+            "emoji": str(getattr(sticker, "emoji", "") or "")[:8],
+            "file_size": int(getattr(sticker, "file_size", 0) or 0),
+            "is_animated": bool(getattr(sticker, "is_animated", False)),
+            "is_video": bool(getattr(sticker, "is_video", False)),
+            "file_name": str(getattr(sticker, "file_name", "") or "")[:96],
+        })
+    return found[:2]
+
+
+def build_sticker_inspector_card(details: list[dict]) -> tuple[str, dict | None]:
     if not details:
-        return f"{pe('sparkle')} Send or reply to any custom emoji/sticker and ask for its ID.", feedback_markup()
+        return "<p>Reply to a sticker and ask for its ID or download.</p>", None
+    rows = []
+    buttons = []
+    for idx, item in enumerate(details[:2], start=1):
+        file_id = str(item.get("file_id") or "")
+        unique_id = str(item.get("file_unique_id") or "")
+        pack = str(item.get("set_name") or "Not part of a public set")
+        kind = "Video" if item.get("is_video") else ("Animated" if item.get("is_animated") else "Static")
+        rows.append(
+            "<tr>"
+            f"<td>{idx}</td><td><code>{html.escape(file_id)}</code></td>"
+            f"<td><code>{html.escape(unique_id)}</code></td>"
+            f"<td>{html.escape(pack)}</td><td>{kind}</td>"
+            "</tr>"
+        )
+        buttons.append({
+            "text": f"Copy sticker ID {idx}",
+            "copy_text": file_id,
+            "style": "primary",
+        })
+    body = (
+        "<h3>Sticker details</h3>"
+        "<table bordered striped><tr><th>#</th><th>Reusable file ID</th>"
+        "<th>Unique ID</th><th>Sticker set</th><th>Format</th></tr>"
+        f"{''.join(rows)}</table>"
+        "<footer>The reusable file ID works with this bot; the unique ID cannot be used to send the sticker.</footer>"
+    )
+    return body, buttons_from_tool_specs(buttons, include_feedback=False)
+
+
+def build_emoji_inspector_card(details: list[dict]) -> tuple[str, dict | None]:
+    """Render a plain-text custom emoji ID card without decorative emoji."""
+    if not details:
+        return "<p>Reply to a custom emoji and ask for its ID.</p>", feedback_markup()
     rows_html = "".join(
         f"<tr>"
-        f"<td><tg-emoji emoji-id=\"{d['id']}\">{d['emoji']}</tg-emoji></td>"
         f"<td><code>{d['id']}</code></td>"
         f"<td>{d['set_name']}</td>"
         f"<td>{d['format']}</td>"
@@ -1101,13 +1145,13 @@ def build_emoji_inspector_card(details: list[dict]) -> tuple[str, dict | None]:
         for d in details[:10]
     )
     html_msg = (
-        f"{pe('sparkle')} <h3>Custom Emoji Inspector</h3>\n"
+        "<h3>Custom Emoji Inspector</h3>\n"
         f"<table bordered striped compact>"
-        f"<tr><th>Preview</th><th>Emoji ID</th><th>Pack</th><th>Type</th></tr>"
+        f"<tr><th>Emoji ID</th><th>Pack</th><th>Type</th></tr>"
         f"{rows_html}</table>\n"
         f"<footer>Tap Copy ID below or copy directly from the table.</footer>"
     )
-    copy_btns = [{"text": f"Copy {d['emoji']} ID", "copy_text": d["id"], "style": "primary", "emoji_key": "sparkle"} for d in details[:4]]
+    copy_btns = [{"text": f"Copy ID {idx}", "copy_text": d["id"], "style": "primary"} for idx, d in enumerate(details[:4], start=1)]
     return html_msg, buttons_from_tool_specs(copy_btns, include_feedback=False)
 
 
@@ -1192,18 +1236,14 @@ def answer_guest_query(
     reply_markup=None,
 ) -> dict:
     """Reply directly to a Telegram Bot API 10.x guest_message via answerGuestQuery."""
-    clean_html = _TG_THINK_RE.sub("", sanitize_rich_html(rich_html)).strip()
-    if _CUSTOM_EMOJI_SUPPORTED is False:
-        clean_html = strip_tg_emoji(clean_html)
-    else:
-        clean_html = upgrade_emojis_to_premium(clean_html)
+    clean_html = strip_all_emojis(_TG_THINK_RE.sub("", sanitize_rich_html(rich_html)).strip())
     article: dict = {
         "type": "article",
         "id": f"kizora_g_{int(time.time() * 1000) % 9999999}",
         "title": title[:64] or "Kizora AI",
         "input_message_content": {"rich_message": {"html": clean_html[:32000]}},
     }
-    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    mk = _serialize_markup(reply_markup, strip_icons=True)
     if mk:
         article["reply_markup"] = mk
     res = _api_call("answerGuestQuery", {"guest_query_id": guest_query_id, "result": article})
@@ -1222,16 +1262,12 @@ def edit_inline_rich(inline_message_id: str, rich_html: str, reply_markup=None) 
     """Edit a Bot API 10.x guest/inline Rich message in place by inline_message_id."""
     if not inline_message_id:
         return False
-    clean_html = _TG_THINK_RE.sub("", sanitize_rich_html(rich_html)).strip()
-    if _CUSTOM_EMOJI_SUPPORTED is False:
-        clean_html = strip_tg_emoji(clean_html)
-    else:
-        clean_html = upgrade_emojis_to_premium(clean_html)
+    clean_html = strip_all_emojis(_TG_THINK_RE.sub("", sanitize_rich_html(rich_html)).strip())
     payload: dict = {
         "inline_message_id": inline_message_id,
         "rich_message": {"html": clean_html[:32000]},
     }
-    mk = _serialize_markup(reply_markup, strip_icons=(_CUSTOM_EMOJI_SUPPORTED is False))
+    mk = _serialize_markup(reply_markup, strip_icons=True)
     if mk:
         payload["reply_markup"] = mk
     res = _api_call("editMessageText", payload)
@@ -1292,7 +1328,7 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
                 callback_data=cb,
                 style=sp.get("style"),
                 copy_text=cp,
-                emoji_key=sp.get("emoji_key") or _infer_button_emoji_key(txt),
+                emoji_key=None,
             )
         )
     rows = [clean[i : i + 2] for i in range(0, len(clean), 2)] if clean else []
@@ -1312,11 +1348,17 @@ _THINKING_TRIGGER_RE = re.compile(
 
 
 def should_show_thinking(query: str) -> bool:
-    """Show live thinking progress across PMs, Business PMs, Groups & Topics for every non-command message."""
+    """Keep routine chat quiet; show a compact progress card for longer or action-oriented requests."""
     q = (query or "").strip()
     if not q or q.startswith("/"):
         return False
-    return True
+    return len(q.split()) >= 8 or bool(re.search(
+        r"\b(?:search|research|market|chart|technical|ohlcv|rsi|macd|price|analy[sz]e|check|find|show|send|create|generate|"
+        r"download|schedule|remind|wallet|balance|transfer|profile|telegram|pms?|dms?|"
+        r"photos?|images?|videos?|poll|quiz|pdf|file|channel|posts?)\b",
+        q,
+        re.I,
+    ))
 
 
 class AnimatedThinkingCard:
@@ -1346,31 +1388,17 @@ class AnimatedThinkingCard:
         self._using_draft: bool = False
         self._msg_id: int = 0
         self._done: bool = False
-        self._started_at: float = time.time()
         self._stages: list[str] = []
         self._last_edit: float = 0.0
         self._last_rendered: str = ""
 
     def _render_thinking_html(self, draft_mode: bool = False) -> str:
-        elapsed = max(1, int(time.time() - self._started_at))
-        icon = pe(self.icon_key or "think", "⚙️")
         if self.minimal_mode:
-            body = f"{icon} Thinking... {elapsed}s"
-            return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else f"<i>{body}</i>"
-        if not self._stages:
-            body = f"{icon} Thinking... {elapsed}s"
+            body = "Working on it..."
         else:
-            completed = self._stages[:-1][-3:]
-            active = self._stages[-1]
-            parts: list[str] = [f"✓ {s.lstrip('✓› ').strip()}" for s in completed]
-            active_clean = active.lstrip("✓› ").strip()
-            if any(k in active_clean.lower() for k in ("writing", "crafting", "synthesizing")):
-                parts.append(f"› Writing the answer... {elapsed}s")
-            else:
-                parts.append(f"› {active_clean} ({elapsed}s)")
-            trail = " · ".join(parts) if len(parts) <= 2 else " ".join(parts)
-            body = f"{icon} {trail}"
-        return f"<tg-thinking>{body}</tg-thinking>" if draft_mode else f"<i>{body}</i>"
+            active = self._stages[-1].lstrip("✓› ").strip() if self._stages else "Working on it..."
+            body = html.escape(active)
+        return f"<i>{pe(self.icon_key or 'sparkle')} {body}</i>"
 
     @property
     def was_stopped(self) -> bool:
@@ -1412,17 +1440,6 @@ class AnimatedThinkingCard:
                 force_rich_only=True,
             )
 
-    def _ticker_loop(self):
-        # Update elapsed seconds while tools/LLM run until stream_finish or user presses Stop
-        for _ in range(24):
-            for _sub in range(8):
-                if self._done or self.was_stopped:
-                    return
-                time.sleep(0.25)
-            if self._done or self.was_stopped:
-                return
-            self._edit_thinking_now(force=False)
-
     def start(self, label: str = "Thinking...", icon_key: str = None):
         if not self.enabled:
             return
@@ -1431,7 +1448,6 @@ class AnimatedThinkingCard:
                 return
             if icon_key:
                 self.icon_key = icon_key
-            self._started_at = time.time()
             self._stages = [label.strip() or "Thinking..."]
             can_try_draft = bool(not self.business_connection_id and int(self.chat_id or 0) > 0)
 
@@ -1449,8 +1465,6 @@ class AnimatedThinkingCard:
                     self._using_draft = True
                     self._last_rendered = draft_html
                     self._last_edit = time.time()
-                if not self._done:
-                    threading.Thread(target=self._ticker_loop, daemon=True).start()
                 return
 
         init_html = self._render_thinking_html(draft_mode=False)
@@ -1468,8 +1482,6 @@ class AnimatedThinkingCard:
         msg_id = int(getattr(sent, "message_id", 0) or 0)
         with self._lock:
             self._msg_id = msg_id
-        if msg_id and not self._done:
-            threading.Thread(target=self._ticker_loop, daemon=True).start()
 
     def update(self, stage_label: str, icon_key: str = None):
         if not self.enabled or self._done or self.minimal_mode:
@@ -1488,12 +1500,29 @@ class AnimatedThinkingCard:
                 is_new_stage = True
         self._edit_thinking_now(force=is_new_stage)
 
-    def stream_finish(self, final_html: str, footer_html: str = "", reply_markup=None, effect_key: str = None):
+    def stream_finish(
+        self,
+        final_html: str,
+        footer_html: str = "",
+        reply_markup=None,
+        effect_key: str = None,
+        suppress_response: bool = False,
+    ):
         stopped = self.was_stopped
         with self._lock:
             self._done = True
             msg_id = self._msg_id
             using_draft = self._using_draft
+        if suppress_response:
+            if msg_id:
+                if self.business_connection_id:
+                    _api_call("deleteBusinessMessages", {
+                        "business_connection_id": self.business_connection_id,
+                        "message_ids": [msg_id],
+                    })
+                else:
+                    _api_call("deleteMessage", {"chat_id": self.chat_id, "message_id": msg_id})
+            return
         if stopped and using_draft and not self.business_connection_id and int(self.chat_id or 0) > 0:
             # User tapped Stop while generating draft — keep partial notice clean without overriding Stop
             return
