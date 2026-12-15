@@ -2031,6 +2031,30 @@ def test_public_identity_research_skill_requires_disambiguation_and_sources():
     assert "private" in skill["instructions"].lower()
 
 
+def test_long_profile_tables_render_as_readable_sections_with_real_social_links():
+    from services.ai_router import _ensure_rich_structure
+
+    raw = (
+        "<table bordered striped>"
+        "<tr><th>Item</th><th>Details</th></tr>"
+        "<tr><td>Contact / Social Links</td><td>"
+        '<a href="https://github.com/iflexvault">GitHub</a><br>'
+        '<a href="https://linkedin.com/in/iflexvault">LinkedIn</a><br>'
+        '<a href="https://youtube.com/channel/UC123">YouTube</a>'
+        "</td></tr>"
+        "<tr><td>Key Sections</td><td>"
+        + ("Developers support, login, APIs, account tools, and additional page content. " * 3)
+        + "</td></tr></table>"
+    )
+
+    formatted = _ensure_rich_structure(raw)
+
+    assert "<table" not in formatted
+    assert "GitHub" in formatted and "https://github.com/iflexvault" in formatted
+    assert "LinkedIn" in formatted and "https://linkedin.com/in/iflexvault" in formatted
+    assert "YouTube" in formatted and "https://youtube.com/channel/UC123" in formatted
+
+
 def test_unverified_research_does_not_hide_a_confirmed_dm_send():
     from services.ai_router import run_agent_turn
 
