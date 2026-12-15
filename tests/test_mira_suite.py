@@ -2036,15 +2036,15 @@ def test_long_profile_tables_render_as_readable_sections_with_real_social_links(
 
     raw = (
         "<table bordered striped>"
-        "<tr><th>Item</th><th>Details</th></tr>"
+        "<tr><th>Item</th><th>Details</th><th>Evidence</th></tr>"
         "<tr><td>Contact / Social Links</td><td>"
         '<a href="https://github.com/iflexvault">GitHub</a><br>'
         '<a href="https://linkedin.com/in/iflexvault">LinkedIn</a><br>'
-        '<a href="https://youtube.com/channel/UC123">YouTube</a>'
-        "</td></tr>"
+        '<a href="https://youtube.com/channel/UC123">YouTube</a></td>'
+        "<td>Links taken from the public page</td></tr>"
         "<tr><td>Key Sections</td><td>"
         + ("Developers support, login, APIs, account tools, and additional page content. " * 3)
-        + "</td></tr></table>"
+        + "</td><td>Visible site content</td></tr></table>"
     )
 
     formatted = _ensure_rich_structure(raw)
@@ -2053,6 +2053,8 @@ def test_long_profile_tables_render_as_readable_sections_with_real_social_links(
     assert "GitHub" in formatted and "https://github.com/iflexvault" in formatted
     assert "LinkedIn" in formatted and "https://linkedin.com/in/iflexvault" in formatted
     assert "YouTube" in formatted and "https://youtube.com/channel/UC123" in formatted
+    assert "Links taken from the public page" in formatted
+    assert "Visible site content" in formatted
 
 
 def test_unverified_research_does_not_hide_a_confirmed_dm_send():
