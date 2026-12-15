@@ -2761,6 +2761,11 @@ def _send_generated_media(
     reply_sent = False
     delivery_failures = []
 
+    def _send_as_document(data: bytes, filename: str, kwargs: dict):
+        fobj = _io.BytesIO(data)
+        fobj.name = filename
+        bot.send_document(chat_id, fobj, **kwargs)
+
     for pdf_doc in (res.get("pdfs") or [])[:2]:
         try:
             fobj = _io.BytesIO(pdf_doc["bytes"])
@@ -2796,8 +2801,22 @@ def _send_generated_media(
                 markup_sent = used_markup
                 reply_sent = used_reply
             except Exception as _ie:
-                delivery_failures.append("photo")
                 print(f"[media img] error: {_ie}")
+                if img_bytes:
+                    try:
+                        _send_as_document(
+                            img_bytes,
+                            img.get("filename") or "kizora_image.webp",
+                            kwargs,
+                        )
+                        caption_sent = bool(response_caption)
+                        markup_sent = used_markup
+                        reply_sent = used_reply
+                    except Exception as _de:
+                        delivery_failures.append("photo")
+                        print(f"[media img document fallback] error: {_de}")
+                else:
+                    delivery_failures.append("photo")
 
     remaining_imgs = imgs[1:]
     url_only_imgs = [
@@ -2837,14 +2856,22 @@ def _send_generated_media(
             delivery_failures.append("photo")
             print(f"[media img] error: {_ie}")
 
-    for img in byte_imgs[:4]:
+    for img in byte_imgs:
         try:
             fobj = _io.BytesIO(img["bytes"])
             fobj.name = img.get("filename") or "kizora_image.webp"
             bot.send_photo(chat_id, fobj, caption=(img.get("caption") or ""), **base_kw)
         except Exception as _ie:
-            delivery_failures.append("photo")
             print(f"[media img] error: {_ie}")
+            try:
+                _send_as_document(
+                    img["bytes"],
+                    img.get("filename") or "kizora_image.webp",
+                    {**base_kw, "caption": (img.get("caption") or "")},
+                )
+            except Exception as _de:
+                delivery_failures.append("photo")
+                print(f"[media img document fallback] error: {_de}")
 
     for vid in (res.get("videos") or [])[:5]:
         try:
@@ -2870,8 +2897,22 @@ def _send_generated_media(
             markup_sent = markup_sent or used_markup
             reply_sent = reply_sent or used_reply
         except Exception as _ve:
-            delivery_failures.append("video")
             print(f"[media vid] error: {_ve}")
+            if isinstance(vid, dict) and vid.get("bytes"):
+                try:
+                    _send_as_document(
+                        vid["bytes"],
+                        vid.get("filename") or "kizora_video.mp4",
+                        kwargs,
+                    )
+                    caption_sent = caption_sent or used_caption
+                    markup_sent = markup_sent or used_markup
+                    reply_sent = reply_sent or used_reply
+                except Exception as _de:
+                    delivery_failures.append("video")
+                    print(f"[media vid document fallback] error: {_de}")
+            else:
+                delivery_failures.append("video")
 
     st_kw = {k: v for k, v in base_kw.items() if k != "parse_mode"}
     for st_id in (res.get("stickers") or [])[:6]:
