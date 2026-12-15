@@ -2021,6 +2021,105 @@ def test_plain_name_check_triggers_grounded_public_web_search():
     assert needs_web_search("check my profile") is False
 
 
+def test_plain_username_check_resolves_only_single_token_telegram_candidates():
+    from services.web_search_skill import public_telegram_username_candidate
+
+    assert public_telegram_username_candidate("check aryanispe") == "aryanispe"
+    assert public_telegram_username_candidate("look up @aryanispe") == "aryanispe"
+    assert public_telegram_username_candidate("check Aryan Kumar") == ""
+    assert public_telegram_username_candidate("check my profile") == ""
+    assert public_telegram_username_candidate("check example.com") == ""
+
+
+def test_plain_username_check_uses_verified_telegram_preview_when_web_has_no_hits():
+    from services.ai_router import run_agent_turn
+
+    profile = {
+        "username": "@aryanispe",
+        "url": "https://t.me/aryanispe",
+        "display_name": "ARYANISPE",
+        "bio": "A public profile bio.",
+        "extra": "@aryanispe",
+        "public_preview_available": True,
+        "telegram_api": {},
+    }
+    llm_reply = {
+        "role": "assistant",
+        "content": "<h3>Telegram Profile</h3><p>@aryanispe: A public profile bio.</p>",
+    }
+    llm_calls = []
+
+    def _fake_llm(messages, *args, **kwargs):
+        llm_calls.append(messages)
+        return llm_reply, "Kizora Pro"
+
+    with (
+        patch("services.ai_router.inspect_telegram_profile", return_value=profile) as inspect_profile,
+        patch(
+            "services.ai_router.run_web_search",
+            return_value={
+                "results": [],
+                "grounded_block": "GROUNDED LIVE WEB SEARCH RESULTS:\n\nNo web results found for this query.",
+            },
+        ),
+        patch(
+            "services.ai_router.call_llm_message",
+            side_effect=_fake_llm,
+        ),
+    ):
+        result = run_agent_turn(
+            "check aryanispe",
+            uid=94015,
+            chat_id=94015,
+            private_mode_override=True,
+        )
+
+    inspect_profile.assert_called_once()
+    assert inspect_profile.call_args.args[1] == ""
+    assert inspect_profile.call_args.args[2] is False
+    assert "couldn't verify" not in result["response"].lower()
+    assert "https://t.me/aryanispe" in result["response"]
+    assert any("ARYANISPE" in str(message) and "A public profile bio." in str(message) for message in llm_calls[0])
+
+
+def test_plain_username_with_no_public_telegram_data_is_not_treated_as_verified():
+    from services.ai_router import run_agent_turn
+
+    profile = {
+        "username": "@aryanispe",
+        "url": "https://t.me/aryanispe",
+        "display_name": "",
+        "bio": "",
+        "extra": "",
+        "public_preview_available": False,
+    }
+
+    with (
+        patch("services.ai_router.inspect_telegram_profile", return_value=profile),
+        patch(
+            "services.ai_router.run_web_search",
+            return_value={
+                "results": [],
+                "grounded_block": "GROUNDED LIVE WEB SEARCH RESULTS:\n\nNo web results found for this query.",
+            },
+        ),
+        patch(
+            "services.ai_router.call_llm_message",
+            return_value=({"role": "assistant", "content": "<p>Profile details.</p>"}, "Kizora Pro"),
+        ),
+    ):
+        result = run_agent_turn(
+            "check aryanispe",
+            uid=94016,
+            chat_id=94016,
+            private_mode_override=True,
+        )
+
+    assert "couldn't verify" in result["response"].lower()
+    assert "Verified sources" not in result["response"]
+    assert "https://t.me/aryanispe" not in result["response"]
+
+
 def test_public_identity_research_skill_requires_disambiguation_and_sources():
     from services.skills_registry import BUILTIN_SKILLS
 
@@ -2029,6 +2128,17 @@ def test_public_identity_research_skill_requires_disambiguation_and_sources():
     assert "Telegram" in skill["instructions"]
     assert "ambiguous" in skill["instructions"].lower()
     assert "private" in skill["instructions"].lower()
+
+
+def test_vercel_web_research_skill_uses_builtin_tools_without_firecrawl_api():
+    from services.skills_registry import BUILTIN_SKILLS, build_skills_prompt_block
+
+    skill = BUILTIN_SKILLS["vercel_web_research"]
+    assert "web_search" in skill["instructions"]
+    assert "fetch_webpage" in skill["instructions"]
+    assert "Vercel-compatible" in skill["instructions"]
+    assert "without a Firecrawl API key" in skill["instructions"]
+    assert "vercel_web_research" in build_skills_prompt_block(94017, "scrape this public website")
 
 
 def test_long_profile_tables_render_as_readable_sections_with_real_social_links():

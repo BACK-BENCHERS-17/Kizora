@@ -43,12 +43,17 @@ BUILTIN_SKILLS = {
     "public_webpage_scraper": {
         "name": "public_webpage_scraper",
         "description": "Scrape readable text and page metadata from publicly accessible websites",
-        "instructions": "Use fetch_webpage for a supplied or clearly identified public URL. Summarize only retrieved page content, cite the fetched URL, and say when access is blocked or scraping is prevented; never invent missing page data.",
+        "instructions": "Use web_search to discover sources and fetch_webpage for a supplied or clearly identified public URL. This uses Kizora's Vercel-compatible built-in tools and needs no Firecrawl API key; it is not full Firecrawl parity. Summarize only retrieved content, cite exact fetched URLs, and say when access is blocked or scraping is prevented; never bypass access controls or invent missing page data.",
     },
     "public_identity_research": {
         "name": "public_identity_research",
         "description": "Research public names and usernames across web sources and Telegram",
-        "instructions": "Use web_search for public-web results about a name; inspect Telegram only when the user gives an @handle or t.me link. Distinguish ambiguous same-name matches, verify claims against independent sources when available, cite exact retrieved URLs, and never infer private information or claim exhaustive coverage.",
+        "instructions": "Use web_search for public-web results about a name. Inspect Telegram for explicit @handles/t.me links, and for a single username-shaped token in a direct lookup such as 'check aryanispe' inspect that exact public preview as a candidate; never infer that it is the same real-world person. Do not guess handles for multiword names. Distinguish ambiguous matches, verify claims against independent sources when available, cite exact retrieved URLs, and never infer private information or claim exhaustive coverage.",
+    },
+    "vercel_web_research": {
+        "name": "vercel_web_research",
+        "description": "Search and inspect accessible public web pages with Kizora's serverless-compatible tools",
+        "instructions": "Use Kizora's Vercel-compatible built-in web_search for discovery and fetch_webpage for page text/metadata. These use ordinary outbound HTTP and HTML parsing without a Firecrawl API key; they may not render every JavaScript site or access protected pages. Cite only returned URLs, respect access controls, and report blocked or unavailable content honestly.",
     },
     "contextual_live_research": {
         "name": "contextual_live_research",
@@ -180,6 +185,7 @@ _SKILL_TRIGGER_PATTERNS = {
     "conversation_copilot": r"\b(dm|pm|business|reply|chat|message|send)\b",
     "portfolio_builder": r"\b(portfolio|website|resume|cv|profile)\b",
     "public_identity_research": r"\b(check|look\s+up|search\s+for|who\s+is)\b",
+    "vercel_web_research": r"\b(web\s+search|research|scrape|crawl|website|webpage|site)\b",
     "study_tutor": r"\b(quiz|teach|learn|explain|study|practice|lesson)\b",
 }
 
