@@ -18,3 +18,5 @@ ENV/
 .vercel/
 .vscode/
 .idea/
+
+.env*

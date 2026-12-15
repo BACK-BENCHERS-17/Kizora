@@ -396,7 +396,7 @@ WEB_SEARCH_SKILL_SPEC = {
 }
 
 
-_TG_MENTION_RE = re.compile(r"(?:https?://(?:t\.me|telegram\.me)/|@)([a-zA-Z][a-zA-Z0-9_]{3,31})\b", re.I)
+_TG_MENTION_RE = re.compile(r"(?:(?:https?://)?(?:t\.me|telegram\.me)/(?:s/)?|@)([a-zA-Z][a-zA-Z0-9_]{3,31})\b", re.I)
 _BOT_SELF_HANDLES = {"kizoraai", "kizorabot", "mira", "botfather"}
 
 
@@ -548,19 +548,18 @@ def fetch_channel_posts(channel_uname: str, bot_token: str = "", known_uid: int 
                     pid = dp.split("/")[-1] if "/" in dp else ""
                     txt_el = wrap.select_one(".tgme_widget_message_text")
                     dt_el = wrap.select_one("a.tgme_widget_message_date time")
-                    ph_el = wrap.select_one(".tgme_widget_message_photo_wrap")
-                    vd_el = wrap.select_one("video.tgme_widget_message_video")
-                    ph_url = ""
-                    if ph_el and ph_el.get("style"):
-                        m_bg = re.search(r"url\(['\"]?(https?://[^'\")]+)", ph_el["style"])
-                        if m_bg:
-                            ph_url = m_bg.group(1)
-                    vd_url = (vd_el.get("src") or "").strip() if vd_el else ""
+                    ph_els = wrap.select(".tgme_widget_message_photo_wrap")
+                    vd_els = wrap.select("video.tgme_widget_message_video")
                     p_media = []
-                    if ph_url:
-                        p_media.append({"kind": "photo", "url": ph_url})
-                    if vd_url:
-                        p_media.append({"kind": "video", "url": vd_url})
+                    for ph_el in ph_els[:6]:
+                        if ph_el.get("style"):
+                            m_bg = re.search(r"url\(['\"]?(https?://[^'\")]+)", ph_el["style"])
+                            if m_bg:
+                                p_media.append({"kind": "photo", "url": m_bg.group(1)})
+                    for vd_el in vd_els[:2]:
+                        vd_url = (vd_el.get("src") or "").strip()
+                        if vd_url:
+                            p_media.append({"kind": "video", "url": vd_url})
                     txt = txt_el.get_text(" ", strip=True)[:280] if txt_el else ""
                     if txt or p_media:
                         posts.append({
@@ -804,13 +803,20 @@ def inspect_telegram_profile(username: str = "", bot_token: str = "", deep: bool
         link_futs = [_WORKERS.submit(_shallow_site_info, u) for u in out["bio_links"][:2]]
 
         linked_handles = []
+        linked_channel_cand = ""
         for hf in handle_futs:
             try:
                 hr = hf.result(timeout=5.0)
                 if hr and not hr.get("error"):
+                    h_type = ((hr.get("telegram_api") or {}).get("type") or "").lower()
+                    h_extra = (hr.get("extra") or "").lower()
+                    is_ch = bool(h_type == "channel" or "subscriber" in h_extra)
+                    if is_ch and not linked_channel_cand and hr.get("username"):
+                        linked_channel_cand = str(hr["username"])
                     linked_handles.append({
                         "username": hr.get("username"),
                         "display_name": hr.get("display_name"),
+                        "type": ("channel" if is_ch else h_type or "user"),
                         "extra": hr.get("extra"),
                         "bio": (hr.get("bio") or "")[:180],
                     })
@@ -818,6 +824,17 @@ def inspect_telegram_profile(username: str = "", bot_token: str = "", deep: bool
                 pass
         if linked_handles:
             out["linked_entities"] = linked_handles
+        if linked_channel_cand and not out.get("channel_posts") and not out.get("channel_media"):
+            try:
+                l_posts, l_media = fetch_channel_posts(linked_channel_cand, bot_token=bot_token, limit=10)
+                if l_posts:
+                    out["linked_channel"] = linked_channel_cand
+                    out["linked_channel_posts"] = l_posts
+                if l_media:
+                    out["linked_channel"] = linked_channel_cand
+                    out["linked_channel_media"] = l_media
+            except Exception:
+                pass
 
         linked_sites = []
         for lf in link_futs:

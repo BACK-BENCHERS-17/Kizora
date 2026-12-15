@@ -2853,13 +2853,27 @@ def _extract_reply_context(msg) -> str:
     rep = getattr(msg, "reply_to_message", None)
     if not rep:
         return ""
-    r_from = getattr(getattr(rep, "from_user", None), "first_name", None) or "User"
+    r_user = getattr(rep, "from_user", None)
+    r_from = getattr(r_user, "first_name", None) or "User"
+    r_uname = getattr(r_user, "username", None)
+    sender_tag = f"{r_from} (@{r_uname})" if r_uname else r_from
+    fwd_note = ""
+    f_chat = getattr(rep, "forward_from_chat", None) or getattr(rep, "sender_chat", None)
+    f_user = getattr(rep, "forward_from", None)
+    if f_chat:
+        fc_un = getattr(f_chat, "username", None)
+        fc_tt = getattr(f_chat, "title", None) or "Channel"
+        fwd_note = f" [Forwarded from {fc_tt}" + (f" (@{fc_un})" if fc_un else "") + "]"
+    elif f_user:
+        fu_un = getattr(f_user, "username", None)
+        fu_nm = getattr(f_user, "first_name", None) or "User"
+        fwd_note = f" [Forwarded from {fu_nm}" + (f" (@{fu_un})" if fu_un else "") + "]"
     r_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
     if not r_txt and getattr(rep, "sticker", None):
         r_txt = f"[Sticker {getattr(rep.sticker, 'emoji', '')}]"
-    if not r_txt:
+    if not r_txt and not fwd_note:
         return ""
-    return f'[Replying to {r_from}: "{r_txt[:700]}"]'
+    return f'[Replying to {sender_tag}{fwd_note}: "{r_txt[:700]}"]'
 
 
 _EMOJI_ID_ASK_RE = re.compile(
@@ -3044,7 +3058,7 @@ if hasattr(bot, "business_message_handler"):
                 business_chat_only=True,
                 speaker_uid=sender.id,
                 chat_context_hint=role_ctx,
-                partner_uid_hint=(msg.chat.id if (is_owner_speaker and msg.chat.id != owner_uid) else 0),
+                partner_uid_hint=(msg.chat.id if (is_owner_speaker and msg.chat.id != owner_uid) else (owner_uid if not is_owner_speaker else 0)),
             )
             reply_html = res.get("response", "")
             if reply_html:

@@ -1565,6 +1565,95 @@ def test_dual_owners_premium_emojis_credits_broadcast_and_send_pm(monkeypatch):
         assert pm_fail["ok"] is False and pm_fail["_ui_buttons"][0]["url"].startswith("https://t.me/")
 
 
+def test_channel_and_third_party_media_resolution(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import models.db as db_mod
+    from services.ai_router import _execute_tool, run_agent_turn
+    from services.web_search_skill import extract_telegram_handles, fetch_channel_posts
+    import bot
+
+    fake_db = _FakeDB()
+    monkeypatch.setattr(db_mod, "get_sync_db", lambda: fake_db)
+
+    # 1. t.me/s/handle & bare t.me/handle extraction + multi-photo album parsing
+    assert extract_telegram_handles("check https://t.me/s/oureeden and t.me/iflexvault") == ["oureeden", "iflexvault"]
+    multi_html = (
+        '<div class="tgme_widget_message_wrap"><div class="tgme_widget_message" data-post="oureeden/12">'
+        '<a class="tgme_widget_message_photo_wrap" style="background-image:url(\'https://cdn.example/p1.jpg\')"></a>'
+        '<a class="tgme_widget_message_photo_wrap" style="background-image:url(\'https://cdn.example/p2.jpg\')"></a>'
+        '<div class="tgme_widget_message_text">Album post</div></div></div>'
+    )
+    with patch("services.web_search_skill._HTTP.get", return_value=SimpleNamespace(status_code=200, url="https://t.me/s/oureeden", text=multi_html)):
+        posts, media = fetch_channel_posts("oureeden")
+    assert len(posts) == 1 and [m["url"] for m in media] == ["https://cdn.example/p1.jpg", "https://cdn.example/p2.jpg"]
+
+    # 2. "samne wale ke channel se pics bhejo" in Business PM uses partner's linked channel — NEVER speaker's own DPs!
+    def fake_inspect(username="", bot_token="", deep=True, known_uid=0):
+        if int(known_uid or 0) == 8063392786:
+            return {
+                "username": "@D3VSx",
+                "display_name": "Dev",
+                "profile_photo_file_ids": ["dev_dp_1"],
+                "linked_channel": "@oureeden",
+                "linked_channel_posts": [{"message_id": "12", "text": "Album", "media_summary": "photo"}],
+                "linked_channel_media": [
+                    {"kind": "photo", "url": "https://cdn.example/ch_pic_1.jpg"},
+                    {"kind": "photo", "url": "https://cdn.example/ch_pic_2.jpg"},
+                    {"kind": "video", "url": "https://cdn.example/ch_vid_1.mp4"},
+                ],
+            }
+        # Asker (@xorib) MUST NEVER be inspected on third-party request
+        raise AssertionError(f"Unexpected self inspection for username={username} known_uid={known_uid}")
+
+    with patch("services.ai_router.inspect_telegram_profile", side_effect=fake_inspect), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<h3>Channel Pics</h3><p>Sent photos from @oureeden.</p>"}, "Kizora Pro")):
+        res = run_agent_turn(
+            "samne wale ke channel se pics bhejo",
+            uid=8867554878,
+            first_name="Khushi",
+            username="xorib",
+            chat_id=8063392786,
+            business_chat_only=True,
+            speaker_uid=8867554878,
+            partner_uid_hint=8063392786,
+        )
+    urls = [im.get("url") for im in res["images"]]
+    assert urls == ["https://cdn.example/ch_pic_1.jpg", "https://cdn.example/ch_pic_2.jpg"]
+    assert res["videos"] == []  # asked specifically for pics
+
+    # 3. Third-party pronoun ask with NO target handle/partner MUST NOT fall back to speaker's own photos
+    with patch("services.ai_router.inspect_telegram_profile", side_effect=AssertionError("Must not inspect self!")), \
+         patch("services.ai_router.call_llm_message", return_value=({"content": "<p>Which @username or channel do you want?</p>"}, "Kizora Pro")):
+        res_unclear = run_agent_turn(
+            "uski all pics bhejo",
+            uid=8867554878,
+            first_name="Khushi",
+            username="xorib",
+            history=[],
+        )
+    assert res_unclear["images"] == []
+
+    tool_err = _execute_tool("inspect_telegram_profile", {"username": "", "send_all": True}, uid=8867554878, chat_id=8867554878, user_query="samne wale ki pics bhejo", speaker_uid=8867554878, partner_uid_hint=0)
+    assert "error" in tool_err
+
+    # 4. Reply context preserves forwarded channel handle for automatic resolution
+    fwd_msg = SimpleNamespace(
+        reply_to_message=SimpleNamespace(
+            from_user=SimpleNamespace(first_name="Dev", username="d3vsx"),
+            forward_from_chat=SimpleNamespace(title="Secured", username="iflexvault"),
+            sender_chat=None,
+            forward_from=None,
+            text="Check update",
+            caption=None,
+            sticker=None,
+        )
+    )
+    ctx = bot._extract_reply_context(fwd_msg)
+    assert "@iflexvault" in ctx and "@d3vsx" in ctx
+
+
+
 
 
 

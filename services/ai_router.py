@@ -1114,7 +1114,17 @@ _TOPIC_PROJECT_RE = re.compile(
 )
 
 
-def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False, user_query: str = "", speaker_uid: int = 0) -> dict:
+_THIRD_PARTY_ASK_RE = re.compile(
+    r"\b(?:samne\s*wal[aei]|saamne\s*wal[aei]|other\s+(?:person|user|guy|girl|channel)|"
+    r"us[ek]a?|us[ek]i|usk[eo]|un[ek][aei]|is[ek]a?|is[ek]i|"
+    r"who\s+is\s+(?:he|she|this|that\s+\w+)|he|she|him|his|her|their|partner|"
+    r"that\s+(?:person|user|channel|guy|girl|bot)|chan+el)\b",
+    re.I,
+)
+_CHANNEL_ASK_RE = re.compile(r"\b(?:chan+el|posts?|feed|updates?)\b", re.I)
+
+
+def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False, user_query: str = "", speaker_uid: int = 0, partner_uid_hint: int = 0) -> dict:
     try:
         if tool_name == "web_search":
             q = str(args.get("query", "")).strip()
@@ -1133,28 +1143,43 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
 
         if tool_name == "inspect_telegram_profile":
             uname = str(args.get("username", "")).strip()
-            k_uid = uid if not uname else 0
+            third_party = bool(_THIRD_PARTY_ASK_RE.search(user_query or ""))
+            if uname:
+                k_uid = 0
+            elif partner_uid_hint:
+                k_uid = int(partner_uid_hint)
+            elif third_party:
+                return {"error": "Target @username or channel link not specified — DO NOT send the requester's own profile/photos; ask which @username or channel they mean."}
+            else:
+                k_uid = int(speaker_uid or uid or 0)
             prof = inspect_telegram_profile(uname, bot_token=config.BOT_TOKEN, deep=True, known_uid=k_uid)
+            if _CHANNEL_ASK_RE.search(user_query or "") and prof.get("linked_channel_media") and not prof.get("channel_media"):
+                prof["channel_media"] = prof.pop("linked_channel_media")
+                if prof.get("linked_channel_posts") and not prof.get("channel_posts"):
+                    prof["channel_posts"] = prof["linked_channel_posts"]
+            ch_med = prof.get("channel_media") or []
+            is_ch_req = bool(_CHANNEL_ASK_RE.search(user_query or "") or ((prof.get("telegram_api") or {}).get("type") == "channel"))
             if args.get("send_media") or args.get("send_all"):
-                if prof.get("video_url") and not args.get("send_all"):
-                    prof["_video_url"] = prof["video_url"]
-                    prof["caption"] = f"Profile video for {prof.get('username', uname)}"
-                elif prof.get("profile_photo_file_ids") and args.get("send_all"):
-                    prof["_image_urls"] = list(prof["profile_photo_file_ids"][:12])
-                    prof["caption"] = f"Profile photos for {prof.get('username', uname)} ({len(prof['_image_urls'])})"
-                elif prof.get("profile_photo_file_id") or prof.get("photo_url"):
-                    prof["_image_url"] = prof.get("profile_photo_file_id") or prof.get("photo_url")
-                    prof["caption"] = f"Current profile photo for {prof.get('username', uname)}"
+                if ch_med and is_ch_req:
+                    prof["_channel_media"] = prof.pop("channel_media")
+                elif not is_ch_req:
+                    if prof.get("video_url") and not args.get("send_all"):
+                        prof["_video_url"] = prof["video_url"]
+                        prof["caption"] = f"Profile video for {prof.get('username', uname)}"
+                    elif prof.get("profile_photo_file_ids") and args.get("send_all"):
+                        prof["_image_urls"] = list(prof["profile_photo_file_ids"][:12])
+                        prof["caption"] = f"Profile photos for {prof.get('username', uname)} ({len(prof['_image_urls'])})"
+                    elif prof.get("profile_photo_file_id") or prof.get("photo_url"):
+                        prof["_image_url"] = prof.get("profile_photo_file_id") or prof.get("photo_url")
+                        prof["caption"] = f"Current profile photo for {prof.get('username', uname)}"
             if prof.get("photo_url"):
                 prof["photo_url"] = "[available]"
             if prof.get("profile_photo_file_id"):
                 prof["profile_photo_file_id"] = "[file_id_available]"
             if prof.get("profile_photo_file_ids"):
                 prof["profile_photo_file_ids"] = f"[{len(prof['profile_photo_file_ids'])} file_ids ready]"
-            if prof.get("channel_media") and (args.get("send_media") or args.get("send_all")):
-                prof["_channel_media"] = prof.pop("channel_media")
-            else:
-                prof.pop("channel_media", None)
+            prof.pop("channel_media", None)
+            prof.pop("linked_channel_media", None)
             return prof
 
         if tool_name == "fetch_webpage":
@@ -1887,9 +1912,13 @@ def run_agent_turn(
             re.I,
         )
     )
+    is_third_party_ask = bool(enable_tools and not image_data and _THIRD_PARTY_ASK_RE.search(query) and not is_self_profile_ask)
+    wants_channel_ask = bool(_CHANNEL_ASK_RE.search(query))
+    _media_noun = r"\b(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media|pictures?|posts?|kuch)\b"
+    _media_verb = r"\b(?:send|bhejo|bhej|show|give|dedo|do|mang\w*|nika+l\w*|chahiye|dikhao)\b"
     wants_media_send = bool(
-        re.search(
-            r"\b(send|bhejo|show|give|dedo)\b.*\b(?:all\s*\d*\s*)?(?:img|imgs|image|images|photo|photos|pic|pics|pfp|dp|video|videos|avatar|media|pictures?|posts?)\b|"
+        (re.search(_media_verb, query, re.I) and re.search(_media_noun, query, re.I))
+        or re.search(
             r"\b(?:profile\s*(?:video|videos|photo|photos|pic|pics|dp|imgs?))\b|\ball\s*\d*\s*(?:imgs?|photos?|pics?|posts?)\b",
             query,
             re.I,
@@ -1902,28 +1931,33 @@ def run_agent_turn(
 
     tg_handles = extract_telegram_handles(query) if (enable_tools and not image_data) else []
     target_uid_hint = 0
+    speaker_un_low = (username or "").lstrip("@").lower()
     if is_self_profile_ask:
-        if username and username.lower() not in ("none", "null"):
+        if username and speaker_un_low not in ("none", "null"):
             tg_handles = [username.lstrip("@")]
         target_uid_hint = actual_speaker_uid
-    elif not tg_handles and partner_uid_hint and re.search(
-        r"\b(?:who\s+is\s+(?:he|she|this|that\s+person)|his\s+(?:profile|details|info)|her\s+(?:profile|details|info)|"
-        r"isk[ea]\s+(?:profile|details|ba?re)|about\s+(?:him|her|this\s+user))\b",
-        query,
-        re.I,
-    ):
-        target_uid_hint = int(partner_uid_hint)
-    elif not tg_handles and enable_tools and not image_data and history and (
-        wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|that|his|her|their|whole|full|post|posts|channel|feed|updates)\b", query, re.I)
-    ):
-        for hm in reversed(history[-6:]):
-            cand = extract_telegram_handles(str(hm.get("content", "")))
-            if cand:
-                tg_handles = cand[:1]
-                break
-        if not tg_handles and wants_media_send and username and username.lower() not in ("none", "null"):
+    elif not tg_handles and (is_third_party_ask or wants_media_send or re.search(r"\b(profile|profle|video|photo|pic|pfp|dp|audio|details|person|derson|whole|full|post|posts|channel|chanel|feed|updates)\b", query, re.I)):
+        # In Business DM / third-party partner asks, resolve partner or history @handle first — NEVER default to asker's own photos!
+        if history:
+            for hm in reversed(history[-12:]):
+                cand = extract_telegram_handles(str(hm.get("content", "")))
+                if is_third_party_ask and speaker_un_low:
+                    cand = [h for h in cand if h.lower() != speaker_un_low]
+                if wants_channel_ask and cand:
+                    non_bots = [h for h in cand if not h.lower().endswith("bot")]
+                    cand = non_bots or cand
+                if cand:
+                    tg_handles = cand[:1]
+                    break
+        if not tg_handles and partner_uid_hint:
+            target_uid_hint = int(partner_uid_hint)
+        elif not tg_handles and not is_third_party_ask and wants_media_send and username and speaker_un_low not in ("none", "null"):
             tg_handles = [username.lstrip("@")]
             target_uid_hint = actual_speaker_uid
+        elif is_third_party_ask and not tg_handles and not target_uid_hint:
+            live_blocks.append(
+                "[TARGET CLARIFICATION NEEDED: The user is asking about another person or channel, NOT themselves, and no target @username or channel was named yet. Politely ask which @username or channel link they mean — DO NOT fetch or send the user's own profile photos!]"
+            )
 
     if tg_handles or target_uid_hint:
         lbl = ", ".join("@" + h for h in tg_handles[:2]) if tg_handles else f"UID {target_uid_hint}"
@@ -1949,6 +1983,14 @@ def run_agent_turn(
                 pass
         if profiles:
             tools_used.append("inspect_telegram_profile")
+            # Promote linked bio channel posts/media when user asks for channel content from a user's profile
+            for pr in profiles:
+                if wants_channel_ask and not pr.get("channel_media") and pr.get("linked_channel_media"):
+                    pr["channel_media"] = pr.get("linked_channel_media")
+                    if pr.get("linked_channel_posts") and not pr.get("channel_posts"):
+                        pr["channel_posts"] = pr.get("linked_channel_posts")
+                    if pr.get("linked_channel"):
+                        pr["channel_source"] = pr["linked_channel"]
             # Strip oversized photo URLs & long file_id lists from prompt JSON to avoid LLM token bloat
             slim_profiles = []
             for pr in profiles:
@@ -1960,6 +2002,7 @@ def run_agent_turn(
                 if cp.get("profile_photo_file_ids"):
                     cp["profile_photo_file_ids"] = f"[{len(cp['profile_photo_file_ids'])} photos ready]"
                 cp.pop("channel_media", None)
+                cp.pop("linked_channel_media", None)
                 slim_profiles.append(cp)
             live_blocks.append("PUBLIC TELEGRAM PROFILE / CHANNEL DEEP INSPECTION (verified t.me, Bot API & linked bio entities):\n" + json.dumps(slim_profiles, ensure_ascii=False)[:3200])
             if is_self_profile_ask:
@@ -1969,28 +2012,42 @@ def run_agent_turn(
                 if is_owner_speaker and profiles:
                     save_owner_business_snapshot(uid, profiles[0])
             if wants_media_send:
+                want_pics_only = bool(re.search(r"\b(?:pics?|photos?|imgs?|images?|pictures?)\b", query, re.I) and not re.search(r"\b(?:videos?|posts?|all)\b", query, re.I))
+                want_vids_only = bool(re.search(r"\b(?:videos?|reels?|clips?)\b", query, re.I) and not re.search(r"\b(?:pics?|photos?|imgs?|posts?|all)\b", query, re.I))
                 for pr in profiles[:1]:
                     ch_med = pr.get("channel_media") or []
-                    if ch_med and re.search(r"\bposts?\b", query, re.I):
+                    ch_label = pr.get("channel_source") or pr.get("username")
+                    is_ch_target = bool(wants_channel_ask or (pr.get("telegram_api") or {}).get("type") == "channel" or (ch_med and not pr.get("profile_photo_file_ids")))
+                    if ch_med and is_ch_target:
                         v_cnt = 0
                         p_cnt = 0
                         s_cnt = 0
                         for cm in ch_med:
                             kind = cm.get("kind")
+                            if want_pics_only and kind != "photo":
+                                continue
+                            if want_vids_only and kind != "video":
+                                continue
                             ref = cm.get("file_id") or cm.get("url") or ""
                             if not ref:
                                 continue
                             if kind == "video" and v_cnt < 5:
-                                generated_videos.append({"url": ref, "filename": "channel_post.mp4", "caption": f"Post from {pr.get('username')}"})
+                                generated_videos.append({"url": ref, "filename": "channel_post.mp4", "caption": f"Post from {ch_label}"})
                                 v_cnt += 1
                             elif kind == "photo" and p_cnt < 10:
-                                generated_images.append({"url": ref, "caption": f"Post from {pr.get('username')}" if p_cnt == 0 else ""})
+                                generated_images.append({"url": ref, "caption": f"From {ch_label}" if p_cnt == 0 else ""})
                                 p_cnt += 1
-                            elif kind == "sticker" and s_cnt < 6:
+                            elif kind == "sticker" and s_cnt < 6 and not want_pics_only:
                                 generated_stickers.append(ref)
                                 s_cnt += 1
                         if v_cnt or p_cnt or s_cnt:
-                            live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached {v_cnt} video(s), {p_cnt} photo(s), and {s_cnt} sticker(s) from {pr.get('username')} posts for immediate Telegram delivery — confirm delivery cleanly!")
+                            live_blocks.append(f"SYSTEM MEDIA ATTACHED: Attached {v_cnt} video(s), {p_cnt} photo(s), and {s_cnt} sticker(s) from {ch_label} for immediate Telegram delivery — confirm delivery cleanly!")
+                        else:
+                            live_blocks.append(f"CHANNEL MEDIA NOTE: {ch_label} has no matching public photos/videos in the accessible preview ({len(pr.get('channel_posts') or [])} text posts found). DO NOT attach unrelated profile DPs.")
+                        continue
+                    if wants_channel_ask and not ch_med:
+                        ch_url = pr.get("url") or f"https://t.me/{str(ch_label).lstrip('@')}"
+                        live_blocks.append(f"CHANNEL PREVIEW NOTE: No public channel posts/media could be retrieved for {ch_label} ({ch_url}). Tell the user clearly and link {ch_url} — NEVER attach the user's own personal photos instead!")
                         continue
                     all_ids = pr.get("profile_photo_file_ids") or []
                     if pr.get("video_url") and not want_all_photos:
@@ -2253,7 +2310,7 @@ def run_agent_turn(
                     t_args = {}
                 if t_name not in tools_used:
                     tools_used.append(t_name)
-                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid)
+                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid, partner_uid_hint=partner_uid_hint)
                 _collect_side_effects(t_name, t_res)
                 messages.append({
                     "role": "tool",
@@ -2286,7 +2343,7 @@ def run_agent_turn(
         _emit_status(_STAGE_LABELS.get(tool_name, "⚡ Processing action..."))
         if tool_name not in tools_used:
             tools_used.append(tool_name)
-        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid)
+        tool_res = _execute_tool(tool_name, tool_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid, partner_uid_hint=partner_uid_hint)
         _collect_side_effects(tool_name, tool_res)
 
         messages.append({"role": "assistant", "content": _sanitize_model_output(reply) or f"[Called {tool_name}]"})
