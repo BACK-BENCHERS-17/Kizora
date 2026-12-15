@@ -1530,6 +1530,56 @@ def test_telegram_latest_request_does_not_invent_updates_when_sources_fail():
     assert "fake.example" not in result["response"]
 
 
+def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer():
+    from services.web_search_skill import contextual_search_query, needs_web_search
+    from services.ai_router import run_agent_turn
+
+    history = [
+        {"role": "user", "content": "gold rate"},
+        {"role": "assistant", "content": "Which city or location do you mean?"},
+    ]
+    query = '[Replying to Kizora: "I can help with the current gold rate. Which location?"]\nMumbai'
+    assert needs_web_search(query, history=history) is True
+    assert contextual_search_query(query, history=history) == "gold rate Mumbai"
+
+    search_calls = []
+    search_result = {
+        "results": [{
+            "title": "Mumbai gold rate today",
+            "url": "https://rates.example/mumbai-gold",
+            "snippet": "Mumbai 24K gold rate is ₹70,100 per 10 grams today.",
+        }],
+        "grounded_block": "Mumbai 24K gold rate is ₹70,100 per 10 grams today.",
+    }
+    llm_message = {
+        "role": "assistant",
+        "content": (
+            "@analytics: As of my knowledge cutoff, Mumbai gold is ₹48,100 per 10 grams.\n\n"
+            "@D3VSx, the current Mumbai gold rate is ₹48,100 per 10 grams."
+        ),
+    }
+    with (
+        patch("services.ai_router.run_web_search", side_effect=lambda q, *a, **k: search_calls.append(q) or search_result),
+        patch("services.ai_router.analyze_market_asset", return_value={"ok": False}),
+        patch("services.ai_router.call_llm_message", return_value=(llm_message, "Kizora Pro")),
+    ):
+        result = run_agent_turn(
+            query,
+            uid=94011,
+            username="D3VSx",
+            history=history,
+            chat_id=94011,
+            private_mode_override=True,
+        )
+
+    assert search_calls == ["gold rate Mumbai"]
+    assert "₹48,100" not in result["response"]
+    assert "knowledge cutoff" not in result["response"].lower()
+    assert "@analytics" not in result["response"] and "@D3VSx" not in result["response"]
+    assert "<h3>" in result["response"]
+    assert "https://rates.example/mumbai-gold" in result["response"]
+
+
 def test_visible_business_profile_media_uses_partner_uid():
     from services.ai_router import _execute_tool
 
