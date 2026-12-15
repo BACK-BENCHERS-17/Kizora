@@ -833,6 +833,7 @@ def test_consistent_thinking_mention_gating_pdf_and_web_search_skill():
     assert needs_web_search("aaj gold rate kya hai") is True
     assert needs_web_search("latest iphone 17 release") is True
     assert clean_search_query("kizora search weather in delhi") == "weather in delhi"
+    assert clean_search_query("i want gram rate") == "gram rate"
 
     # Mention gating helper
     msg_plain = SimpleNamespace(reply_to_message=None)
@@ -1335,6 +1336,93 @@ def test_plain_assistant_text_is_structured_as_rich_html():
     assert sentence_format == "<p>First sentence.</p><p>Second sentence.</p>"
     bullet_format = _ensure_rich_structure("Key points:\n- First point\n- Second point")
     assert "<ul><li>First point</li><li>Second point</li></ul>" in bullet_format
+
+
+@pytest.mark.parametrize(
+    ("query", "history"),
+    [
+        ("gram rate", []),
+        ("i want gram rate", []),
+        ("ton", [{"role": "assistant", "content": "Hi, welcome to our conversation!"}]),
+    ],
+)
+def test_crypto_price_request_returns_verified_rich_quote_without_generic_research(query, history):
+    from services.ai_router import run_agent_turn
+
+    market_data = {
+        "ok": True,
+        "asset_type": "crypto",
+        "symbol": "TON",
+        "name": "Toncoin (TON)",
+        "currency": "USD",
+        "price_usd": 2.45,
+        "price_inr": 212.70,
+        "change_24h_pct": 3.25,
+        "high_24h_usd": 2.55,
+        "low_24h_usd": 2.30,
+        "as_of_utc": "2026-12-15 12:00 UTC",
+        "sources": [{
+            "name": "CoinGecko Market Data",
+            "url": "https://www.coingecko.com/en/coins/the-open-network",
+        }],
+    }
+    with patch("services.ai_router.analyze_market_asset", return_value=market_data) as market, patch(
+        "services.ai_router.run_web_search"
+    ) as web_search, patch(
+        "services.ai_router.call_llm_message",
+        return_value=(
+            {"role": "assistant", "content": "Hi @D3VSx, welcome to our conversation! How can I help?"},
+            "Kizora Pro",
+        ),
+    ) as llm:
+        web_search.return_value = {
+            "results": [{
+                "title": "Unrelated generic result",
+                "url": "https://example.com/unrelated",
+                "snippet": "Unrelated search result.",
+            }],
+            "clean_query": query,
+            "grounded_block": "GROUNDED LIVE WEB SEARCH RESULTS:\nUnrelated search result.",
+        }
+        result = run_agent_turn(
+            query,
+            uid=94006,
+            history=history,
+            private_mode_override=False,
+        )
+
+    market.assert_called_once()
+    web_search.assert_not_called()
+    llm.assert_not_called()
+    assert "Toncoin (TON)" in result["response"]
+    assert "$2.45" in result["response"]
+    assert "₹212.70" in result["response"]
+    assert "2026-12-15 12:00 UTC" in result["response"]
+    assert "welcome to our conversation" not in result["response"].lower()
+    assert "https://www.coingecko.com/en/coins/the-open-network" in result["response"]
+    assert "<h3>" in result["response"] and "<details>" in result["response"]
+
+
+def test_research_greeting_falls_back_to_grounded_source_excerpt():
+    from services.ai_router import _normalize_research_answer
+
+    evidence = (
+        "GROUNDED LIVE WEB SEARCH RESULTS:\n"
+        "[1] Telegram Bot API recent changes\n"
+        "URL: https://core.telegram.org/bots/api#recent-changes\n"
+        "Snippet: Telegram Bot API version 9.2 adds support for new message effects.\n"
+    )
+    normalized = _normalize_research_answer(
+        "Hi @D3VSx, welcome to our conversation! I'm Kizora AI, your trusted assistant. "
+        "How can I help you today? Would you like to explore my available skills?",
+        username="D3VSx",
+        evidence=evidence,
+    )
+
+    assert "welcome to our conversation" not in normalized.lower()
+    assert "available skills" not in normalized.lower()
+    assert "Telegram Bot API version 9.2" in normalized
+    assert "<ul>" in normalized
 
 
 def test_short_choice_after_image_followup_generates_without_reasking():
