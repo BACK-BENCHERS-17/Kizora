@@ -1296,6 +1296,238 @@ def test_portfolio_bundle_keeps_zip_when_browser_preview_is_unavailable():
     assert "browser is not available" in bundle["preview_error"]
 
 
+def test_website_screenshot_request_captures_requested_site_and_attaches_image():
+    from services.ai_router import _resolve_history_web_targets, run_agent_turn
+
+    screenshot = b"\x89PNG\r\n\x1a\nsite-screenshot"
+    history = [{"role": "user", "content": "Please review https://github.com/acme/demo"}]
+    assert _resolve_history_web_targets("check this GitHub repo", history) == [
+        "https://github.com/acme/demo"
+    ]
+    with patch(
+        "services.screenshot_service.render_url_screenshot",
+        return_value=screenshot,
+    ) as capture, patch(
+        "services.ai_router.call_llm_message",
+        side_effect=AssertionError("website screenshots must be code-gated"),
+    ):
+        result = run_agent_turn(
+            "take sc of iflex.eu.cc",
+            uid=94006,
+            chat_id=94006,
+            private_mode_override=True,
+        )
+
+    capture.assert_called_once_with("https://iflex.eu.cc")
+    assert result["images"][0]["bytes"] == screenshot
+    assert result["images"][0]["filename"] == "iflex.eu.cc.png"
+    assert "screenshot is attached" in result["response"].lower()
+    assert "website_screenshot" in result["tools_used"]
+
+
+def test_screenshot_followup_uses_recent_user_link_without_reasking():
+    from services.ai_router import run_agent_turn
+
+    history = [{"role": "user", "content": "Check my site: https://iflex.eu.cc"}]
+    with patch("services.ai_router.is_private_mode", return_value=False), patch(
+        "services.ai_router.extract_and_save_memories"
+    ), patch("services.ai_router.build_memory_context", return_value=""), patch(
+        "services.screenshot_service.render_url_screenshot",
+        return_value=b"\x89PNG\r\n\x1a\nhistory-site",
+    ) as capture:
+        result = run_agent_turn(
+            "take screenshot of that site",
+            uid=94008,
+            chat_id=94008,
+            history=history,
+            private_mode_override=False,
+        )
+
+    capture.assert_called_once_with("https://iflex.eu.cc")
+    assert result["images"][0]["bytes"].endswith(b"history-site")
+    assert "screenshot is attached" in result["response"].lower()
+
+
+def test_web_research_reuses_github_repo_from_history():
+    from services.ai_router import run_agent_turn
+
+    history = [{"role": "user", "content": "Here is the repo https://github.com/acme/demo"}]
+    page = {
+        "url": "https://github.com/acme/demo",
+        "final_url": "https://github.com/acme/demo",
+        "host": "github.com",
+        "status_code": 200,
+        "title": "acme/demo",
+        "content": "Verified repository description.",
+    }
+    llm_messages = []
+    with patch("services.ai_router.is_private_mode", return_value=False), patch(
+        "services.ai_router.extract_and_save_memories"
+    ), patch("services.ai_router.build_memory_context", return_value=""), patch(
+        "services.ai_router.fetch_webpage_text",
+        return_value=page,
+    ) as fetch, patch(
+        "services.ai_router.run_web_search",
+        return_value={"results": [], "grounded_block": ""},
+    ), patch(
+        "services.ai_router.call_llm_message",
+        side_effect=lambda messages, **kwargs: (
+            llm_messages.append(messages)
+            or (
+                {
+                    "role": "assistant",
+                    "content": '<p>Repository details. <a href="https://github.com/acme/demo">Source</a></p>',
+                },
+                "Kizora Pro",
+            )
+        ),
+    ):
+        result = run_agent_turn(
+            "what changed in the GitHub repo from earlier?",
+            uid=94009,
+            chat_id=94009,
+            history=history,
+            private_mode_override=False,
+        )
+
+    fetch.assert_called_once_with("https://github.com/acme/demo")
+    assert "Verified repository description." in str(llm_messages[0])
+    assert "https://github.com/acme/demo" in result["response"]
+
+
+def test_remote_screenshot_url_rejects_credentials_and_private_addresses(monkeypatch):
+    import socket
+    from services.screenshot_service import _validate_public_screenshot_url
+
+    with pytest.raises(ValueError, match="credentials"):
+        _validate_public_screenshot_url("https://user:pass@example.com/")
+    with pytest.raises(ValueError, match="public IP"):
+        _validate_public_screenshot_url("http://127.0.0.1/")
+
+    monkeypatch.setattr(
+        "services.screenshot_service.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
+        ],
+    )
+    with pytest.raises(ValueError, match="only to public IP"):
+        _validate_public_screenshot_url("https://example.com/")
+
+
+def test_botnews_research_uses_telegram_posts_and_only_verified_source_links():
+    from services.ai_router import (
+        _is_telegram_news_request,
+        _resolve_telegram_research_target,
+        run_agent_turn,
+    )
+
+    assert _is_telegram_news_request(
+        "telegram mai hi toh dekhna hai botnews",
+        allow_history=False,
+    )
+    assert _resolve_telegram_research_target(
+        "telegram mai hi toh dekhna hai botnews",
+        allow_history=False,
+    ) == "BotNews"
+    channel_posts = [{
+        "message_id": "42",
+        "date": "2026-12-15T12:00:00+00:00",
+        "url": "https://t.me/BotNews/42",
+        "text": "Telegram Bot API latest changes",
+    }]
+    web_result = {
+        "results": [{
+            "title": "Telegram Bot API recent changes",
+            "url": "https://core.telegram.org/bots/api#recent-changes",
+            "snippet": "Official Bot API changelog",
+        }],
+        "grounded_block": "Verified official Telegram Bot API changelog.",
+    }
+    llm_messages = []
+    with patch(
+        "services.ai_router.inspect_telegram_profile",
+        return_value={
+            "username": "@BotNews",
+            "display_name": "BotNews",
+            "url": "https://t.me/BotNews",
+            "telegram_api": {"type": "channel"},
+        },
+    ) as inspect, patch(
+        "services.ai_router.fetch_channel_posts",
+        return_value=(channel_posts, []),
+    ) as fetch_posts, patch(
+        "services.ai_router.run_web_search",
+        return_value=web_result,
+    ) as search, patch(
+        "services.ai_router.call_llm_message",
+        side_effect=lambda messages, **kwargs: (
+            llm_messages.append(messages)
+            or (
+                {
+                    "role": "assistant",
+                    "content": (
+                        '<p>Latest update: Bot API changes. '
+                        '<a href="https://wrong.example/fake">source</a></p>'
+                    ),
+                },
+                "Kizora Pro",
+            )
+        ),
+    ):
+        result = run_agent_turn(
+            "see bot news and let me know latest changes about bots",
+            uid=94007,
+            chat_id=94007,
+            private_mode_override=True,
+        )
+
+    inspect.assert_called()
+    assert any("BotNews" in str(call.args[0]) for call in inspect.call_args_list)
+    fetch_posts.assert_called()
+    search.assert_called_once()
+    assert "telegram.org" in search.call_args.args[0].lower()
+    prompt = "\n".join(str(message.get("content", "")) for message in llm_messages[0])
+    assert "Telegram Bot API latest changes" in prompt
+    assert "https://t.me/BotNews/42" in prompt
+    assert "wrong.example" not in result["response"]
+    assert "https://core.telegram.org/bots/api#recent-changes" in result["response"]
+
+
+def test_telegram_latest_request_does_not_invent_updates_when_sources_fail():
+    from services.ai_router import run_agent_turn
+
+    with patch(
+        "services.ai_router.inspect_telegram_profile",
+        return_value={"username": "@BotNews", "url": "https://t.me/BotNews"},
+    ), patch(
+        "services.ai_router.fetch_channel_posts",
+        return_value=([], []),
+    ), patch(
+        "services.ai_router.run_web_search",
+        return_value={"results": [], "grounded_block": "No web results found."},
+    ), patch(
+        "services.ai_router.call_llm_message",
+        return_value=(
+            {
+                "role": "assistant",
+                "content": '<p>Version 99 was released. <a href="https://fake.example/news">Read more</a></p>',
+            },
+            "Kizora Pro",
+        ),
+    ):
+        result = run_agent_turn(
+            "latest BotNews updates",
+            uid=94010,
+            chat_id=94010,
+            private_mode_override=True,
+        )
+
+    assert "Couldn't verify the latest information" in result["response"]
+    assert "Version 99" not in result["response"]
+    assert "fake.example" not in result["response"]
+
+
 def test_visible_business_profile_media_uses_partner_uid():
     from services.ai_router import _execute_tool
 
@@ -1515,7 +1747,7 @@ def test_thinking_in_place_edit_and_market_technicals():
 
     methods = [m for m, _ in calls]
     assert methods[0] == "sendRichMessageDraft"
-    assert "<tg-thinking>" not in calls[0][1]["rich_message"]["html"]
+    assert "<tg-thinking>" in calls[0][1]["rich_message"]["html"]
     assert "1s" not in calls[0][1]["rich_message"]["html"]
     # No half-chopped plain_preview ('▌') should be emitted in draft before full rich answer
     assert not any("▌" in str(p.get("rich_message", {}).get("html", "")) for _, p in calls)
@@ -2331,6 +2563,70 @@ def test_channel_and_third_party_media_resolution(monkeypatch):
     photo_ctx = bot._extract_reply_context(photo_msg)
     assert "Partner (@partnerx)" in photo_ctx
     assert "[Photo]" in photo_ctx
+
+
+def test_rich_thinking_draft_uses_native_telegram_animation(monkeypatch):
+    from services import tg_ui
+
+    calls = []
+    monkeypatch.setattr(
+        tg_ui,
+        "_api_call",
+        lambda method, payload: calls.append((method, dict(payload))) or {"ok": True},
+    )
+    monkeypatch.setattr(tg_ui, "_CUSTOM_EMOJI_SUPPORTED", False)
+
+    assert tg_ui.send_rich_draft(8867, 42, "<tg-thinking>Searching the web...</tg-thinking>")
+    assert calls[0][0] == "sendRichMessageDraft"
+    assert "<tg-thinking>Searching the web...</tg-thinking>" in calls[0][1]["rich_message"]["html"]
+
+    card = tg_ui.AnimatedThinkingCard(None, 8867, enabled=True)
+    assert "<tg-thinking>" in card._render_thinking_html(draft_mode=True)
+    assert "<tg-thinking>" not in card._render_thinking_html(draft_mode=False)
+
+
+def test_channel_posts_get_read_only_rich_ai_only_when_addressed(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import bot
+
+    post = SimpleNamespace(
+        chat=SimpleNamespace(id=-100888, type="channel", title="Kizora Updates"),
+        message_id=73,
+        from_user=None,
+        sender_chat=SimpleNamespace(id=-100888, title="Kizora Updates", username="kizora_updates"),
+        text="@KizoraAi hello",
+        caption=None,
+        reply_to_message=None,
+        entities=[],
+        caption_entities=[],
+        photo=[],
+        content_type="text",
+    )
+    run_turn = Mock(return_value={"status": "success", "response": "<h2>Hi</h2>"})
+    send_rich = Mock()
+    monkeypatch.setattr(bot, "_is_kizora_addressed", lambda message, text: text.startswith("@KizoraAi"))
+    monkeypatch.setattr(bot, "_allow_bot_interaction", lambda message, text: True)
+    monkeypatch.setattr(bot, "_strip_kizora_mention", lambda text: "hello")
+    monkeypatch.setattr(bot, "should_show_thinking", lambda query: False)
+    monkeypatch.setattr(bot, "run_agent_turn", run_turn)
+    monkeypatch.setattr(bot, "send_rich", send_rich)
+
+    ordinary_post = SimpleNamespace(**{**vars(post), "text": "ordinary channel update"})
+    bot.handle_channel_post(ordinary_post)
+    run_turn.assert_not_called()
+    send_rich.assert_not_called()
+
+    bot.handle_channel_post(post)
+    run_turn.assert_called_once()
+    kwargs = run_turn.call_args.kwargs
+    assert kwargs["enable_tools"] is False
+    assert kwargs["private_mode_override"] is True
+    assert kwargs["speaker_uid"] == 0
+    send_rich.assert_called_once()
+    assert send_rich.call_args.args[1:3] == (-100888, "<h2>Hi</h2>")
+    assert send_rich.call_args.kwargs["reply_to"] == 73
+    assert "channel_post" in bot.TELEGRAM_ALLOWED_UPDATES
 
 
 @pytest.mark.parametrize(

@@ -444,8 +444,10 @@ def sanitize_rich_html(text: str) -> str:
     return s.strip()
 
 
-def _prepare_rich_html(text: str) -> str:
-    clean = _TG_THINK_RE.sub("", sanitize_rich_html(text or "")).strip()
+def _prepare_rich_html(text: str, draft_mode: bool = False) -> str:
+    clean = sanitize_rich_html(text or "").strip()
+    if not draft_mode:
+        clean = _TG_THINK_RE.sub("", clean)
     return upgrade_emojis_to_premium(clean)
 
 
@@ -685,7 +687,7 @@ def send_rich_draft(
     payload: dict = {
         "chat_id": chat_id,
         "draft_id": max(1, int(draft_id)),
-        "rich_message": {"html": _prepare_rich_html(html_text)[:32000]},
+        "rich_message": {"html": _prepare_rich_html(html_text, draft_mode=True)[:32000]},
         "can_stop": bool(can_stop),
         "keep_on_stop": True,
     }
@@ -694,7 +696,9 @@ def send_rich_draft(
     res = _api_call("sendRichMessageDraft", payload)
     if not res.get("ok") and any(k in res.get("description", "").lower() for k in ("custom_emoji_invalid", "document_invalid", "tg-emoji")):
         _CUSTOM_EMOJI_SUPPORTED = False
-        payload["rich_message"] = {"html": strip_tg_emoji(sanitize_rich_html(html_text))[:32000]}
+        payload["rich_message"] = {
+            "html": strip_tg_emoji(_prepare_rich_html(html_text, draft_mode=True))[:32000]
+        }
         res = _api_call("sendRichMessageDraft", payload)
     return bool(res.get("ok"))
 
@@ -1420,6 +1424,8 @@ class AnimatedThinkingCard:
         else:
             active = self._stages[-1].lstrip("✓› ").strip() if self._stages else "Working on it..."
             body = html.escape(active)
+        if draft_mode:
+            return f"<tg-thinking>{body}</tg-thinking>"
         return f"<i>{pe(self.icon_key or 'sparkle')} {body}</i>"
 
     @property

@@ -106,6 +106,11 @@ AUDIO_EXTS      = ("mp3","m4a","opus","ogg","flac","wav")
 MIN_VIDEO_HEIGHT = 240
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode=None, threaded=not config.IS_VERCEL)
+TELEGRAM_ALLOWED_UPDATES = (
+    "message", "edited_message", "callback_query", "inline_query", "chosen_inline_result",
+    "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
+    "guest_message", "my_chat_member", "stopped_message_generation", "channel_post",
+)
 
 PLAN_BADGE = {
     "free":      " Free",
@@ -3853,6 +3858,91 @@ def handle_my_chat_member(update):
         pass
 
 
+@bot.channel_post_handler(func=lambda m: True, content_types=["text", "photo"])
+def handle_channel_post(msg):
+    """Answer only explicit channel requests, without tools or user-specific memory."""
+    chat = getattr(msg, "chat", None)
+    chat_id = int(getattr(chat, "id", 0) or 0)
+    message_id = int(getattr(msg, "message_id", 0) or 0)
+    prompt = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    sender = getattr(msg, "from_user", None)
+    if not chat_id or not prompt or (sender is not None and getattr(sender, "is_bot", False)):
+        return
+    if not _is_kizora_addressed(msg, prompt) or not _allow_bot_interaction(msg, prompt):
+        return
+
+    query = _strip_kizora_mention(prompt)
+    reply_context = _extract_reply_context(msg)
+    if reply_context:
+        query = f"{reply_context}\n{query}".strip()
+    if not query:
+        query = "Please respond to this channel post."
+
+    image_data = None
+    photos = getattr(msg, "photo", None) or []
+    if photos:
+        try:
+            photo = photos[-1]
+            file_info = bot.get_file(photo.file_id)
+            image_data = base64.b64encode(bot.download_file(file_info.file_path)).decode("utf-8")
+            if not _strip_kizora_mention(prompt):
+                query = f"{reply_context}\nDescribe this photo.".strip()
+        except Exception as exc:
+            print(f"[channel_post] Photo download failed: {exc}", flush=True)
+            send_rich(
+                bot,
+                chat_id,
+                "<p>I couldn't read that photo. Please try sending it again.</p>",
+                reply_to=message_id or None,
+            )
+            return
+
+    theme = pick_question_theme(query)
+    card = AnimatedThinkingCard(
+        bot,
+        chat_id,
+        reply_to=message_id or None,
+        icon_key=theme["icon_key"],
+        enabled=should_show_thinking(query),
+        minimal_mode=True,
+    )
+    if card.enabled:
+        card.start("Working on it...", icon_key=theme["icon_key"])
+
+    try:
+        result = run_agent_turn(
+            query=query,
+            uid=0,
+            first_name=getattr(sender, "first_name", None) or getattr(chat, "title", None) or "Channel",
+            username=getattr(sender, "username", None) or getattr(
+                getattr(msg, "sender_chat", None), "username", None
+            ) or "None",
+            history=[],
+            model_key="auto:smart",
+            persona="default",
+            chat_id=chat_id,
+            image_data=image_data,
+            enable_tools=False,
+            private_mode_override=True,
+            speaker_uid=0,
+        )
+        if result.get("status") == "success" or "status" not in result:
+            response = result.get("response") or "I couldn't generate a response right now."
+        else:
+            response = result.get("response") or "I couldn't process that request right now."
+        if card.enabled:
+            card.stream_finish(response)
+        else:
+            send_rich(bot, chat_id, response, reply_to=message_id or None)
+    except Exception as exc:
+        print(f"[channel_post] AI response failed: {exc}", flush=True)
+        error_html = "<p>I couldn't process that request right now. Please try again.</p>"
+        if card.enabled:
+            card.stream_finish(error_html)
+        else:
+            send_rich(bot, chat_id, error_html, reply_to=message_id or None)
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio","sticker"])
 def handle_text(msg):
     uid, first_name, username, is_anon_admin = _effective_sender(msg)
@@ -4403,9 +4493,5 @@ if __name__ == "__main__":
         timeout=60,
         long_polling_timeout=30,
         skip_pending=True,
-        allowed_updates=[
-            "message", "edited_message", "callback_query", "inline_query", "chosen_inline_result",
-            "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
-            "guest_message", "my_chat_member", "stopped_message_generation",
-        ],
+        allowed_updates=list(TELEGRAM_ALLOWED_UPDATES),
     )

@@ -180,11 +180,7 @@ async def telegram_set_webhook(
     kwargs = {
         "url": webhook_url,
         "drop_pending_updates": False,
-        "allowed_updates": [
-            "message", "edited_message", "inline_query", "chosen_inline_result", "callback_query",
-            "pre_checkout_query", "business_connection", "business_message", "edited_business_message",
-            "guest_message", "my_chat_member", "stopped_message_generation",
-        ],
+        "allowed_updates": list(bot_mod.TELEGRAM_ALLOWED_UPDATES),
     }
     if config.WEBHOOK_SECRET:
         kwargs["secret_token"] = config.WEBHOOK_SECRET
