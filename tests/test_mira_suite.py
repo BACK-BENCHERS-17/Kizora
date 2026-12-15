@@ -3498,6 +3498,7 @@ def test_generated_media_delivery_failures_fall_back_to_rich_reply(monkeypatch, 
 
     fallback_markup = {"inline_keyboard": [[{"text": "Retry", "callback_data": "retry"}]]}
     with patch.object(bot.bot, sender, side_effect=RuntimeError("Telegram unavailable")), \
+         patch.object(bot.bot, "send_document", side_effect=RuntimeError("Telegram unavailable")), \
          patch.object(bot, "send_rich") as send_fallback:
         bot._send_generated_media(
             7755,
@@ -3517,6 +3518,43 @@ def test_generated_media_delivery_failures_fall_back_to_rich_reply(monkeypatch, 
     assert kwargs["business_connection_id"] == "bc1"
     assert kwargs["reply_to"] == 77
     assert kwargs["reply_markup"] == fallback_markup
+
+
+@pytest.mark.parametrize(
+    ("result", "media_sender", "filename"),
+    [
+        ({"images": [{"bytes": b"image-bytes", "filename": "image.webp"}]}, "send_photo", "image.webp"),
+        ({"videos": [{"bytes": b"video-bytes", "filename": "video.mp4"}]}, "send_video", "video.mp4"),
+    ],
+)
+def test_generated_binary_media_falls_back_to_document_upload(result, media_sender, filename):
+    import bot
+
+    with patch.object(bot.bot, media_sender, side_effect=RuntimeError("unsupported media format")), \
+         patch.object(bot.bot, "send_document") as send_document, \
+         patch.object(bot, "send_rich") as send_fallback:
+        bot._send_generated_media(7755, result, thread_id=89, reply_to=77)
+
+    send_document.assert_called_once()
+    assert send_document.call_args.args[0] == 7755
+    assert send_document.call_args.args[1].name == filename
+    assert send_document.call_args.kwargs["message_thread_id"] == 89
+    send_fallback.assert_not_called()
+
+
+def test_generated_media_sends_all_byte_backed_images_in_batch():
+    import bot
+
+    result = {
+        "images": [
+            {"bytes": f"image-{index}".encode(), "filename": f"image-{index}.webp"}
+            for index in range(6)
+        ]
+    }
+    with patch.object(bot.bot, "send_photo") as send_photo:
+        bot._send_generated_media(7755, result)
+
+    assert send_photo.call_count == 6
 
 
 
