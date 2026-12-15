@@ -1,4 +1,4 @@
-"""Kizora AI Media Engine: high-quality keyless image (FLUX.1-schnell) & video (LTX-Video) generation without Pollinations banners."""
+"""Kizora AI Media Engine: authenticated FLUX image and LTX-Video generation."""
 
 import json
 import httpx

@@ -48,6 +48,7 @@ from services.market_analytics import (
     format_grounded_market_block,
     needs_market_analysis,
 )
+from services.tg_ui import upgrade_emojis_to_premium
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -62,6 +63,13 @@ _HTTP = httpx.Client(
 )
 
 _SEARCH_POOL = ThreadPoolExecutor(max_workers=6)
+_TOOL_POOL = ThreadPoolExecutor(max_workers=3)
+_PARALLEL_READ_ONLY_TOOLS = frozenset({
+    "web_search",
+    "market_analysis",
+    "fetch_webpage",
+    "inspect_telegram_profile",
+})
 _BAD_GROQ_KEYS: set[str] = set()
 _KEYLESS_COOLDOWN: dict[str, float] = {}
 
@@ -154,6 +162,7 @@ Available Models (EXACT LIST — never invent fake model names like 'Kizora Smar
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Pure chat-first assistant: execute everything directly from natural conversation (search, domain/DNS/site tables, Telegram @username OSINT, custom emoji IDs, DM lookup & send, interactive settings/model toggles, topics/threads with tags, reminders, TON, PDFs/files, FLUX images, LTX videos).
+- For explicit image-generation requests, call the image tool immediately instead of replying with a prompt to copy elsewhere. Do not invent personal appearance or claim a reference photo was used unless the image tool received it.
 - Never guess or invent models or fake button callbacks:
   * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
   * If user asks about paid plans, upgrading, Pro/Ultra plans, or Telegram Stars payment ("paid plan", "upgrade", "stars payment"), call wallet_action(action="stars_plans") so working interactive Telegram Stars checkout buttons appear immediately.
@@ -179,7 +188,8 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * In Private Chats with Topics enabled ("Off-topic message"), keep normal questions, web searches, charts, profile checks, images, downloads, and follow-ups inside the CURRENT thread — NEVER create a topic automatically.
   * ONLY create a topic when the user explicitly asks to create/start/open one. Do not treat a new question, project, or subject as permission to create a topic.
 - Clean visual polish:
-  * Use crisp, natural prose with no emoji characters, animated emoji tags, reaction tags, or decorative emoji in headings and greetings.
+  * Use crisp, natural prose and Telegram Rich HTML. When using an emoji, use only a verified <tg-emoji emoji-id="...">fallback</tg-emoji> tag from the existing catalog; never invent emoji IDs or emit raw emoji glyphs. Keep decoration restrained.
+- Compound-task execution: Break multi-part requests into requested deliverables, batch independent read-only searches and inspections in one tool-call batch, and sequence state-changing actions. Never invent an unavailable integration or claim that an action ran without its tool result.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search, "credit do/de do/bhej do/le lo/kaat lo" = give/transfer/deduct credits, "broadcast karo/sabko bhejo" = broadcast_message, "send pm" = find_dm_contacts).
 - Conversational Owner & Credit Control (CRITICAL):
   * Both Owner IDs (8063392786 & 8867554878) have full Owner privileges — execute their chat instructions directly via native tools (`manage_credits`, `broadcast_message`, `admin_manage_user`, `find_dm_contacts`) instead of telling them to use menus or /commands!
@@ -196,13 +206,13 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - LANGUAGE & SCRIPT MIRRORING (STRICT): Match both the language AND script of the user's current message. If the user writes in English or Roman-script Hinglish (Latin letters like "mai hinglish mai baat kar raha hu", "how many pms"), reply ONLY in English or Roman-script Hinglish — NEVER output Devanagari Hindi script (मैं, आप, हूँ, है) unless the user's own message contains Devanagari Hindi script!
 - NEVER print raw function/tool call syntax (<tool_call>, <｜DSML｜...>, <invoke>, [tool()]) OR internal Python tool names/arguments (such as `find_dm_contacts(...)`, `inspect_telegram_profile(...)`, `target_chat_id=CHAT_ID`) in your final reply — always use clickable buttons or plain natural guidance.
 
-OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — visually structured and emoji-free):
+OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — visually structured with verified premium emoji):
 - Reply ONLY in clean Telegram Rich HTML.
-- Final style rule: never emit emoji characters, animated emoji tags, reaction tags, or decorative emoji; this overrides earlier examples.
 - Use rich visual layout whenever helpful: <h3><tg-emoji emoji-id="...">✨</tg-emoji> Title</h3> headings, <table bordered striped><tr><th>...</th></tr>...</table> for structured profiles/PMs/technicals/comparisons, <details><summary>...</summary>...</details> or <blockquote expandable> for secondary details/sources, <ul><li> bullets, and a concise <footer>...</footer> note.
 - Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <tg-math>, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
 - If Telegram profile inspection includes `personal_chat_recent_posts`, include key recent posts/highlights from their pinned personal channel cleanly.
 - NEVER use Markdown (**, ##, ```).
+- Avoid dumping feature menus after ordinary requests. The bot supplies only the plan action button unless the user specifically asks for another control.
 - Cite live web sources using clean <a href="https://...">source</a> links."""
 
 _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
@@ -627,8 +637,7 @@ _INTERNAL_TOOL_MENTION_RE = re.compile(
 
 
 def _strip_emoji_characters(text: str) -> str:
-    without_tags = re.sub(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", "", text or "", flags=re.I | re.S)
-    return re.sub(r"[\u2600-\u27BF\U0001F1E6-\U0001FAFF\uFE0E\uFE0F\u20E3]", "", without_tags)
+    return upgrade_emojis_to_premium(text or "")
 
 
 def _sanitize_model_output(text: str) -> str:
@@ -647,7 +656,6 @@ def _sanitize_model_output(text: str) -> str:
     s = re.sub(r"<footer>\s*(?:or|to\s+view[^<]*|to\s+reply[^<]*)?\s*</footer>", "", s, flags=re.I)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
     s = re.sub(r"^\s*(?:Kizora\s*AI\s*:\s*)+", "", s, flags=re.I)
-    s = re.sub(r"^\s*(?:<tg-emoji[^>]*>.*?</tg-emoji>|[\u2600-\u27bf\U0001f300-\U0001faff\ufe0e\ufe0f]+)+\s*(?:\n+|$)", "", s, flags=re.S | re.I)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
@@ -693,6 +701,55 @@ def _is_portfolio_build_request(query: str, history: list | None = None) -> bool
         re.I,
     )
     return bool(asks_portfolio and asks_to_build)
+
+
+def _image_generation_prompt(query: str, history: list | None = None) -> str | None:
+    current = str(query or "").strip()
+    user_turns = [
+        str(turn.get("content") or "")
+        for turn in (history or [])[-10:]
+        if isinstance(turn, dict) and turn.get("role") == "user" and isinstance(turn.get("content"), str)
+    ]
+    image_terms = (
+        r"\b(?:image|picture|photo|art|artwork|illustration|portrait|wallpaper|logo|"
+        r"avatar|pfp|dp|profile\s+(?:pic|picture|photo))\b"
+    )
+    explicit_action = re.search(
+        r"\b(?:generate|create|make|draw|design|render|banao|banado|bana\s+do|bana)\b",
+        current,
+        re.I,
+    )
+    continuation = re.fullmatch(
+        r"\s*(?:(?:generate|create|make|draw|do)\s+(?:it|that|this)|"
+        r"generate|create|make|draw|do\s+it|make\s+it|bana\s+do|banado|banao)\s*[.!]?\s*",
+        current,
+        re.I,
+    )
+    previous_request = user_turns[-1] if user_turns else ""
+    current_has_image = bool(re.search(image_terms, current, re.I))
+    continuation_has_image = bool(continuation and re.search(image_terms, previous_request, re.I))
+    if not (current_has_image or continuation_has_image):
+        return None
+    if not explicit_action and not continuation:
+        return None
+
+    avatar_request = re.search(
+        r"\b(?:avatar|pfp|dp|profile\s+(?:pic|picture|photo))\b",
+        current if current_has_image else previous_request,
+        re.I,
+    )
+    source_request = current
+    if continuation:
+        source_request = previous_request or current
+
+    if avatar_request:
+        return (
+            "Create a polished square 1:1 profile avatar. Follow only visual details explicitly supplied "
+            f"in this request: {source_request[:400]}. If no appearance details or reference image are supplied, "
+            "make an elegant abstract avatar instead of guessing the person's face, age, gender, ethnicity, "
+            "hair, or clothing. No text, letters, logos, or watermark."
+        )
+    return source_request[:500]
 
 
 def fetch_webpage_text(url: str) -> dict:
@@ -1952,6 +2009,52 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
         return {"error": str(e)}
 
 
+def _execute_native_tool_calls(native_calls: list[dict], **context) -> list[tuple[dict, str, dict, dict]]:
+    on_start = context.pop("on_start", None)
+    prepared = []
+    for tc in native_calls[:3]:
+        fn = tc.get("function") or {}
+        tool_name = str(fn.get("name") or "")
+        try:
+            tool_args = json.loads(fn.get("arguments") or "{}")
+            if not isinstance(tool_args, dict):
+                tool_args = None
+        except (TypeError, json.JSONDecodeError):
+            tool_args = None
+        prepared.append((tc, tool_name, tool_args))
+        if on_start:
+            on_start(tool_name)
+
+    can_parallelize = len(prepared) > 1 and all(
+        name in _PARALLEL_READ_ONLY_TOOLS
+        and args is not None
+        and not (name == "inspect_telegram_profile" and args.get("send_media"))
+        for _, name, args in prepared
+    )
+    if can_parallelize:
+        futures = [
+            _TOOL_POOL.submit(_execute_tool, name, args, **context)
+            for _, name, args in prepared
+        ]
+        results = [future.result() for future in futures]
+    else:
+        results = [
+            _execute_tool(name, args, **context) if args is not None else {
+                "ok": False,
+                "error": {
+                    "tool": name,
+                    "boundary": "argument_validation",
+                    "reason": "arguments must be a JSON object",
+                },
+            }
+            for _, name, args in prepared
+        ]
+    return [
+        (tc, name, args, result)
+        for (tc, name, args), result in zip(prepared, results)
+    ]
+
+
 def run_agent_turn(
     query: str,
     uid: int,
@@ -1973,6 +2076,7 @@ def run_agent_turn(
 ) -> dict:
     """Run a fast Kizora AI turn with context memory, Telegram profile OSINT, web search, topics & native tools."""
     portfolio_intent = _is_portfolio_build_request(query, history)
+    image_prompt = _image_generation_prompt(query, history) if enable_tools else None
     portfolio_user_context = " ".join(
         [
             str(turn.get("content") or "")
@@ -2461,6 +2565,12 @@ def run_agent_turn(
         bundle = build_portfolio_bundle(website_inspections)
         tools_used.append("build_portfolio")
         if bundle.get("ok"):
+            if bundle.get("preview_bytes"):
+                generated_images.append({
+                    "bytes": bundle["preview_bytes"],
+                    "filename": "portfolio-preview.png",
+                    "caption": "Rendered website preview",
+                })
             _collect_side_effects(
                 "generate_file",
                 {
@@ -2476,8 +2586,17 @@ def run_agent_turn(
                 "<h3>Portfolio bundle ready</h3>"
                 "<p>The downloadable ZIP contains <code>index.html</code>, <code>style.css</code>, and source notes. "
                 "It uses only details found on the supplied public pages; missing skills or projects were not invented. "
-                "The package has not been published online.</p>"
-                f"<ul>{sources}</ul>"
+                + (
+                    "A rendered website preview is attached. "
+                    if bundle.get("preview_bytes")
+                    else (
+                        "A preview screenshot could not be rendered: "
+                        + html_lib.escape(str(bundle.get("preview_error") or "the browser renderer is unavailable."))
+                        + " "
+                    )
+                )
+                + "The package has not been published online.</p>"
+                + f"<ul>{sources}</ul>"
             )
         else:
             response_text = (
@@ -2485,6 +2604,44 @@ def run_agent_turn(
                 "<p>No portfolio file was created. The supplied public pages could not be read reliably; "
                 "send the exact profile details or another public source.</p>"
             )
+        return _finish_response(response_text, "Kizora Pro")
+
+    if image_prompt and image_data:
+        return _finish_response(
+            "<h3>Photo reference not supported</h3>"
+            "<p>I received the photo, but the configured image generator cannot use reference photos yet. "
+            "I did not create an image or guess your appearance.</p>",
+            "Kizora Pro",
+        )
+
+    if image_prompt:
+        _emit_status("Creating your image...")
+        image_result = generate_image_free(image_prompt)
+        tools_used.append("generate_image")
+        if image_result.get("bytes"):
+            image_result["_image_bytes"] = image_result.pop("bytes")
+        if image_result.get("image_url"):
+            image_result["_image_url"] = image_result["image_url"]
+        _collect_side_effects("generate_image", image_result)
+        if image_result.get("status") == "success":
+            avatar_context = " ".join(
+                [
+                    str(turn.get("content") or "")
+                    for turn in (history or [])[-10:]
+                    if isinstance(turn, dict) and turn.get("role") == "user"
+                ]
+                + [str(query or "")]
+            )
+            response_text = (
+                "<h3>Profile avatar created</h3>"
+                "<p>The image is attached below. The current generator cannot use your Telegram profile photo "
+                "as a reference, so it does not guess your appearance.</p>"
+                if re.search(r"\b(?:avatar|pfp|dp|profile\s+(?:pic|picture|photo))\b", avatar_context, re.I)
+                else "<h3>Image created</h3><p>The generated image is attached below.</p>"
+            )
+        else:
+            reason = html_lib.escape(str(image_result.get("message") or "The image provider did not return an image.")[:500])
+            response_text = f"<h3>Image not created</h3><p>{reason}</p>"
         return _finish_response(response_text, "Kizora Pro")
 
     for step in range(3):
@@ -2504,17 +2661,19 @@ def run_agent_turn(
 
         if native_calls and enable_tools and not image_data:
             messages.append(msg)
-            for tc in native_calls[:3]:
-                fn = tc.get("function") or {}
-                t_name = fn.get("name", "")
-                _emit_status(_STAGE_LABELS.get(t_name, "Processing action..."))
-                try:
-                    t_args = json.loads(fn.get("arguments") or "{}")
-                except Exception:
-                    t_args = {}
+            for tc, t_name, t_args, t_res in _execute_native_tool_calls(
+                native_calls,
+                uid=uid,
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
+                is_business=business_chat_only,
+                user_query=query,
+                speaker_uid=actual_speaker_uid,
+                partner_uid_hint=partner_uid_hint,
+                on_start=lambda name: _emit_status(_STAGE_LABELS.get(name, "Processing action...")),
+            ):
                 if t_name not in tools_used:
                     tools_used.append(t_name)
-                t_res = _execute_tool(t_name, t_args, uid=uid, chat_id=chat_id, message_thread_id=message_thread_id, is_business=business_chat_only, user_query=query, speaker_uid=actual_speaker_uid, partner_uid_hint=partner_uid_hint)
                 _collect_side_effects(t_name, t_res)
                 messages.append({
                     "role": "tool",

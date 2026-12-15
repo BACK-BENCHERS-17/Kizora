@@ -802,20 +802,20 @@ def _build_capabilities_text(uid: int) -> str:
     if plan in ("pro", "ultra", "ultra_pro"):
         plan_status = f"✅ Active · {plan_label} Plan"
     else:
-        plan_status = "⭐ Upgrade to Pro"
+        plan_status = "Free Plan"
 
     return (
-        f"{pe('sparkle')} <h3>Kizora AI — Main Kya-Kya Kar Sakta Hoon</h3>\n"
+        f"{pe('mascot')} <h3>Kizora — Main kya kar sakta hoon</h3>\n"
+        "<p>Apna goal ek message mein batao. Main related steps saath handle kar sakta hoon aur kaam ke dauran progress dikhaunga.</p>\n"
         "<ul>"
-        "<li><b>Trading with Walt:</b> 146+ markets par real-money crypto, stocks, ETFs, metals, oil, FX aur indices. Positions open/close, TP/SL set, margin add/release, balance/orders/history check, aur trading signal cards.</li>"
-        "<li><b>Research:</b> Live prices, news, charts, technical levels, web pages aur PDFs search/read karo.</li>"
-        "<li><b>Content creation:</b> Images generate/edit, photos ko animate, short videos, songs aur voice notes bana sakta hoon.</li>"
-        "<li><b>Everyday help:</b> Reminders/schedules, daily briefing, polls/quizzes, forum topics, stickers, documents aur tumhari preferences yaad rakhna.</li>"
+        "<li><b>Research:</b> Live web search, public pages, current market data aur source links.</li>"
+        "<li><b>Create:</b> Images, short videos, PDFs aur downloadable text/code/data files.</li>"
+        "<li><b>Telegram:</b> Public profiles, sticker IDs/files, authorized chat context, polls aur quizzes.</li>"
+        "<li><b>Everyday help:</b> Reminders, briefings, requested forum topics aur tumhari preferences yaad rakhna.</li>"
+        "<li><b>Multi-step tasks:</b> Independent research/checks saath karna aur completed steps clearly batana.</li>"
         "</ul>\n"
-        "<blockquote><b>Mira Pro:</b> Web pages publish, external MCP servers connect aur websites remotely browse.</blockquote>\n"
-        "<p><b>Kya try karna hai?</b> Trading, research, image, video, music, reminder, poll, ya koi naya project batao.</p>\n"
-        "<p>Aapka reply style bhi set kar sakte ho: short &amp; to the point, warm &amp; chatty, detailed &amp; nerdy, jokes ke saath ya bina jokes.</p>"
-        f"<footer><b>{plan_status}</b></footer>"
+        "<blockquote>Market analysis available hai. Real-money trades ya website publishing ke liye connected, authorized service chahiye.</blockquote>\n"
+        f"<footer><b>Plan:</b> {plan_status}</footer>"
     )
 
 
@@ -823,14 +823,10 @@ def _capabilities_markup(uid: int) -> dict:
     plan = sync_get_user(uid).get("plan", "free").lower()
     if plan in ("pro", "ultra", "ultra_pro"):
         plan_label = plan.replace("_", " ").title()
-        plan_row = [btn(f"✅ Active · {plan_label} Plan", callback_data="kizora_stars", style="primary")]
+        plan_row = [btn(f"Active {plan_label} Plan", callback_data="kizora_stars", style="primary", emoji_key="crown")]
     else:
-        plan_row = [btn("⭐ Upgrade to Pro", callback_data="menu_sub", style="primary")]
-    return rows_markup([
-        [btn("📈 Trading", callback_data="kizora_search_hint", style="primary"), btn("🔍 Research", callback_data="kizora_search_hint")],
-        [btn("🎨 Create", callback_data="kizora_img_hint"), btn("⏰ Reminders", callback_data="kizora_schedules")],
-        plan_row,
-    ])
+        plan_row = [btn("Upgrade to Pro", callback_data="menu_sub", style="primary", emoji_key="star")]
+    return rows_markup([plan_row])
 
 
 def _stars_store_markup(include_back: bool = True) -> dict:
@@ -2667,6 +2663,7 @@ def _send_generated_media(
     caption_sent = False
     markup_sent = False
     reply_sent = False
+    delivery_failures = []
 
     for pdf_doc in (res.get("pdfs") or [])[:2]:
         try:
@@ -2675,6 +2672,7 @@ def _send_generated_media(
             fobj.name = fname
             bot.send_document(chat_id, fobj, caption=f"<b>{pdf_doc.get('title', 'Document')}</b>", **base_kw)
         except Exception as _pe:
+            delivery_failures.append("document")
             print(f"[media pdf] error: {_pe}")
 
     imgs = list(res.get("images") or [])[:12]
@@ -2702,6 +2700,7 @@ def _send_generated_media(
                 markup_sent = used_markup
                 reply_sent = used_reply
             except Exception as _ie:
+                delivery_failures.append("photo")
                 print(f"[media img] error: {_ie}")
 
     remaining_imgs = imgs[1:]
@@ -2739,6 +2738,7 @@ def _send_generated_media(
             if img_ref:
                 bot.send_photo(chat_id, img_ref, caption=(img.get("caption") or "")[:1024] if isinstance(img, dict) else "", **base_kw)
         except Exception as _ie:
+            delivery_failures.append("photo")
             print(f"[media img] error: {_ie}")
 
     for img in byte_imgs[:4]:
@@ -2747,6 +2747,7 @@ def _send_generated_media(
             fobj.name = img.get("filename") or "kizora_image.webp"
             bot.send_photo(chat_id, fobj, caption=(img.get("caption") or ""), **base_kw)
         except Exception as _ie:
+            delivery_failures.append("photo")
             print(f"[media img] error: {_ie}")
 
     for vid in (res.get("videos") or [])[:5]:
@@ -2773,6 +2774,7 @@ def _send_generated_media(
             markup_sent = markup_sent or used_markup
             reply_sent = reply_sent or used_reply
         except Exception as _ve:
+            delivery_failures.append("video")
             print(f"[media vid] error: {_ve}")
 
     st_kw = {k: v for k, v in base_kw.items() if k != "parse_mode"}
@@ -2781,6 +2783,7 @@ def _send_generated_media(
             if st_id:
                 bot.send_sticker(chat_id, st_id, **st_kw)
         except Exception as _se:
+            delivery_failures.append("sticker")
             print(f"[media sticker] error: {_se}")
 
     for poll_spec in (res.get("polls") or [])[:2]:
@@ -2812,6 +2815,20 @@ def _send_generated_media(
                 )
         except Exception as _cle:
             print(f"[media checklist] error: {_cle}")
+
+    if delivery_failures:
+        try:
+            send_rich(
+                bot,
+                chat_id,
+                "<h3>Attachment delivery issue</h3><p>I could not attach one or more generated files to this chat. Any items that did send remain attached; please retry for the missing ones.</p>",
+                reply_to=reply_to,
+                reply_markup=reply_markup,
+                business_connection_id=business_connection_id,
+                message_thread_id=thread_id or None,
+            )
+        except Exception as _fe:
+            print(f"[media fallback] error: {_fe}")
 
 
 _FEATURE_GAP_GUIDANCE = {

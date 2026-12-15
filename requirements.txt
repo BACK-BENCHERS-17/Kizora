@@ -12,3 +12,4 @@ cryptography
 apscheduler
 python-dotenv
 fpdf2
+selenium

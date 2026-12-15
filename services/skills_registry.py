@@ -1,5 +1,7 @@
 """Modular Built-In + User-Creatable Kizora Skills Registry (persisted in Neon Postgres)."""
 
+import re
+
 from models.db import sync_delete_skill, sync_list_skills, sync_save_skill
 
 BUILTIN_SKILLS = {
@@ -25,8 +27,13 @@ BUILTIN_SKILLS = {
     },
     "media_creator": {
         "name": "media_creator",
-        "description": "Generate high-res FLUX AI images and LTX-Video AI MP4 clips",
-        "instructions": "Use generate_image for artwork/photos and generate_video for short AI video clips.",
+        "description": "Create AI images and short videos through the configured media provider",
+        "instructions": "For explicit image requests, call generate_image immediately instead of returning a prompt. Do not claim an image exists unless the tool returns image bytes or a URL; explain provider configuration errors plainly.",
+    },
+    "profile_avatar_creator": {
+        "name": "profile_avatar_creator",
+        "description": "Create a profile avatar without inventing personal appearance",
+        "instructions": "For PFP/avatar requests, invoke image generation directly. Use only visual details the user explicitly supplied; without a reference image or details, make an abstract avatar and say it is not a likeness. Never claim to use the user's Telegram profile photo unless the image tool actually received it.",
     },
     "web_researcher": {
         "name": "web_researcher",
@@ -73,6 +80,51 @@ BUILTIN_SKILLS = {
         "description": "Full verified OHLCV technical & multi-source market analysis (crypto, stocks, indices, commodities, FX) plus candlestick chart PNG",
         "instructions": "Call market_analysis for any crypto/stock/index/commodity price, trend, ADX/RSI/MACD/Bollinger/Pivot levels, or analytic chart. Present exact verified figures, a <table bordered striped> trend breakdown, and honestly disclose any unconnected private account/perp data.",
     },
+    "multi_task_orchestrator": {
+        "name": "multi_task_orchestrator",
+        "description": "Plan compound requests, parallelize independent read-only work, and track completion",
+        "instructions": "Extract each requested deliverable, batch independent web/profile/market reads together, then perform dependent steps in order. Keep state-changing actions separate and never claim incomplete work succeeded.",
+    },
+    "research_synthesizer": {
+        "name": "research_synthesizer",
+        "description": "Combine live search, page inspection, and market analysis into sourced answers",
+        "instructions": "Use live search or page inspection for current facts, reconcile conflicting sources, cite links, and clearly label anything that could not be verified.",
+    },
+    "writing_and_translation": {
+        "name": "writing_and_translation",
+        "description": "Draft, rewrite, summarize, and translate messages in the user's language and tone",
+        "instructions": "Match the user's language and script, preserve their intent, and return a ready-to-send draft unless they explicitly ask to send it.",
+    },
+    "document_workbench": {
+        "name": "document_workbench",
+        "description": "Create structured PDFs and downloadable text, code, CSV, JSON, or HTML files",
+        "instructions": "Use generate_pdf or generate_file for requested artifacts; validate the returned tool result before saying a file is ready.",
+    },
+    "code_assistant": {
+        "name": "code_assistant",
+        "description": "Explain, draft, debug, and package code using the file-generation tools",
+        "instructions": "Provide tested claims only when an execution result exists. Use generate_file for deliverables; do not imply repository access, shell execution, or deployment unless a connected tool confirms it.",
+    },
+    "telegram_media_steward": {
+        "name": "telegram_media_steward",
+        "description": "Handle explicitly targeted public Telegram profile media and current/replied sticker files",
+        "instructions": "Resolve the exact requested person or message before accessing media. Never substitute the owner's profile photos for another person's. Explain Bot API visibility limits and only report files the tool returned.",
+    },
+    "conversation_copilot": {
+        "name": "conversation_copilot",
+        "description": "Use authorized DM context to draft or send an explicitly requested reply",
+        "instructions": "Read only the selected chat context, match the owner's tone, and distinguish a draft from a sent message. Never silently monitor personal or Business inboxes.",
+    },
+    "portfolio_builder": {
+        "name": "portfolio_builder",
+        "description": "Build a grounded portfolio package from verified public profile sources",
+        "instructions": "Use retrieved source content only, omit unsupported credentials or projects, and never claim deployment without an authorized hosting result.",
+    },
+    "study_tutor": {
+        "name": "study_tutor",
+        "description": "Explain concepts, create quizzes, and guide multi-step learning tasks",
+        "instructions": "Adapt the depth to the learner, show reasoning in clear steps, and use native poll or quiz tools when the user asks for an interactive exercise.",
+    },
 }
 
 
@@ -101,9 +153,35 @@ def remove_skill(uid: int, name: str) -> dict:
     return {"status": "deleted" if ok else "not_found", "name": name}
 
 
+_SKILL_TRIGGER_PATTERNS = {
+    "research_synthesizer": r"\b(search|research|news|latest|price|weather|web|site|domain|market|rate)\b",
+    "writing_and_translation": r"\b(write|rewrite|draft|translate|translation|caption|reply|message|email)\b",
+    "document_workbench": r"\b(pdf|file|document|csv|json|html|export|download|report)\b",
+    "code_assistant": r"\b(code|script|debug|bug|error|fix|python|javascript|api)\b",
+    "telegram_media_steward": r"\b(telegram|profile|sticker|emoji|photo|picture|pic|video|media)\b",
+    "media_creator": r"\b(generate|create|make|draw|image|picture|photo|art|artwork|illustration|portrait|wallpaper|logo|avatar|pfp|dp)\b",
+    "profile_avatar_creator": r"\b(avatar|pfp|dp|profile\s+(pic|picture|photo))\b",
+    "conversation_copilot": r"\b(dm|pm|business|reply|chat|message|send)\b",
+    "portfolio_builder": r"\b(portfolio|website|resume|cv|profile)\b",
+    "study_tutor": r"\b(quiz|teach|learn|explain|study|practice|lesson)\b",
+}
+
+
 def build_skills_prompt_block(uid: int, query: str) -> str:
     custom = sync_list_skills(uid)
-    lines = ["ACTIVE KIZORA SKILLS: " + ", ".join(BUILTIN_SKILLS.keys())]
+    lines = ["AVAILABLE KIZORA SKILLS: " + ", ".join(BUILTIN_SKILLS.keys())]
+    active = ["multi_task_orchestrator"]
+    query_text = str(query or "").lower()
+    active.extend(
+        name
+        for name, pattern in _SKILL_TRIGGER_PATTERNS.items()
+        if re.search(pattern, query_text, flags=re.I)
+    )
+    lines.append("ACTIVE SKILL GUIDANCE:")
+    for name in dict.fromkeys(active):
+        skill = BUILTIN_SKILLS.get(name)
+        if skill:
+            lines.append(f"- {name}: {skill['instructions']}")
     if custom:
         lines.append("USER CUSTOM SKILLS:")
         for sk in custom[:10]:

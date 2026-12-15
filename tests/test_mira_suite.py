@@ -213,7 +213,15 @@ def test_crypto_roundtrip():
 
 
 def test_tg_ui_premium_emojis_and_sanitize():
-    from services.tg_ui import pe, sanitize_telegram_html, set_premium_emojis_enabled, strip_tg_emoji
+    from services.tg_ui import (
+        btn,
+        pe,
+        rows_markup,
+        sanitize_telegram_html,
+        send_rich,
+        set_premium_emojis_enabled,
+        strip_tg_emoji,
+    )
 
     set_premium_emojis_enabled(True)
     tag = pe("sparkle")
@@ -227,6 +235,30 @@ def test_tg_ui_premium_emojis_and_sanitize():
     cleaned = sanitize_telegram_html("<h1>Title</h1><ul><li>Item 1</li></ul><br/><b>Ok</b>")
     assert "<h1>" not in cleaned and "<li>" not in cleaned
     assert "• Item 1" in cleaned and "<b>Ok</b>" in cleaned
+
+    with patch("services.tg_ui._api_call", return_value={"ok": True, "result": {"message_id": 1}}) as api_call:
+        send_rich(
+            None,
+            8063,
+            "<h3>✨ Ready</h3>",
+            reply_markup=rows_markup([[btn("Upgrade to Pro", callback_data="menu_sub")]]),
+        )
+    sent_payload = api_call.call_args.args[1]
+    assert '<tg-emoji emoji-id="6125069714277278817">✨</tg-emoji>' in sent_payload["rich_message"]["html"]
+    assert sent_payload["reply_markup"]["inline_keyboard"][0][0]["icon_custom_emoji_id"] == "5537676191441354763"
+
+    with patch("services.tg_ui._CUSTOM_EMOJI_SUPPORTED", True), patch(
+        "services.tg_ui._api_call",
+        side_effect=[
+            {"ok": False, "description": "custom_emoji_invalid"},
+            {"ok": True, "result": {"message_id": 2}},
+        ],
+    ) as api_call:
+        send_rich(None, 8063, "<p>✨ Ready</p>", reply_markup=rows_markup([[btn("Upgrade to Pro", callback_data="menu_sub")]]))
+    fallback_payload = api_call.call_args_list[1].args[1]
+    assert "<tg-emoji" not in fallback_payload["rich_message"]["html"]
+    assert fallback_payload["rich_message"]["html"] == "<p>✨ Ready</p>"
+    assert "icon_custom_emoji_id" not in fallback_payload["reply_markup"]["inline_keyboard"][0][0]
 
 
 def test_memory_and_private_mode():
@@ -311,6 +343,39 @@ def test_agent_tool_call_loop():
     assert res["status"] == "success"
     assert "create_reminder" in res["tools_used"]
     assert "Scheduled!" in res["response"]
+
+
+def test_native_tool_batch_parallelizes_read_only_calls_and_rejects_bad_arguments():
+    import threading
+    from services.ai_router import _execute_native_tool_calls
+
+    barrier = threading.Barrier(2)
+    calls = [
+        {"id": "call_1", "function": {"name": "web_search", "arguments": '{"query":"gold"}'}},
+        {"id": "call_2", "function": {"name": "fetch_webpage", "arguments": '{"url":"https://example.com"}'}},
+    ]
+
+    def fake_execute(name, args, **kwargs):
+        barrier.wait(timeout=2)
+        return {"tool": name, "value": args}
+
+    with patch("services.ai_router._execute_tool", side_effect=fake_execute):
+        results = _execute_native_tool_calls(calls, uid=8063, chat_id=8063)
+    assert [item[3]["tool"] for item in results] == ["web_search", "fetch_webpage"]
+
+    malformed = [{"id": "bad", "function": {"name": "broadcast_message", "arguments": "not-json"}}]
+    with patch("services.ai_router._execute_tool") as execute:
+        rejected = _execute_native_tool_calls(malformed, uid=8063, chat_id=8063)
+    execute.assert_not_called()
+    assert rejected[0][3]["error"]["boundary"] == "argument_validation"
+
+    mixed = [
+        {"id": "read", "function": {"name": "web_search", "arguments": '{"query":"news"}'}},
+        {"id": "write", "function": {"name": "broadcast_message", "arguments": '{"message_text":"hello"}'}},
+    ]
+    with patch("services.ai_router._execute_tool", side_effect=lambda name, args, **kw: {"tool": name}) as execute:
+        _execute_native_tool_calls(mixed, uid=8063, chat_id=8063)
+    assert [call.args[0] for call in execute.call_args_list] == ["web_search", "broadcast_message"]
 
 
 def test_fastapi_auth_links_and_hmac():
@@ -477,7 +542,7 @@ def test_rich_widget_and_live_web_search_formatting():
     lightning = upgrade_emojis_to_premium(
         '<tg-emoji emoji-id="6124946122298368905">⚡</tg-emoji>'
     )
-    assert lightning == "⚡" and "<tg-emoji" not in lightning
+    assert lightning == "" and "<tg-emoji" not in lightning
 
     custom_button = btn("📈 Weekly Chart", callback_data="chart", emoji_key="chart_up")
     assert custom_button["text"] == "Weekly Chart"
@@ -607,7 +672,7 @@ def test_keyless_pool_fallback_skips_cooled_models():
 def test_custom_emoji_inspector_skills_and_business_dm_logging():
     from types import SimpleNamespace
     from services.tg_ui import build_emoji_inspector_card, extract_custom_emoji_ids
-    from services.skills_registry import create_or_update_skill, list_all_skills, remove_skill
+    from services.skills_registry import build_skills_prompt_block, create_or_update_skill, list_all_skills, remove_skill
     from services.ai_router import _extract_reaction_tag, _sanitize_model_output
 
     import bot as bot_mod
@@ -616,6 +681,16 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     assert bot_mod._is_capabilities_question("ye sab kar pana chaiye")
     assert bot_mod._is_capabilities_question("aap kya kar sakte ho")
     assert not bot_mod._is_capabilities_question("make an image of a sunset")
+    from unittest.mock import patch
+    with patch.object(bot_mod, "sync_get_user", return_value={"plan": "free"}):
+        capabilities = bot_mod._build_capabilities_text(8063)
+        markup = bot_mod._capabilities_markup(8063)
+    assert "Kizora" in capabilities and "Mira" not in capabilities
+    assert "real-money trades" in capabilities.lower()
+    assert len(markup["inline_keyboard"]) == 1
+    assert len(markup["inline_keyboard"][0]) == 1
+    assert markup["inline_keyboard"][0][0]["text"] == "Upgrade to Pro"
+    assert markup["inline_keyboard"][0][0]["callback_data"] == "menu_sub"
 
     assert _sanitize_model_output("Here it is! [open_hub_widget()] Ready. <react emoji=\"🔥\"/>") == "Here it is!  Ready."
     assert _extract_reaction_tag("Nice work! <react emoji=\"🔥\"/>") == "🔥"
@@ -647,7 +722,20 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     # Custom skills CRUD + persistent DM/chat logs
     saved = create_or_update_skill(8063, "cold_email", "3-line B2B pitch", "Keep pitches under 3 sentences.")
     assert saved["status"] == "saved"
-    assert any(s["name"] == "cold_email" for s in list_all_skills(8063))
+    skills = list_all_skills(8063)
+    assert any(s["name"] == "cold_email" for s in skills)
+    assert {
+        "multi_task_orchestrator",
+        "research_synthesizer",
+        "document_workbench",
+        "telegram_media_steward",
+        "conversation_copilot",
+        "portfolio_builder",
+    }.issubset({s["name"] for s in skills})
+    active_skills = build_skills_prompt_block(8063, "find the profile photo and sticker")
+    assert "ACTIVE SKILL GUIDANCE" in active_skills
+    assert "telegram_media_steward" in active_skills
+    assert "multi_task_orchestrator" in active_skills
     assert remove_skill(8063, "cold_email")["status"] == "deleted"
 
     db_mod.sync_log_chat_message(9911, 1001, "Client", "user", "Price please?", is_business=True)
@@ -726,6 +814,7 @@ def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
     assert should_show_thinking("how many pms in mine acc") is True
     assert should_show_thinking("search gold rate in india today") is True
     assert should_show_thinking("create a table of my site example.com") is True
+    assert should_show_thinking("meri profile pic bhejo") is True
 
     # Antigravity web search skill Hinglish + English detection
     assert needs_web_search("aaj gold rate kya hai") is True
@@ -803,7 +892,8 @@ def test_emoji_restraint_dsml_parse_sticker_id_gating_and_self_training():
     assert parsed == ("fetch_webpage", {"url": "https://example.com"})
     assert _sanitize_model_output(dsml_raw) == ""
     emoji_output = _sanitize_model_output("<p>⚡ Ready <tg-emoji emoji-id='1'>✨</tg-emoji></p>")
-    assert "⚡" not in emoji_output and "✨" not in emoji_output and "<tg-emoji" not in emoji_output
+    assert "⚡" not in emoji_output
+    assert '<tg-emoji emoji-id="6125069714277278817">✨</tg-emoji>' in emoji_output
 
     # 3. AnimatedThinkingCard.stream_finish must NOT force <tg-emoji> at the start of every message
     sent = []
@@ -1118,6 +1208,9 @@ def test_portfolio_request_builds_source_bounded_download_without_llm_claims():
         "content": "iFlexVault. Developer. Mumbai. I am here to code.",
     }
     with patch("services.ai_router.fetch_webpage_text", return_value=page) as fetch, patch(
+        "services.screenshot_service.render_html_screenshot",
+        return_value=b"\x89PNG\r\n\x1a\npreview",
+    ), patch(
         "services.ai_router.call_free_llm",
         side_effect=AssertionError("portfolio generation must be code-gated"),
     ):
@@ -1131,6 +1224,8 @@ def test_portfolio_request_builds_source_bounded_download_without_llm_claims():
     assert fetch.called
     assert "build_portfolio" in result["tools_used"]
     assert "not been published online" in result["response"]
+    assert "preview is attached" in result["response"]
+    assert result["images"][0]["bytes"].startswith(b"\x89PNG")
     assert len(result["pdfs"]) == 1
     bundle = result["pdfs"][0]
     with zipfile.ZipFile(io.BytesIO(bundle["bytes"])) as zf:
@@ -1139,6 +1234,66 @@ def test_portfolio_request_builds_source_bounded_download_without_llm_claims():
         assert "iFlexVault" in html_doc and "Developer profile from the public site." in html_doc
         assert "React Native" not in html_doc and "Gravatar Profile API Demo" not in html_doc
         assert "Mumbai" in html_doc
+
+
+def test_image_generation_request_invokes_generator_without_prompt_only_reply():
+    from services.ai_router import run_agent_turn
+
+    image = b"\x89PNG\r\n\x1a\nimage"
+    with patch("services.ai_router.generate_image_free", return_value={
+        "status": "success",
+        "bytes": image,
+        "filename": "avatar.png",
+    }) as generate, patch(
+        "services.ai_router.call_free_llm",
+        side_effect=AssertionError("explicit image generation must be code-gated"),
+    ):
+        result = run_agent_turn(
+            "generate a pfp for me",
+            uid=94005,
+            chat_id=94005,
+            private_mode_override=True,
+        )
+
+    generate.assert_called_once()
+    assert result["images"][0]["bytes"] == image
+    assert "does not guess your appearance" in result["response"]
+    assert "generate_image" in result["tools_used"]
+
+
+def test_image_prompt_builder_handles_short_hinglish_followup_without_guessing():
+    from services.ai_router import _image_generation_prompt
+
+    history = [{"role": "user", "content": "generate a pfp for me"}]
+    prompt = _image_generation_prompt("generate", history)
+    assert prompt and "abstract avatar" in prompt
+    assert "guessing the person's face" in prompt
+    assert _image_generation_prompt("what can you do?", []) is None
+    assert _image_generation_prompt(
+        "generate a photo of a cat",
+        [{"role": "user", "content": "generate a pfp for me"}],
+    ) == "generate a photo of a cat"
+
+
+def test_portfolio_bundle_keeps_zip_when_browser_preview_is_unavailable():
+    from services.portfolio_service import build_portfolio_bundle
+
+    page = {
+        "url": "https://example.com/",
+        "status_code": 200,
+        "title": "Example",
+        "content": "Verified source text.",
+    }
+    with patch(
+        "services.screenshot_service.render_html_screenshot",
+        side_effect=RuntimeError("A Chrome/Chromium browser is not available in this deployment."),
+    ):
+        bundle = build_portfolio_bundle([page])
+
+    assert bundle["ok"] is True
+    assert bundle["bytes"].startswith(b"PK")
+    assert bundle["preview_bytes"] is None
+    assert "browser is not available" in bundle["preview_error"]
 
 
 def test_visible_business_profile_media_uses_partner_uid():
@@ -1569,7 +1724,7 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
     assert '<tg-emoji emoji-id="5312241539987020022">🔥</tg-emoji>' in upgraded
     assert "<code>📈</code>" in upgraded
     kb_auto = buttons_from_tool_specs([{"text": "Weekly Chart", "prompt": "give weekly chart", "style": "primary"}], uid=8801)
-    assert "icon_custom_emoji_id" not in kb_auto["inline_keyboard"][0][0]
+    assert kb_auto["inline_keyboard"][0][0]["icon_custom_emoji_id"] == "5350305691942788490"
 
     # 3. Direct @KizoraAi guest_message + inline_message_id callback roundtrip
     with patch.object(bot_mod, "_get_bot_identity", return_value=(9111598464, "KizoraAi")):
@@ -2015,12 +2170,12 @@ def test_dual_owners_premium_emojis_credits_broadcast_and_send_pm(monkeypatch):
     assert db_mod._is_admin(8063392786) is True and db_mod._is_admin(8867554878) is True
     assert 8063392786 in config.ADMIN_IDS and 8867554878 in config.ADMIN_IDS
 
-    # 2. Common emojis use a restrained premium-emoji budget to avoid visual noise
+    # 2. Known emoji use verified premium IDs while code is preserved
     sample = "👋 Welcome! 🚀 Launching 📊 stats, 💬 chat, ✅ done, ❌ zero issues, 👍 nice, 🙏 thanks!"
     upgraded = tg_ui.upgrade_emojis_to_premium(sample)
-    assert upgraded.count("<tg-emoji") <= 3
+    assert upgraded.count("<tg-emoji") == 8
     assert ">👋</tg-emoji>" in upgraded
-    assert "🙏 thanks!" in upgraded
+    assert '<tg-emoji emoji-id="5472189549473963781">🙏</tg-emoji> thanks!' in upgraded
 
     # 3. Conversational Credits: owner grant, deduct, set_plan, user-to-user transfer
     db_mod.sync_touch_user_identity(8867554878, first_name="Khushi", username="xorib")
@@ -2176,6 +2331,40 @@ def test_channel_and_third_party_media_resolution(monkeypatch):
     photo_ctx = bot._extract_reply_context(photo_msg)
     assert "Partner (@partnerx)" in photo_ctx
     assert "[Photo]" in photo_ctx
+
+
+@pytest.mark.parametrize(
+    ("result", "sender"),
+    [
+        ({"images": [{"bytes": b"image-bytes"}]}, "send_photo"),
+        ({"videos": [{"bytes": b"video-bytes"}]}, "send_video"),
+        ({"pdfs": [{"bytes": b"pdf-bytes"}]}, "send_document"),
+    ],
+)
+def test_generated_media_delivery_failures_fall_back_to_rich_reply(monkeypatch, result, sender):
+    import bot
+
+    fallback_markup = {"inline_keyboard": [[{"text": "Retry", "callback_data": "retry"}]]}
+    with patch.object(bot.bot, sender, side_effect=RuntimeError("Telegram unavailable")), \
+         patch.object(bot, "send_rich") as send_fallback:
+        bot._send_generated_media(
+            7755,
+            result,
+            thread_id=89,
+            business_connection_id="bc1",
+            response_html="<h3>Generated media</h3><p>Ready to view.</p>",
+            reply_markup=fallback_markup,
+            reply_to=77,
+        )
+
+    send_fallback.assert_called_once()
+    args, kwargs = send_fallback.call_args
+    assert args[1] == 7755
+    assert "could not attach" in args[2].lower()
+    assert kwargs["message_thread_id"] == 89
+    assert kwargs["business_connection_id"] == "bc1"
+    assert kwargs["reply_to"] == 77
+    assert kwargs["reply_markup"] == fallback_markup
 
 
 

@@ -122,6 +122,14 @@ footer { padding: 2rem 1rem; color: #9aa8bf; text-align: center; }
         "Review the profile and references before publishing. This package has not been deployed online.\n\n"
         "Sources:\n" + "\n".join(f"- {url}" for url, _ in source_rows) + "\n"
     )
+    preview_bytes = None
+    preview_error = ""
+    try:
+        from services.screenshot_service import render_html_screenshot
+        preview_bytes = render_html_screenshot(index_html, style_css)
+    except RuntimeError as exc:
+        preview_error = str(exc)
+
     slug = re.sub(r"[^a-z0-9]+", "-", page_title.lower()).strip("-")[:40] or "portfolio"
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
@@ -136,4 +144,6 @@ footer { padding: 2rem 1rem; color: #9aa8bf; text-align: center; }
         "bytes": output.getvalue(),
         "size": output.tell(),
         "sources": [url for url, _ in source_rows],
+        "preview_bytes": preview_bytes,
+        "preview_error": preview_error,
     }

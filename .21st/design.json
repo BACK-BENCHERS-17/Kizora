@@ -52,7 +52,8 @@
     ]
   },
   "decisions": [
-    "Use a restrained, reduced-motion-aware animated Kizora mascot in the Hub; keep chat status updates static and concise."
+    "Use a restrained, reduced-motion-aware animated Kizora mascot in the Hub; keep chat status updates static and concise.",
+    "Use verified Telegram custom emoji as rich-message and button icons while keeping labels readable and retaining Unicode fallback when custom emoji are unavailable."
   ],
   "evidence": [],
   "generatedAt": "2026-12-15T08:28:08.803Z"
