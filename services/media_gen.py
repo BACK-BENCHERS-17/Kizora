@@ -1,4 +1,4 @@
-"""Kizora AI Media Engine: authenticated FLUX image and LTX-Video generation."""
+"""Kizora AI Media Engine: FLUX image and LTX-Video generation."""
 
 import json
 import httpx
@@ -17,11 +17,7 @@ LTX_VIDEO_SPACE_URL = "https://lightricks-ltx-video-distilled.hf.space"
 
 def _hf_headers() -> dict[str, str]:
     token = str(config.HF_TOKEN or "").strip()
-    if not token:
-        raise RuntimeError(
-            "Image/video generation needs an HF_TOKEN because Hugging Face ZeroGPU no longer allows anonymous runs."
-        )
-    return {"X-HF-Authorization": f"Bearer {token}"}
+    return {"X-HF-Authorization": f"Bearer {token}"} if token else {}
 
 
 def _call_gradio_sse(base_url: str, endpoint: str, data: list, timeout: float = 40.0) -> list:

@@ -745,15 +745,26 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     assert all(not row["text"] for row in db_mod.get_sync_db().chat_logs.find({}))
 
 
-def test_media_generation_reports_missing_huggingface_auth(monkeypatch):
+def test_media_generation_supports_anonymous_huggingface_requests(monkeypatch):
     import config
-    from services.media_gen import generate_image_flux, generate_video_ltx
+    import services.media_gen as media_gen
 
     monkeypatch.setattr(config, "HF_TOKEN", "")
-    image = generate_image_flux("a red kite", download_bytes=False)
-    video = generate_video_ltx("a red kite over a field", download_bytes=False)
-    assert image["status"] == "error" and "HF_TOKEN" in image["message"]
-    assert video["status"] == "error" and "HF_TOKEN" in video["message"]
+    assert media_gen._hf_headers() == {}
+
+    with patch.object(
+        media_gen,
+        "_call_gradio_sse",
+        side_effect=[
+            [{"url": "https://example.com/image.webp"}],
+            [{"video": {"url": "https://example.com/video.mp4"}}],
+        ],
+    ):
+        image = media_gen.generate_image_flux("a red kite", download_bytes=False)
+        video = media_gen.generate_video_ltx("a red kite over a field", download_bytes=False)
+
+    assert image["status"] == "success"
+    assert video["status"] == "success"
 
 
 def test_ltx_can_animate_a_user_photo(monkeypatch):
