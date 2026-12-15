@@ -1338,6 +1338,30 @@ def test_plain_assistant_text_is_structured_as_rich_html():
     assert "<ul><li>First point</li><li>Second point</li></ul>" in bullet_format
 
 
+def test_markdown_market_table_and_analysis_lines_render_as_rich_html():
+    from services.ai_router import _ensure_rich_structure
+
+    text = (
+        "Here's the TON chart — dark-mode technical view attached above.\n"
+        "GRAM / TON — $0.714 (₹65.67) · Binance Spot Snapshot\n"
+        "| Metric | Value |\n|---|---|\n"
+        "| 24h | -7.58% ($0.762 → $0.710) |\n"
+        "| 7d | -7.83% |\n"
+        "Trend: Strong Bearish\n"
+        "- Price sits below *every* MA: 5d $0.759 · 10d $0.767\n"
+        "- ADX 46.0 with -DI 35.2 vs +DI 7.9"
+    )
+
+    rich = _ensure_rich_structure(text)
+
+    assert "<table bordered striped>" in rich
+    assert "|---|---|" not in rich and "| Metric | Value |" not in rich
+    assert "<h3>" in rich and "GRAM / TON" in rich
+    assert "<p><b>Trend:</b> Strong Bearish</p>" in rich
+    assert "<ul>" in rich and "<li>" in rich
+    assert "<i>every</i>" in rich
+
+
 def test_plain_market_summary_becomes_a_rich_ton_snapshot():
     from services.ai_router import _ensure_rich_structure
 
