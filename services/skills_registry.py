@@ -40,6 +40,11 @@ BUILTIN_SKILLS = {
         "description": "Live web, news, crypto & weather research with source links",
         "instructions": "Use web_search for current news, prices, weather, or facts and cite clean <a href> links.",
     },
+    "contextual_live_research": {
+        "name": "contextual_live_research",
+        "description": "Resolve short research follow-ups from recent user intent and verify current claims",
+        "instructions": "For a brief reply such as a city or date, combine it with the latest relevant user research request and search again. Use only retrieved facts, cite exact source links, never reuse unsourced figures, and return one clean Rich HTML answer without agent labels or repeated drafts.",
+    },
     "domain_dns_analyst": {
         "name": "domain_dns_analyst",
         "description": "Inspect domain DNS resolution, redirects, titles & structured comparison tables",
@@ -155,6 +160,7 @@ def remove_skill(uid: int, name: str) -> dict:
 
 _SKILL_TRIGGER_PATTERNS = {
     "research_synthesizer": r"\b(search|research|news|latest|price|weather|web|site|domain|market|rate)\b",
+    "contextual_live_research": r"\b(search|research|news|latest|price|weather|web|site|domain|market|rate|gold|silver|today|current)\b",
     "writing_and_translation": r"\b(write|rewrite|draft|translate|translation|caption|reply|message|email)\b",
     "document_workbench": r"\b(pdf|file|document|csv|json|html|export|download|report)\b",
     "code_assistant": r"\b(code|script|debug|bug|error|fix|python|javascript|api)\b",
@@ -167,11 +173,18 @@ _SKILL_TRIGGER_PATTERNS = {
 }
 
 
-def build_skills_prompt_block(uid: int, query: str) -> str:
+def build_skills_prompt_block(uid: int, query: str, history: list | None = None) -> str:
     custom = sync_list_skills(uid)
     lines = ["AVAILABLE KIZORA SKILLS: " + ", ".join(BUILTIN_SKILLS.keys())]
     active = ["multi_task_orchestrator"]
-    query_text = str(query or "").lower()
+    context = [str(query or "")]
+    if len(str(query or "").split()) <= 8:
+        context.extend(
+            str(turn.get("content") or "")
+            for turn in (history or [])[-4:]
+            if isinstance(turn, dict) and turn.get("role") == "user"
+        )
+    query_text = " ".join(context).lower()
     active.extend(
         name
         for name, pattern in _SKILL_TRIGGER_PATTERNS.items()

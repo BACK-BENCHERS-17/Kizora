@@ -1541,8 +1541,11 @@ def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer(
     query = '[Replying to Kizora: "I can help with the current gold rate. Which location?"]\nMumbai'
     assert needs_web_search(query, history=history) is True
     assert contextual_search_query(query, history=history) == "gold rate Mumbai"
+    assert contextual_search_query("what about Mumbai?", history=history) == "gold rate Mumbai"
+    assert needs_web_search("Mumbai", history=[]) is False
 
     search_calls = []
+    llm_calls = []
     search_result = {
         "results": [{
             "title": "Mumbai gold rate today",
@@ -1561,7 +1564,10 @@ def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer(
     with (
         patch("services.ai_router.run_web_search", side_effect=lambda q, *a, **k: search_calls.append(q) or search_result),
         patch("services.ai_router.analyze_market_asset", return_value={"ok": False}),
-        patch("services.ai_router.call_llm_message", return_value=(llm_message, "Kizora Pro")),
+        patch(
+            "services.ai_router.call_llm_message",
+            side_effect=lambda messages, **kwargs: llm_calls.append(messages) or (llm_message, "Kizora Pro"),
+        ),
     ):
         result = run_agent_turn(
             query,
@@ -1578,6 +1584,59 @@ def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer(
     assert "@analytics" not in result["response"] and "@D3VSx" not in result["response"]
     assert "<h3>" in result["response"]
     assert "https://rates.example/mumbai-gold" in result["response"]
+    assert "contextual_live_research" in llm_calls[0][0]["content"]
+
+
+def test_native_tool_interim_text_is_not_fed_back_as_answer_content():
+    from services.ai_router import run_agent_turn
+
+    calls = []
+    tool_call = {"id": "call_research", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
+    assistant_with_tool = {
+        "role": "assistant",
+        "content": "@analytics: SECRET_INTERIM_DRAFT",
+        "tool_calls": [tool_call],
+    }
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return assistant_with_tool, "Kizora Pro"
+        return {"role": "assistant", "content": "<p>Verified answer.</p>"}, "Kizora Pro"
+
+    with (
+        patch("services.ai_router.run_web_search", return_value={"results": [], "grounded_block": ""}),
+        patch("services.ai_router.analyze_market_asset", return_value={"ok": False}),
+        patch("services.ai_router._execute_native_tool_calls", return_value=[(
+            tool_call,
+            "web_search",
+            {},
+            {"ok": True, "results": []},
+        )]),
+        patch("services.ai_router.call_llm_message", side_effect=fake_llm),
+    ):
+        run_agent_turn("gold rate", uid=94012, private_mode_override=True)
+
+    assert "SECRET_INTERIM_DRAFT" not in str(calls[1])
+
+
+def test_research_answer_is_rich_and_deduplicates_agent_labeled_paragraphs():
+    from services.ai_router import _normalize_research_answer
+
+    answer = (
+        "@analytics: Mumbai 24K gold rate is ₹70,100 per 10 grams today."
+        + chr(10) * 2
+        + "@D3VSx, Mumbai 24K gold rate is ₹70,100 per 10 grams today."
+    )
+    formatted = _normalize_research_answer(
+        answer,
+        username="D3VSx",
+        evidence="Mumbai 24K gold rate is ₹70,100 per 10 grams today.",
+    )
+
+    assert "@analytics" not in formatted and "@D3VSx" not in formatted
+    assert formatted.count("₹70,100") == 1
+    assert "<h3>" in formatted and "<p>" in formatted
 
 
 def test_visible_business_profile_media_uses_partner_uid():

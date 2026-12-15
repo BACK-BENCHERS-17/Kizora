@@ -55,13 +55,109 @@ _INTERNAL_CHAT_CMD_RE = re.compile(
     re.I,
 )
 
+_REPLY_CONTEXT_RE = re.compile(
+    r'^\[Replying to .*?:\s*"(.*?)"\]\s*\r?\n(.*)$',
+    re.I | re.S,
+)
+_FOLLOWUP_IGNORE_RE = re.compile(
+    r"^(?:hi|hello|hey|thanks|thank you|ok|okay|cool|nice|great)[!. ]*$",
+    re.I,
+)
+_FOLLOWUP_PREFIX_RE = re.compile(r"^(?:and|what about|how about|in|for|at|there|same)\s+", re.I)
 
-def needs_web_search(query: str) -> bool:
+
+def _current_turn_text(query: str) -> tuple[str, str]:
+    text = (query or "").strip()
+    match = _REPLY_CONTEXT_RE.match(text)
+    if match:
+        return match.group(2).strip(), match.group(1).strip()
+    return text, ""
+
+
+def _recent_research_seed(history: list | None) -> str:
+    for turn in reversed((history or [])[-12:]):
+        if not isinstance(turn, dict) or turn.get("role") != "user":
+            continue
+        content = turn.get("content")
+        if isinstance(content, str) and _WEB_INTENT_RE.search(content):
+            return content.strip()
+    return ""
+
+
+def _assistant_requested_detail(history: list | None) -> bool:
+    for turn in reversed((history or [])[-6:]):
+        if not isinstance(turn, dict) or turn.get("role") != "assistant":
+            continue
+        content = str(turn.get("content") or "")
+        return bool(
+            "?" in content
+            and re.search(
+                r"\b(?:which|what|where|specify|city|country|location|region|please\s+share)\b",
+                content,
+                re.I,
+            )
+        )
+    return False
+
+
+def _reply_requested_detail(reply_context: str) -> bool:
+    return bool(
+        reply_context
+        and "?" in reply_context
+        and re.search(
+            r"\b(?:which|what|where|specify|city|country|location|region|please\s+share)\b",
+            reply_context,
+            re.I,
+        )
+    )
+
+
+def _is_contextual_followup(text: str) -> bool:
+    if _FOLLOWUP_PREFIX_RE.match(text):
+        return True
+    return len(text.split()) <= 2 and not _WEB_INTENT_RE.search(text)
+
+
+def needs_web_search(query: str, history: list | None = None) -> bool:
     """Return True if the query asks for live facts, current prices, news, weather, or recent info."""
-    q = (query or "").strip()
+    q, reply_context = _current_turn_text(query)
     if len(q) < 3 or _INTERNAL_CHAT_CMD_RE.search(q):
         return False
-    return bool(_WEB_INTENT_RE.search(q))
+    direct_intent = bool(_WEB_INTENT_RE.search(q))
+    is_followup = _is_contextual_followup(q)
+    if direct_intent and not is_followup:
+        return True
+    if _FOLLOWUP_IGNORE_RE.fullmatch(q):
+        return False
+    if not is_followup:
+        return False
+    has_context = _reply_requested_detail(reply_context) or _assistant_requested_detail(history)
+    if not has_context:
+        return False
+    return bool(_recent_research_seed(history) or _WEB_INTENT_RE.search(reply_context))
+
+
+def contextual_search_query(query: str, history: list | None = None) -> str:
+    """Resolve brief replies such as a city name against the most recent user research request."""
+    current, reply_context = _current_turn_text(query)
+    if not current:
+        return clean_search_query(query)
+    is_followup = _is_contextual_followup(current)
+    if _WEB_INTENT_RE.search(current) and not is_followup:
+        return clean_search_query(current)[:180]
+
+    seed = ""
+    if is_followup and not _FOLLOWUP_IGNORE_RE.fullmatch(current):
+        has_context = _reply_requested_detail(reply_context) or _assistant_requested_detail(history)
+        if has_context:
+            seed = _recent_research_seed(history)
+            if not seed and reply_context and _WEB_INTENT_RE.search(reply_context):
+                seed = reply_context
+    if seed:
+        followup = _FOLLOWUP_PREFIX_RE.sub("", current).strip()
+        combined = f"{clean_search_query(seed)} {clean_search_query(followup)}".strip()
+        return re.sub(r"\s+", " ", combined)[:180]
+    return clean_search_query(current)[:180]
 
 
 def clean_search_query(raw_query: str) -> str:
