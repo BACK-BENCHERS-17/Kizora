@@ -53,7 +53,7 @@ from services.market_analytics import (
     is_market_quote_request,
     needs_market_analysis,
 )
-from services.tg_ui import pe, upgrade_emojis_to_premium
+from services.tg_ui import pe, sanitize_rich_html, upgrade_emojis_to_premium
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -790,6 +790,45 @@ _INLINE_NUMBERED_ITEM_RE = re.compile(r"(?<!\S)(\d{1,2})[.)]\s+")
 _CUSTOM_EMOJI_TAG_RE = re.compile(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", re.I | re.S)
 
 
+def _format_markdown_table_reply(text: str) -> str:
+    if not re.search(r"(?m)^\s*\|[^|\n]*\|.*\n\s*\|[\s:\-|]+\|\s*$", text):
+        return ""
+    sanitized = sanitize_rich_html(text)
+    sanitized = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", sanitized)
+    blocks = []
+    for raw_line in sanitized.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"<(?:h[1-6]|ul|ol|table|blockquote|details|pre)\b", line, re.I):
+            blocks.append(line)
+            continue
+
+        preserved_tags = []
+
+        def preserve_inline_tag(match):
+            token = f"RICH_TAG_{len(preserved_tags)}_TOKEN"
+            preserved_tags.append((token, match.group(0)))
+            return token
+
+        line = _CUSTOM_EMOJI_TAG_RE.sub(preserve_inline_tag, line)
+        line = re.sub(r"</?(?:b|i|u|s|code)\b[^>]*>", preserve_inline_tag, line, flags=re.I)
+        safe_line = html_lib.escape(line, quote=False)
+        safe_line = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", safe_line)
+        for token, inline_tag in preserved_tags:
+            safe_line = safe_line.replace(token, inline_tag)
+
+        if re.search(r"\b(?:gram|toncoin|ton)\b.*\b(?:snapshot|spot|price)\b", line, re.I):
+            blocks.append(f"<h3>{pe('ton', '🪙')} {safe_line}</h3>")
+            continue
+        label = re.match(r"^([^:<>\n]{1,48}):\s*(.*)$", safe_line)
+        if label:
+            blocks.append(f"<p><b>{label.group(1)}:</b> {label.group(2)}</p>")
+        else:
+            blocks.append(f"<p>{safe_line}</p>")
+    return "".join(blocks)
+
+
 def _format_market_summary_text(text: str) -> str:
     if re.search(r"<(?:table|blockquote|pre|details)\b", text, re.I):
         return ""
@@ -849,6 +888,9 @@ def _format_market_summary_text(text: str) -> str:
 def _ensure_rich_structure(text: str) -> str:
     """Turn plain model prose into readable Rich HTML without rewriting existing blocks."""
     content = (text or "").strip()
+    markdown_table_reply = _format_markdown_table_reply(content)
+    if markdown_table_reply:
+        return markdown_table_reply
     market_summary = _format_market_summary_text(content)
     if market_summary:
         return market_summary

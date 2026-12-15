@@ -1360,6 +1360,11 @@ def test_markdown_market_table_and_analysis_lines_render_as_rich_html():
     assert "<p><b>Trend:</b> Strong Bearish</p>" in rich
     assert "<ul>" in rich and "<li>" in rich
     assert "<i>every</i>" in rich
+    import bot as bot_mod
+
+    caption = bot_mod._telegram_media_caption(rich)
+    assert "|---|---|" not in caption
+    assert "Price sits below" in caption and "Strong Bearish" in caption
 
 
 def test_plain_market_summary_becomes_a_rich_ton_snapshot():
