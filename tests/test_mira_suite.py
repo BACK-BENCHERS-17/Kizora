@@ -1357,6 +1357,12 @@ def test_plain_market_summary_becomes_a_rich_ton_snapshot():
     assert "<th>Period</th>" in rich and "<th>Value</th>" in rich
     assert "$0.736792" in rich and "67.78" in rich
     assert "- USD:" not in rich and "It appears that you have provided data" not in rich
+    import bot as bot_mod
+    from services.tg_ui import AI_EMOJIS
+
+    caption = bot_mod._telegram_media_caption(rich)
+    assert f'<tg-emoji emoji-id="{AI_EMOJIS["ton"][0]}">🪙</tg-emoji>' in caption
+    assert "<b>" in caption and "Current" in caption and "$0.736792" in caption
 
 
 def test_ton_market_theme_uses_verified_premium_coin_emoji():
@@ -2401,6 +2407,15 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
             user_query='[Replying to Kizora: "create a new topic for TON"]\ncomplete source',
         )
         assert res_quoted_request.get("kept_off_topic") is True
+        res_indirect_request = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "TON Lab", "tag": "Crypto"},
+            uid=8801,
+            chat_id=-1008801,
+            message_thread_id=1,
+            user_query="I wonder if you can create a new topic for TON.",
+        )
+        assert res_indirect_request.get("kept_off_topic") is True
         res_negated = _execute_tool(
             "manage_topic",
             {"action": "create", "name": "Unwanted", "tag": ""},
