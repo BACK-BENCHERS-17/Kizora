@@ -1885,7 +1885,7 @@ def test_native_tool_interim_text_is_not_fed_back_as_answer_content():
         )]),
         patch("services.ai_router.call_llm_message", side_effect=fake_llm),
     ):
-        run_agent_turn("gold rate", uid=94012, private_mode_override=True)
+        run_agent_turn("latest gold market news", uid=94012, private_mode_override=True)
 
     assert "SECRET_INTERIM_DRAFT" not in str(calls[1])
 
@@ -2052,6 +2052,7 @@ def test_thinking_in_place_edit_and_market_technicals():
     from services.market_analytics import (
         compute_technical_indicators,
         format_grounded_market_block,
+        is_market_quote_request,
         needs_market_analysis,
         render_technical_chart_png,
         wants_chart_image,
@@ -2060,6 +2061,11 @@ def test_thinking_in_place_edit_and_market_technicals():
 
     assert should_show_thinking("give analytic chart") is True
     assert should_show_thinking("technical read on GRAM TON") is True
+    assert is_market_quote_request("i want gram rate") is True
+    assert is_market_quote_request("ton") is True
+    assert is_market_quote_request("technical chart for ton") is False
+    assert is_market_quote_request("latest TON news") is False
+    assert is_market_quote_request("explain TON price") is False
     assert needs_market_analysis("give analytic chart", history=[{"role": "assistant", "content": "TON (GRAM) is at $0.77"}]) is True
     assert wants_chart_image("give analytic chart") is True
 
@@ -2424,7 +2430,7 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
                 "guest_query_id": "gq_test_123",
                 "from": {"id": 8867, "is_bot": False, "first_name": "KHUSHI", "username": "xorib"},
                 "chat": {"id": -100777, "type": "supergroup"},
-                "text": "@KizoraAi explain TON price",
+                "text": "@KizoraAi explain Telegram topics",
             },
         })
     assert r_guest.status_code == 200

@@ -2,6 +2,7 @@
 
 import json
 import html as html_lib
+import math
 import random
 import re
 import socket
@@ -49,6 +50,7 @@ from services.pdf_service import (
 from services.market_analytics import (
     analyze_market_asset,
     format_grounded_market_block,
+    is_market_quote_request,
     needs_market_analysis,
 )
 from services.tg_ui import upgrade_emojis_to_premium
@@ -649,6 +651,26 @@ _CURRENCY_AMOUNT_RE = re.compile(
     r"(?i)(₹|INR|Rs\.?|US\$|USD|€|EUR|£|GBP)\s*([\d,]+(?:\.\d+)?)"
     r"|([\d,]+(?:\.\d+)?)\s*(INR|USD|EUR|GBP)\b"
 )
+_RESEARCH_GREETING_RE = re.compile(
+    r"\b(?:welcome to (?:our|this) conversation|your trusted assistant|"
+    r"how can i help you today|available skills)\b",
+    re.I,
+)
+
+
+def _grounded_research_fallback(evidence: str) -> str:
+    snippets = []
+    for match in re.finditer(r"(?im)^\s*Snippet:\s*(.+?)\s*$", evidence or ""):
+        snippet = match.group(1).strip()
+        if snippet and snippet not in snippets:
+            snippets.append(snippet)
+    if not snippets:
+        return (
+            "<h3>🔎 Research results</h3>"
+            "<p>The verified sources did not provide a usable excerpt, so I won't invent a summary.</p>"
+        )
+    items = "".join(f"<li>{html_lib.escape(snippet[:500])}</li>" for snippet in snippets[:3])
+    return f"<h3>🔎 Research findings</h3><ul>{items}</ul>"
 
 
 def _currency_amounts(text: str) -> set[tuple[str, str]]:
@@ -699,6 +721,8 @@ def _normalize_research_answer(text: str, username: str, evidence: str) -> str:
         if not paragraph:
             continue
         plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", paragraph))
+        if _RESEARCH_GREETING_RE.search(plain):
+            continue
         normalized = re.sub(r"\W+", " ", plain, flags=re.UNICODE).casefold().strip()
         if not normalized:
             continue
@@ -726,7 +750,7 @@ def _normalize_research_answer(text: str, username: str, evidence: str) -> str:
 
     answer = _sanitize_model_output(answer)
     if not answer:
-        answer = "<p>The sources didn't provide enough detail for a reliable summary.</p>"
+        answer = _grounded_research_fallback(evidence)
     if not re.search(r"<h[1-6]\b", answer, re.I):
         answer = f"<h3>🔎 Live research</h3>{answer}"
     if not re.search(r"<(?:p|ul|ol|table|blockquote|details)\b", answer, re.I):
@@ -1039,6 +1063,59 @@ def _canonical_source_url(url: str) -> str:
     return urllib.parse.urlunsplit(
         (parsed.scheme.lower(), netloc, parsed.path or "/", parsed.query, parsed.fragment)
     )
+
+
+def _format_market_quote_response(analysis: dict) -> str:
+    def amount(value, currency_symbol: str) -> str:
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            return ""
+        precision = 2 if abs(value) >= 1 or currency_symbol == "₹" else 6
+        formatted = f"{value:,.{precision}f}"
+        if precision > 2:
+            formatted = formatted.rstrip("0").rstrip(".")
+        return f"{currency_symbol}{formatted}"
+
+    name = html_lib.escape(str(analysis.get("name") or analysis.get("symbol") or "Asset"))
+    symbol = html_lib.escape(str(analysis.get("symbol") or "").upper())
+    title = (
+        f"{name} live rate"
+        if not symbol or re.search(rf"\b{re.escape(symbol)}\b", name, re.I)
+        else f"{name} · {symbol} live rate"
+    )
+    prices = []
+    price_usd = amount(analysis.get("price_usd"), "$")
+    price_inr = amount(analysis.get("price_inr"), "₹")
+    if price_usd:
+        prices.append(f"<b>USD:</b> {price_usd}")
+    if price_inr:
+        prices.append(f"<b>INR:</b> {price_inr}")
+    if not prices:
+        native_currency = str(analysis.get("currency") or "").upper()
+        native_symbol = "₹" if native_currency == "INR" else native_currency + " "
+        native_price = amount(analysis.get("price_native"), native_symbol)
+        if native_price:
+            prices.append(f"<b>{html_lib.escape(native_currency or 'Price')}:</b> {native_price}")
+
+    change = analysis.get("change_24h_pct")
+    if isinstance(change, (int, float)) and math.isfinite(change):
+        prices.append(f"<b>24h:</b> {change:+.2f}%")
+    as_of = html_lib.escape(str(analysis.get("as_of_utc") or ""))
+    body = f"<h3>🪙 {title}</h3><p>{'<br>'.join(prices)}</p>"
+    if as_of:
+        body += f"<p><i>As of {as_of}</i></p>"
+
+    sources = []
+    for source in (analysis.get("sources") or [])[:4]:
+        if not isinstance(source, dict):
+            continue
+        url = _canonical_source_url(source.get("url") or "")
+        if not url:
+            continue
+        label = html_lib.escape(str(source.get("name") or "Market data"))
+        sources.append(f'<li><a href="{html_lib.escape(url, quote=True)}">{label}</a></li>')
+    if sources:
+        body += f"<details><summary>Verified sources</summary><ul>{''.join(sources)}</ul></details>"
+    return body
 
 
 def _filter_unverified_research_links(text: str, verified_urls: set[str]) -> str:
@@ -2568,10 +2645,13 @@ def run_agent_turn(
     is_owner_speaker = bool(actual_speaker_uid == int(uid or 0))
     priv = is_private_mode(actual_speaker_uid) if private_mode_override is None else bool(private_mode_override)
     history_allowed = not priv
+    want_mkt = bool(enable_tools and not image_data and needs_market_analysis(query, history=history))
+    market_quote_requested = bool(want_mkt and is_market_quote_request(query))
     research_requested = bool(
         enable_tools
         and not image_data
         and not screenshot_requested
+        and not market_quote_requested
         and needs_web_search(query, history=history)
     )
     research_search_query = contextual_search_query(query, history=history)
@@ -2887,7 +2967,6 @@ def run_agent_turn(
                 + json.dumps(website_inspections, ensure_ascii=False)[:3200]
             )
 
-    want_mkt = bool(enable_tools and not image_data and needs_market_analysis(query, history=history))
     want_web = bool(
         research_requested
         and not screenshot_requested
@@ -2935,10 +3014,12 @@ def run_agent_turn(
     elif want_web:
         _emit_status(f"Web search: {query[:44]}...")
 
+    market_result = None
     if mkt_fut:
         try:
             m_res = mkt_fut.result(timeout=9)
             if m_res and m_res.get("ok"):
+                market_result = m_res
                 tools_used.append("market_analysis")
                 cb = m_res.pop("_chart_bytes", None)
                 if cb:
@@ -3156,6 +3237,23 @@ def run_agent_turn(
         if feature_gap:
             result["feature_gap"] = feature_gap
         return result
+
+    if market_quote_requested:
+        has_verified_price = bool(
+            market_result
+            and any(
+                isinstance(market_result.get(key), (int, float))
+                and math.isfinite(market_result[key])
+                for key in ("price_usd", "price_inr", "price_native")
+            )
+        )
+        if not has_verified_price:
+            return _finish_response(
+                "<h3>🪙 Live rate unavailable</h3>"
+                "<p>I couldn't verify a current price from the market sources, so I won't guess. Please try again shortly.</p>",
+                "Kizora Pro",
+            )
+        return _finish_response(_format_market_quote_response(market_result), "Kizora Pro")
 
     if screenshot_requested:
         if not screenshot_target:

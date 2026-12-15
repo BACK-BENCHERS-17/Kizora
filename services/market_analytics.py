@@ -91,6 +91,13 @@ _CHART_WANT_RE = re.compile(
     r"\b(chart|graph|candlestick|plot|visual|diagram|analytic\s*chart|technical\s*chart)\b",
     re.I,
 )
+_QUOTE_REQUEST_RE = re.compile(r"\b(?:price|rate|rates|quote|value|worth|kitna|bhav)\b", re.I)
+_NON_QUOTE_MARKET_RE = re.compile(
+    r"\b(?:technical|analysis|chart|graph|support|resistance|pivot|rsi|macd|adx|bollinger|"
+    r"news|updates?|release|announcement|explain|analy[sz]e|compare|why|"
+    r"which\s+(?:city|location)|what\s+(?:city|location))\b",
+    re.I,
+)
 
 _STOP_WORDS = {
     "give", "me", "the", "a", "an", "for", "on", "of", "in", "to", "with", "about",
@@ -113,6 +120,19 @@ def needs_market_analysis(query: str, history: list | None = None) -> bool:
         recent_txt = " ".join(str(m.get("content", "")) for m in history[-4:])
         return bool(_MARKET_QUERY_RE.search(recent_txt))
     return False
+
+
+def is_market_quote_request(query: str) -> bool:
+    """Identify short, direct asset-price questions suitable for deterministic quote replies."""
+    tokens = re.findall(r"[A-Za-z0-9^.=]+", (query or "").lower())
+    asset_tokens = set(_CRYPTO_ALIASES) | set(_EQUITY_ALIASES)
+    if not any(token in asset_tokens for token in tokens) or _NON_QUOTE_MARKET_RE.search(query or ""):
+        return False
+    if _QUOTE_REQUEST_RE.search(query or ""):
+        return True
+
+    substantive = [token for token in tokens if token not in _STOP_WORDS]
+    return len(substantive) == 1 and substantive[0] in asset_tokens
 
 
 def wants_chart_image(query: str) -> bool:

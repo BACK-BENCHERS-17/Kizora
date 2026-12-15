@@ -48,6 +48,10 @@ _FILLER_PREFIX_RE = re.compile(
     r"(?:sea+rch|serch|seach|find|check|tell\s+me|batao|mujhe\s+batao|dhoondho|khojo|look\s+up|what\s+is|who\s+is|info\s+on)?\s*",
     re.I,
 )
+_FIRST_PERSON_REQUEST_RE = re.compile(
+    r"^(?:i\s+(?:want|need)|i['’]d\s+like|please\s+give\s+me|give\s+me)\s+",
+    re.I,
+)
 
 
 _INTERNAL_CHAT_CMD_RE = re.compile(
@@ -163,6 +167,7 @@ def contextual_search_query(query: str, history: list | None = None) -> str:
 def clean_search_query(raw_query: str) -> str:
     """Strip conversational filler to extract high-precision search keywords."""
     s = (raw_query or "").strip()
+    s = _FIRST_PERSON_REQUEST_RE.sub("", s).strip()
     s = _FILLER_PREFIX_RE.sub("", s).strip()
     s = re.sub(r"[?!.,;]+$", "", s).strip()
     return s if len(s) >= 2 else raw_query.strip()
