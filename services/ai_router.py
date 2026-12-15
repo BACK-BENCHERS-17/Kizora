@@ -53,7 +53,7 @@ from services.market_analytics import (
     is_market_quote_request,
     needs_market_analysis,
 )
-from services.tg_ui import upgrade_emojis_to_premium
+from services.tg_ui import pe, upgrade_emojis_to_premium
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -193,7 +193,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Never mention or lecture about privacy/Private Mode unless the user explicitly asks about privacy or Private Mode.
 - Topic & Off-topic Discipline (CRITICAL):
   * In Private Chats with Topics enabled ("Off-topic message"), keep normal questions, web searches, charts, profile checks, images, downloads, and follow-ups inside the CURRENT thread — NEVER create a topic automatically.
-  * ONLY create a topic when the user explicitly asks to create/start/open one. Do not treat a new question, project, or subject as permission to create a topic.
+  * ONLY create a topic when the user's current, unquoted message explicitly asks to create/start/open one. Do not treat replies, quoted text, a new question, project, or subject as permission to create a topic.
 - Clean visual polish:
   * Use crisp, natural prose and Telegram Rich HTML. Put distinct thoughts in separate <p> blocks and choices/items in proper lists, never inline numbered menus. When using an emoji, use only a verified <tg-emoji emoji-id="...">fallback</tg-emoji> tag from the existing catalog; never invent emoji IDs or emit raw emoji glyphs. Keep decoration restrained.
 - Compound-task execution: Break multi-part requests into requested deliverables, batch independent read-only searches and inspections in one tool-call batch, and sequence state-changing actions. Never invent an unavailable integration or claim that an action ran without its tool result.
@@ -790,9 +790,68 @@ _INLINE_NUMBERED_ITEM_RE = re.compile(r"(?<!\S)(\d{1,2})[.)]\s+")
 _CUSTOM_EMOJI_TAG_RE = re.compile(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", re.I | re.S)
 
 
+def _format_market_summary_text(text: str) -> str:
+    if re.search(r"<(?:table|blockquote|pre|details)\b", text, re.I):
+        return ""
+    normalized_text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    lines = normalized_text.splitlines()
+    period = ""
+    rows = []
+    notes = []
+    headings = (
+        (re.compile(r"^current\s+price\s*:?\s*(.*)$", re.I), "Current"),
+        (re.compile(r"^(?:24[- ]hour|24h)\s+price\s+change\s*:?\s*(.*)$", re.I), "24-hour"),
+        (re.compile(r"^(?:7[- ]day|weekly)\s+price\s+change\s*:?\s*(.*)$", re.I), "7-day"),
+    )
+    boilerplate = re.compile(
+        r"^(?:it appears that you have provided data\b|here['’]s a summary of the data\b)",
+        re.I,
+    )
+    for raw_line in lines:
+        line = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_line)).strip()
+        if not line:
+            continue
+        heading = next(((match, label) for regex, label in headings if (match := regex.match(line))), None)
+        if heading:
+            period = heading[1]
+            trailing = heading[0].group(1).strip()
+            if trailing:
+                rows.append((period, "Price", trailing))
+            continue
+        line = re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line)
+        metric = re.match(r"^([^:<>\n]{1,48}):\s*(.+)$", line)
+        if period and metric:
+            rows.append((period, metric.group(1).strip(), metric.group(2).strip()))
+        elif not boilerplate.search(line):
+            notes.append(line)
+    if len(rows) < 2:
+        return ""
+
+    asset_title = "GRAM/TON Market Snapshot" if re.search(r"\b(?:gram|toncoin|ton)\b", text, re.I) else "Market Snapshot"
+    icon = pe("ton", "🪙") if "GRAM/TON" in asset_title else pe("chart_up", "📈")
+    intro = "".join(f"<p>{html_lib.escape(note)}</p>" for note in notes[:2])
+    table_rows = "".join(
+        "<tr>"
+        f"<td>{html_lib.escape(str(row_period))}</td>"
+        f"<td>{html_lib.escape(str(label))}</td>"
+        f"<td>{html_lib.escape(str(value))}</td>"
+        "</tr>"
+        for row_period, label, value in rows
+    )
+    return (
+        f"<h3>{icon} {asset_title}</h3>"
+        f"{intro}"
+        "<table bordered striped><tr><th>Period</th><th>Metric</th><th>Value</th></tr>"
+        f"{table_rows}</table>"
+    )
+
+
 def _ensure_rich_structure(text: str) -> str:
     """Turn plain model prose into readable Rich HTML without rewriting existing blocks."""
     content = (text or "").strip()
+    market_summary = _format_market_summary_text(content)
+    if market_summary:
+        return market_summary
     if not content or _RICH_BLOCK_TAG_RE.search(content):
         return content
 
@@ -1745,8 +1804,10 @@ def _feature_gap_from_tool_result(tool_name: str, tool_result: dict) -> dict | N
 
 
 _TOPIC_EXPLICIT_ASK_RE = re.compile(
-    r"\b(?:create|start|make|open|add|banao|bana|shuru)\s+(?:(?:a|an|ek)\s+)?(?:new\s+|naya\s+)?(?:topic|thread|workspace|tab)\b|"
-    r"\b(?:topic|thread)\s+(?:banao|create|start|kholo|open)\b",
+    r"^\s*(?:please\s+)?(?:(?:can|could|would)\s+you\s+|i\s+(?:want|need)\s+to\s+|i['’]d\s+like\s+(?:you\s+to\s+)?)?"
+    r"(?:create|start|make|open|add|banao|bana|shuru)\s+(?:(?:a|an|ek)\s+)?(?:new\s+|naya\s+)?(?:topic|thread|workspace|tab)\b|"
+    r"^\s*(?:please\s+)?(?:(?:a|an|ek|new|naya)\s+)?(?:topic|thread)\s+(?:banao|create|start|kholo|open)\b|"
+    r"^\s*i\s+(?:want|need)\s+(?:(?:a|an|ek|new|naya)\s+)?(?:topic|thread|workspace|tab)\b",
     re.I,
 )
 _TOPIC_NEGATED_ASK_RE = re.compile(
@@ -1755,6 +1816,19 @@ _TOPIC_NEGATED_ASK_RE = re.compile(
     r"\b(?:topic|thread)\b.{0,80}\b(?:not|nahi|nahin|mat)\b",
     re.I | re.S,
 )
+
+
+def _explicit_topic_creation_requested(user_query: str) -> bool:
+    direct_text = str(user_query or "").strip()
+    direct_text = re.sub(r"(?is)^\s*\[Replying to [^\n]*\]\s*", "", direct_text, count=1)
+    direct_text = re.sub(r"(?m)^\s*>\s?.*$", "", direct_text).strip()
+    return bool(
+        direct_text
+        and _TOPIC_EXPLICIT_ASK_RE.search(direct_text)
+        and not _TOPIC_NEGATED_ASK_RE.search(direct_text)
+    )
+
+
 _THIRD_PARTY_ASK_RE = re.compile(
     r"\b(?:samne\s*wal[aei]|saamne\s*wal[aei]|other\s+(?:person|user|guy|girl|channel)|"
     r"us[ek]a?|us[ek]i|usk[eo]|un[ek][aei]|is[ek]a?|is[ek]i|"
@@ -2207,12 +2281,7 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             icon_key = str(args.get("icon_key") or "").strip()
             if action == "rename" and message_thread_id:
                 return edit_topic(chat_id or uid, int(message_thread_id), name=name, icon_key=icon_key, tag=tag)
-            q_chk = (user_query or "").strip()
-            if (
-                not q_chk
-                or not _TOPIC_EXPLICIT_ASK_RE.search(q_chk)
-                or _TOPIC_NEGATED_ASK_RE.search(q_chk)
-            ):
+            if not _explicit_topic_creation_requested(user_query):
                 return {
                     "ok": False,
                     "kept_off_topic": True,

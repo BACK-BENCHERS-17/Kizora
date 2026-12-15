@@ -70,7 +70,7 @@ from services.tg_ui import (
     buttons_from_tool_specs, edit_inline_rich, edit_rich, enrich_rich_with_emojis, extract_custom_emoji_ids,
     feedback_markup, inspect_custom_emojis, pe, pick_question_theme,
     premium_emojis_enabled, react_message, rows_markup, send_ephemeral_rich, send_rich, send_typing,
-    send_widget, set_premium_emojis_enabled, should_show_thinking, strip_tg_emoji, to_classic_html,
+    send_widget, set_premium_emojis_enabled, should_show_thinking, to_classic_html,
 )
 from services.wallet_service import (
     STAR_PRODUCTS, fulfill_star_payment, get_wallet_summary,
@@ -2702,11 +2702,11 @@ def _resolve_business_owner(conn_id: str) -> dict:
 
 
 def _telegram_media_caption(rich_html: str) -> str:
-    caption = strip_tg_emoji(to_classic_html(rich_html or "")).strip()
-    if len(caption) <= 1024:
+    caption = to_classic_html(rich_html or "").strip()
+    plain_caption = html_lib.unescape(re.sub(r"<[^>]+>", "", caption)).strip()
+    if len(plain_caption) <= 1024:
         return caption
-    plain = html_lib.unescape(re.sub(r"<[^>]+>", "", caption))
-    short = plain[:950].rsplit(" ", 1)[0].strip()
+    short = plain_caption[:950].rsplit(" ", 1)[0].strip()
     return f"<b>{html_lib.escape(short)}…</b>"
 
 

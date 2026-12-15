@@ -2089,11 +2089,10 @@ def test_thinking_in_place_edit_and_market_technicals():
         format_grounded_market_block,
         is_market_quote_request,
         needs_market_analysis,
-        pick_question_theme,
         render_technical_chart_png,
         wants_chart_image,
     )
-    from services.tg_ui import AnimatedThinkingCard, should_show_thinking
+    from services.tg_ui import AnimatedThinkingCard, pick_question_theme, should_show_thinking
 
     assert should_show_thinking("give analytic chart") is True
     assert should_show_thinking("technical read on GRAM TON") is True
