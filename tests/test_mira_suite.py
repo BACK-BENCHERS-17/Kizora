@@ -1608,6 +1608,22 @@ def test_botnews_research_uses_telegram_posts_and_only_verified_source_links():
     assert "https://core.telegram.org/bots/api#recent-changes" in result["response"]
 
 
+def test_greeting_does_not_inherit_older_research_or_portfolio_intents():
+    from services.ai_router import _is_portfolio_build_request, _is_telegram_news_request
+
+    history = [
+        {"role": "user", "content": "Build a portfolio website for me"},
+        {"role": "assistant", "content": "What profile and project details should I include?"},
+        {"role": "user", "content": "See latest Telegram bot news"},
+        {"role": "assistant", "content": "Which Telegram bot or channel should I check?"},
+    ]
+
+    assert _is_portfolio_build_request("hi", history) is False
+    assert _is_telegram_news_request("hi", history) is False
+    assert _is_portfolio_build_request("Build my portfolio", history) is True
+    assert _is_telegram_news_request("Telegram botnews latest updates", history) is True
+
+
 def test_telegram_latest_request_does_not_invent_updates_when_sources_fail():
     from services.ai_router import run_agent_turn
 
