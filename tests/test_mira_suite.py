@@ -800,7 +800,7 @@ def test_explicit_button_requests_get_working_actions():
     assert result["effect"] == ""
 
 
-def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
+def test_consistent_thinking_mention_gating_pdf_and_web_search_skill():
     from types import SimpleNamespace
     from services.tg_ui import should_show_thinking
     from services.web_search_skill import clean_search_query, needs_web_search
@@ -810,7 +810,9 @@ def test_selective_thinking_mention_gating_pdf_and_web_search_skill():
 
     # Live thinking enabled for every non-command chat message across PM, Business PM & Groups
     assert should_show_thinking("/start") is False
-    assert should_show_thinking("hi") is False
+    assert should_show_thinking("hi") is True
+    assert should_show_thinking("ok") is True
+    assert should_show_thinking("  ") is False
     assert should_show_thinking("how many pms in mine acc") is True
     assert should_show_thinking("search gold rate in india today") is True
     assert should_show_thinking("create a table of my site example.com") is True
@@ -1889,10 +1891,52 @@ def test_thinking_in_place_edit_and_market_technicals():
     assert "VERIFIED LIVE MARKET DATA" in shrunk_live[0]["content"]
 
 
+def test_image_generation_uses_thinking_card_in_active_topic():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import bot as bot_mod
+
+    msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=9202),
+        chat=SimpleNamespace(id=-1009202),
+        text="/img a blue mountain",
+        message_id=41,
+        message_thread_id=73,
+    )
+    card = MagicMock()
+    card_type = MagicMock(return_value=card)
+    with (
+        patch.object(bot_mod, "AnimatedThinkingCard", card_type),
+        patch.object(bot_mod, "sync_check_img_limit", return_value=True),
+        patch.object(
+            bot_mod,
+            "api_image",
+            return_value={"status": "success", "bytes": b"image", "filename": "mountain.webp"},
+        ),
+        patch.object(bot_mod, "sync_set_last_msg"),
+        patch.object(bot_mod, "_telegram_media_caption", side_effect=lambda text: text),
+        patch.object(bot_mod.bot, "send_photo") as send_photo,
+    ):
+        bot_mod.cmd_img(msg)
+
+    card_type.assert_called_once_with(
+        bot_mod.bot,
+        msg.chat.id,
+        reply_to=msg.message_id,
+        message_thread_id=msg.message_thread_id,
+        icon_key="art",
+    )
+    card.start.assert_called_once_with("Creating your image...", icon_key="art")
+    card.stream_finish.assert_called_once_with(
+        "<b>Image generated.</b> See the attachment below."
+    )
+    assert send_photo.call_args.kwargs["message_thread_id"] == msg.message_thread_id
+
+
 def test_off_topic_discipline_premium_emojis_and_guest_calls():
     from types import SimpleNamespace
     from services.ai_router import _execute_tool
-    from services.tg_ui import buttons_from_tool_specs, create_topic, upgrade_emojis_to_premium
+    from services.tg_ui import AI_EMOJIS, buttons_from_tool_specs, create_topic, upgrade_emojis_to_premium
     import bot as bot_mod
 
     # 1. Unrequested topic creation is blocked so ordinary questions stay cleanly in Off-topic
@@ -1923,6 +1967,24 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
             user_query="",
         )
         assert res_missing_context.get("kept_off_topic") is True
+        res_reported_issue = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "All Chat", "tag": ""},
+            uid=8801,
+            chat_id=-1008801,
+            message_thread_id=1,
+            user_query="When I chat in All, it immediately creates a new topic.",
+        )
+        assert res_reported_issue.get("kept_off_topic") is True
+        res_negated = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "Unwanted", "tag": ""},
+            uid=8801,
+            chat_id=-1008801,
+            message_thread_id=1,
+            user_query="Please don't create a new topic.",
+        )
+        assert res_negated.get("kept_off_topic") is True
         assert mock_create.call_count == 0
 
     # Explicit request still creates topic with verified Topics sticker ID
@@ -1995,9 +2057,43 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
     from services.web_search_skill import inspect_telegram_profile
     eph_calls = []
     with patch("services.tg_ui._api_call", side_effect=lambda m, p: eph_calls.append((m, dict(p))) or {"ok": True, "result": {"message_id": 1}}):
-        send_ephemeral_rich(None, "cbq_grp_99", "<h3>💎 Private Wallet</h3>", chat_id=-100777)
+        send_ephemeral_rich(
+            None,
+            "cbq_grp_99",
+            "<h3>💎 Private Wallet</h3>",
+            chat_id=-100777,
+            message_thread_id=42,
+            reply_to=55,
+        )
     assert eph_calls[0][0] == "sendRichMessage"
     assert eph_calls[0][1]["ephemeral_message_parameters"]["callback_query_id"] == "cbq_grp_99"
+    assert eph_calls[0][1]["message_thread_id"] == 42
+    assert eph_calls[0][1]["reply_parameters"]["message_id"] == 55
+
+    plans_html = bot_mod._build_plans_text("pro")
+    assert "🧠" not in plans_html
+    assert "50 XTR" in plans_html and "150 XTR" in plans_html
+    expected_plan_icons = ["sparkle", "crown", "trophy", "coin"]
+    with patch("services.tg_ui.premium_emojis_enabled", return_value=True):
+        plan_rows = bot_mod._stars_store_markup()["inline_keyboard"]
+    assert [
+        row[0]["icon_custom_emoji_id"] for row in plan_rows[:-1]
+    ] == [AI_EMOJIS[key][0] for key in expected_plan_icons]
+
+    api_calls = []
+    with (
+        patch.object(bot_mod, "_use_direct_in_process", return_value=False),
+        patch.object(bot_mod, "sync_get_user_persona", return_value="default"),
+        patch.object(bot_mod, "_h", return_value={}),
+        patch.object(
+            bot_mod.requests,
+            "post",
+            side_effect=lambda url, **kwargs: api_calls.append((url, kwargs))
+            or SimpleNamespace(status_code=200, json=lambda: {"status": "success"}),
+        ),
+    ):
+        bot_mod.api_chat("Continue here", 8801, chat_id=-1008801, message_thread_id=42)
+    assert api_calls[0][1]["json"]["message_thread_id"] == 42
 
     def fake_http_get(url, **kw):
         if "t.me/" in url:

@@ -825,10 +825,18 @@ def send_ephemeral_rich(
     replace: bool = False,
     receiver_user_id: int = None,
     reply_to: int = None,
+    message_thread_id: int = None,
 ):
     """Send a Bot API 10.x Ephemeral Rich Message visible only to the target user or button clicker."""
     if not callback_query_id and not (chat_id and receiver_user_id):
-        return send_rich(bot, chat_id, text, reply_to=reply_to, reply_markup=reply_markup) if chat_id else None
+        return send_rich(
+            bot,
+            chat_id,
+            text,
+            reply_to=reply_to,
+            reply_markup=reply_markup,
+            message_thread_id=message_thread_id,
+        ) if chat_id else None
     rich_html = _prepare_rich_html(text)
     eph_params: dict = {}
     if callback_query_id:
@@ -842,6 +850,8 @@ def send_ephemeral_rich(
     }
     if chat_id:
         payload["chat_id"] = int(chat_id)
+    if message_thread_id:
+        payload["message_thread_id"] = int(message_thread_id)
     if reply_to:
         payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
     mk = _serialize_markup(reply_markup)
@@ -851,7 +861,14 @@ def send_ephemeral_rich(
     if res.get("ok"):
         return _DictMsg(res.get("result", {}))
     if chat_id:
-        return send_rich(bot, chat_id, text, reply_to=reply_to, reply_markup=reply_markup)
+        return send_rich(
+            bot,
+            chat_id,
+            text,
+            reply_to=reply_to,
+            reply_markup=reply_markup,
+            message_thread_id=message_thread_id,
+        )
     return None
 
 
@@ -1362,29 +1379,10 @@ def buttons_from_tool_specs(specs: list[dict] | None, include_feedback: bool = F
     return rows_markup(rows) if rows else None
 
 
-_THINKING_TRIGGER_RE = re.compile(
-    r"(https?://|\b[a-z0-9-]+\.(?:com|net|org|io|ai|pro|dev|cc|eu\.cc|xyz|co|in|app|me|pto)\b|"
-    r"\b(?:search|sea+rch|latest|news|weather|table|compare|pdf|script|debug|generate\s+image|"
-    r"analyze|analysis|analytic|research|chart|technical|levels?|support|resistance|rsi|macd|adx|"
-    r"bollinger|pivot|ton|toncoin|gram|btc|bitcoin|eth|sol|solana|crypto|stock|nifty|sensex|"
-    r"price|rate|market|forecast|explain|audit|check)\b)",
-    re.I,
-)
-
-
 def should_show_thinking(query: str) -> bool:
-    """Keep routine chat quiet; show a compact progress card for longer or action-oriented requests."""
+    """Show consistent progress feedback for every non-command request."""
     q = (query or "").strip()
-    if not q or q.startswith("/"):
-        return False
-    return len(q.split()) >= 6 or bool(re.search(
-        r"\b(?:search|research|market|chart|technical|ohlcv|rsi|macd|price|analy[sz]e|check|find|show|send|create|generate|"
-        r"download|schedule|remind|wallet|balance|transfer|profile|telegram|pms?|dms?|"
-        r"photos?|pictures?|pics?|images?|videos?|poll|quiz|pdf|file|channel|posts?|bhej(?:o)?|karo|kro|bana(?:o)?|"
-        r"dhundho|khojo|nikaalo|dikhao|bhejo)\b",
-        q,
-        re.I,
-    ))
+    return bool(q and not q.startswith("/"))
 
 
 class AnimatedThinkingCard:

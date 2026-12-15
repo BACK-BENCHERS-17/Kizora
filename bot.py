@@ -241,7 +241,16 @@ def _use_direct_in_process() -> bool:
     return config.IS_VERCEL or "localhost" in API_BASE or "127.0.0.1" in API_BASE
 
 
-def api_chat(prompt: str, uid: int, first_name: str = "", username: str = "", history: list = None, model: str = None, chat_id: int = 0) -> dict:
+def api_chat(
+    prompt: str,
+    uid: int,
+    first_name: str = "",
+    username: str = "",
+    history: list = None,
+    model: str = None,
+    chat_id: int = 0,
+    message_thread_id: int = None,
+) -> dict:
     persona = sync_get_user_persona(uid)
     chosen_model = model or sync_get_user_model(uid) or "auto:smart"
     if not chosen_model.startswith("auto:"):
@@ -258,6 +267,7 @@ def api_chat(prompt: str, uid: int, first_name: str = "", username: str = "", hi
                 model_key=chosen_model,
                 persona=persona,
                 chat_id=chat_id or uid,
+                message_thread_id=message_thread_id,
             )
         except Exception as e:
             return {"status": "error", "message": str(e)}
@@ -274,6 +284,7 @@ def api_chat(prompt: str, uid: int, first_name: str = "", username: str = "", hi
                 "model": chosen_model,
                 "persona": persona,
                 "chat_id": chat_id or uid,
+                "message_thread_id": message_thread_id,
             },
             headers=_h(),
             timeout=60,
@@ -292,6 +303,7 @@ def api_chat(prompt: str, uid: int, first_name: str = "", username: str = "", hi
             model_key=chosen_model,
             persona=persona,
             chat_id=chat_id or uid,
+            message_thread_id=message_thread_id,
         )
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -830,12 +842,28 @@ def _capabilities_markup(uid: int) -> dict:
         plan_label = plan.replace("_", " ").title()
         plan_row = [btn(f"Active {plan_label} Plan", callback_data="kizora_stars", style="primary", emoji_key="crown")]
     else:
-        plan_row = [btn("Upgrade to Pro", callback_data="menu_sub", style="primary", emoji_key="star")]
+        plan_row = [btn("Upgrade to Pro", callback_data="menu_sub", style="primary", emoji_key="crown")]
     return rows_markup([plan_row])
 
 
 def _stars_store_markup(include_back: bool = True) -> dict:
-    rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} XTR", callback_data=f"star_buy_{pid}", style="primary" if pid == "plan_pro" else None)] for pid, prod in STAR_PRODUCTS.items()]
+    emoji_keys = {
+        "plan_basic": "sparkle",
+        "plan_pro": "crown",
+        "plan_ultra": "trophy",
+        "credits_50": "coin",
+    }
+    rows = [
+        [
+            btn(
+                f"{prod['title']} — {prod['stars']} XTR",
+                callback_data=f"star_buy_{pid}",
+                style="primary" if pid == "plan_pro" else None,
+                emoji_key=emoji_keys.get(pid),
+            )
+        ]
+        for pid, prod in STAR_PRODUCTS.items()
+    ]
     if include_back:
         rows.append([btn("◀️ Back", callback_data="menu_back")])
     return rows_markup(rows)
@@ -999,6 +1027,7 @@ def handle_callback(call):
             caption=f"{pe('sparkle')} <b>Kizora Live Hub</b>",
             reply_markup=rows_markup([[btn("🧠 AI Model", callback_data="kizora_models", style="primary"), btn("◀️ Menu", callback_data="menu_back")]]),
             fallback_rich_html=_build_welcome(uid, call.from_user.first_name or "there", lang),
+            message_thread_id=getattr(call.message, "message_thread_id", None) if call.message else None,
         )
         return
 
@@ -1254,7 +1283,15 @@ def handle_callback(call):
         ])
         mem_html = "\n".join(lines)
         if call.message and call.message.chat.type != "private":
-            send_ephemeral_rich(bot, call.id, mem_html, chat_id=call.message.chat.id, reply_markup=kb)
+            send_ephemeral_rich(
+                bot,
+                call.id,
+                mem_html,
+                chat_id=call.message.chat.id,
+                reply_markup=kb,
+                message_thread_id=getattr(call.message, "message_thread_id", None),
+                reply_to=call.message.message_id,
+            )
         else:
             edit_rich(bot, call.message.chat.id, call.message.message_id, mem_html, kb)
         return
@@ -1317,7 +1354,15 @@ def handle_callback(call):
             f"<footer>Send intent: /tonsend &lt;address&gt; &lt;amount&gt;</footer>"
         )
         if call.message and call.message.chat.type != "private":
-            send_ephemeral_rich(bot, call.id, wallet_html, chat_id=call.message.chat.id, reply_markup=kb)
+            send_ephemeral_rich(
+                bot,
+                call.id,
+                wallet_html,
+                chat_id=call.message.chat.id,
+                reply_markup=kb,
+                message_thread_id=getattr(call.message, "message_thread_id", None),
+                reply_to=call.message.message_id,
+            )
         else:
             edit_rich(bot, call.message.chat.id, call.message.message_id, wallet_html, kb)
         return
@@ -1350,12 +1395,19 @@ def handle_callback(call):
         answer()
         plan = sync_get_user(uid).get("plan", "free")
         stars_html = (
-            f"{pe('star')} <h3>Kizora Plans &amp; Stars Store</h3>\n"
-            f"<p>Current Plan: <b>{plan.upper()}</b> · Instant activation via Telegram Stars (XTR):</p>\n"
+            f"<p>Current plan: <b>{plan.upper()}</b>. Choose an upgrade below; payment uses Telegram Stars (XTR).</p>\n"
             f"{_build_plans_text(plan)}"
         )
         if call.message and call.message.chat.type != "private":
-            send_ephemeral_rich(bot, call.id, stars_html, chat_id=call.message.chat.id, reply_markup=_stars_store_markup(include_back=True))
+            send_ephemeral_rich(
+                bot,
+                call.id,
+                stars_html,
+                chat_id=call.message.chat.id,
+                reply_markup=_stars_store_markup(include_back=True),
+                message_thread_id=getattr(call.message, "message_thread_id", None),
+                reply_to=call.message.message_id,
+            )
         else:
             edit_rich(bot, call.message.chat.id, call.message.message_id, stars_html, _stars_store_markup(include_back=True))
         return
@@ -2143,7 +2195,14 @@ def cmd_start(msg):
             f"</ul>\n"
             f"<footer>Only you can see this ephemeral help message.</footer>"
         )
-        send_ephemeral_rich(bot, text=help_html, chat_id=msg.chat.id, receiver_user_id=uid, reply_to=msg.message_id)
+        send_ephemeral_rich(
+            bot,
+            text=help_html,
+            chat_id=msg.chat.id,
+            receiver_user_id=uid,
+            reply_to=msg.message_id,
+            message_thread_id=thread_id,
+        )
         return
 
     if cmd_head == "/help":
@@ -2326,7 +2385,12 @@ def cmd_search(msg):
         )
         return
     q = parts[1].strip()
-    card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
+    card = AnimatedThinkingCard(
+        bot,
+        msg.chat.id,
+        reply_to=msg.message_id,
+        message_thread_id=getattr(msg, "message_thread_id", None),
+    )
     card.start(f"Searching web for: {q[:60]}...")
     hits = web_search_free(q, max_results=6)
     res = run_agent_turn(
@@ -2479,7 +2543,12 @@ def cmd_summarize(msg):
     uid = msg.from_user.id
     parts = (msg.text or "").split()
     limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 50
-    card = AnimatedThinkingCard(bot, msg.chat.id, reply_to=msg.message_id)
+    card = AnimatedThinkingCard(
+        bot,
+        msg.chat.id,
+        reply_to=msg.message_id,
+        message_thread_id=getattr(msg, "message_thread_id", None),
+    )
     card.start("Summarizing recent group conversation...")
     msgs = sync_get_group_messages(msg.chat.id, limit=limit)
     if not msgs:
@@ -2565,13 +2634,13 @@ def cmd_tonsend(msg):
 
 @bot.message_handler(commands=["stars"])
 def cmd_stars(msg):
-    rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} Stars", callback_data=f"star_buy_{pid}", style="primary")] for pid, prod in STAR_PRODUCTS.items()]
     send_rich(
         bot,
         msg.chat.id,
-        f"{pe('star')} <h3>Kizora Stars Store</h3>\n\n<p>Select a plan or credit pack below to pay with Telegram Stars:</p>",
+        f"{pe('sparkle')} <h3>Kizora Stars Store</h3>\n\n<p>Select a plan or credit pack below to pay with Telegram Stars (XTR):</p>",
         reply_to=msg.message_id,
-        reply_markup=rows_markup(rows),
+        reply_markup=_stars_store_markup(include_back=False),
+        message_thread_id=getattr(msg, "message_thread_id", None),
     )
 
 
@@ -3366,14 +3435,15 @@ if hasattr(bot, "business_message_handler"):
                 full_query += f"\n[CUSTOM_EMOJIS_IN_MESSAGE: {', '.join(emoji_ids)}]"
 
             from services.tg_ui import should_show_thinking
-            show_thinking = (mode != "private") and should_show_thinking(clean_biz)
+            private_owner_response = mode == "private" and bool(owner_uid)
+            show_thinking = should_show_thinking(clean_biz)
             theme = pick_question_theme(clean_biz)
             card = AnimatedThinkingCard(
                 bot,
-                msg.chat.id,
-                reply_to=msg.message_id,
-                business_connection_id=conn_id,
-                message_thread_id=thread_id or None,
+                owner_uid if private_owner_response else msg.chat.id,
+                reply_to=None if private_owner_response else msg.message_id,
+                business_connection_id=None if private_owner_response else conn_id,
+                message_thread_id=None if private_owner_response else (thread_id or None),
                 icon_key=("think" if not is_owner_speaker else theme["icon_key"]),
                 enabled=show_thinking,
                 minimal_mode=(not is_owner_speaker),
@@ -3408,6 +3478,7 @@ if hasattr(bot, "business_message_handler"):
                 if mode == "private" and owner_uid:
                     private_reply = f"<b>Business DM ({partner_name})</b>\n\n{reply_html}"
                     if has_caption_media:
+                        card.stream_finish("<p>Response ready. Media is attached below.</p>")
                         _send_generated_media(
                             owner_uid,
                             res,
@@ -3416,7 +3487,7 @@ if hasattr(bot, "business_message_handler"):
                             reply_markup=reply_kb,
                         )
                     else:
-                        send_rich(bot, owner_uid, private_reply, reply_markup=reply_kb, effect_key=res.get("effect"))
+                        card.stream_finish(private_reply, reply_markup=reply_kb, effect_key=res.get("effect"))
                         _send_generated_media(owner_uid, res, thread_id=0)
                 else:
                     if has_caption_media:
@@ -3458,15 +3529,15 @@ def cmd_sub(msg):
 def _build_plans_text(current_plan: str) -> str:
     def _check(plan): return " (Active)" if plan == current_plan else ""
     return (
-        f"<h3>⭐ Kizora Plans &amp; Stars Upgrade</h3>\n"
+        f"<h3>{pe('sparkle')} Kizora Plans &amp; Stars</h3>\n"
         f"<table bordered striped>\n"
-        f"<tr><th>Plan</th><th>PM/mo</th><th>Imgs/day</th><th>Price</th></tr>\n"
-        f"<tr><td><b>Free{_check('free')}</b></td><td>150</td><td>2</td><td>0 ⭐</td></tr>\n"
-        f"<tr><td><b>Basic{_check('basic')}</b></td><td>300</td><td>5</td><td>50 ⭐</td></tr>\n"
-        f"<tr><td><b>Pro{_check('pro')}</b></td><td>1000</td><td>20</td><td>150 ⭐</td></tr>\n"
-        f"<tr><td><b>Ultra{_check('ultra')}</b></td><td>5000</td><td>50</td><td>350 ⭐</td></tr>\n"
+        f"<tr><th>Plan</th><th>Messages / month</th><th>Images / day</th><th>Price</th></tr>\n"
+        f"<tr><td><b>Free{_check('free')}</b></td><td>150</td><td>2</td><td>Free</td></tr>\n"
+        f"<tr><td><b>Basic{_check('basic')}</b></td><td>300</td><td>5</td><td>50 XTR</td></tr>\n"
+        f"<tr><td><b>Pro{_check('pro')}</b></td><td>1,000</td><td>20</td><td>150 XTR</td></tr>\n"
+        f"<tr><td><b>Ultra{_check('ultra')}</b></td><td>5,000</td><td>50</td><td>350 XTR</td></tr>\n"
         f"</table>\n"
-        f"<footer>Tap any plan button below to pay directly with Telegram Stars (XTR).</footer>"
+        f"<footer>Choose a plan below to pay securely with Telegram Stars (XTR).</footer>"
     )
 
 @bot.message_handler(commands=["status"])
@@ -3524,9 +3595,16 @@ def cmd_img(msg):
         plan  = sync_get_user(uid).get("plan","free")
         limit = sync_get_config(f"{plan}_img_day")
         bot.reply_to(msg, tf("error.img_limit", lang, limit=limit)); return
-    thinking = bot.reply_to(msg, " <b>Generating...</b>\n 40%", parse_mode="HTML")
-    result   = api_image(prompt, uid)
-    _safe_delete(msg.chat.id, thinking.message_id)
+    thread_id = getattr(msg, "message_thread_id", None) or None
+    card = AnimatedThinkingCard(
+        bot,
+        msg.chat.id,
+        reply_to=msg.message_id,
+        message_thread_id=thread_id,
+        icon_key="art",
+    )
+    card.start("Creating your image...", icon_key="art")
+    result = api_image(prompt, uid)
     if result.get("status") == "error":
         from services.ai_router import _feature_gap_from_tool_result
         _notify_feature_gap_for_request(
@@ -3534,25 +3612,31 @@ def cmd_img(msg):
             current_chat_id=msg.chat.id,
         )
     if result.get("status") == "limit":
-        bot.reply_to(msg, tf("error.img_limit", lang, limit=result.get("limit","?"))); return
+        card.stream_finish(tf("error.img_limit", lang, limit=result.get("limit", "?")))
+        return
     if result.get("status") == "success":
         sync_set_last_msg(uid)
         img_bytes = result.get("bytes")
         url = result.get("image_url", "")
         caption = _telegram_media_caption(f"<b>Generated image</b>\n{html_lib.escape(prompt)}")
-        thread_id = getattr(msg, "message_thread_id", None) or None
         if img_bytes:
+            card.stream_finish("<b>Image generated.</b> See the attachment below.")
             import io as _io
             fobj = _io.BytesIO(img_bytes)
             fobj.name = result.get("filename", "kizora_image.webp")
             bot.send_photo(msg.chat.id, fobj, reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         elif url.startswith("http"):
+            card.stream_finish("<b>Image generated.</b> See the attachment below.")
             bot.send_photo(msg.chat.id, url, reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         else:
-            bot.reply_to(msg, t("ai.no_response", lang))
+            card.stream_finish(t("ai.no_response", lang))
     else:
         err = result.get("message", "unknown")
-        bot.reply_to(msg, t("error.timeout", lang) if err == "timeout" else tf("error.api_error", lang, message=err))
+        card.stream_finish(
+            t("error.timeout", lang)
+            if err == "timeout"
+            else tf("error.api_error", lang, message=err)
+        )
 
 
 @bot.message_handler(commands=["video"])
@@ -3562,14 +3646,25 @@ def cmd_video(msg):
     if not prompt:
         bot.reply_to(msg, "Usage: <code>/video your prompt here</code>", parse_mode="HTML")
         return
-    thinking = bot.reply_to(msg, "<b>Generating AI video...</b>", parse_mode="HTML")
+    thread_id = getattr(msg, "message_thread_id", None) or None
+    card = AnimatedThinkingCard(
+        bot,
+        msg.chat.id,
+        reply_to=msg.message_id,
+        message_thread_id=thread_id,
+        icon_key="video",
+    )
+    card.start("Creating your video...", icon_key="video")
     source_image = None
     source_photos = getattr(getattr(msg, "reply_to_message", None), "photo", None) or []
-    if source_photos:
-        source_file = bot.get_file(source_photos[-1].file_id)
-        source_image = bot.download_file(source_file.file_path)
-    res = generate_video_free(prompt, image_bytes=source_image)
-    _safe_delete(msg.chat.id, thinking.message_id)
+    try:
+        if source_photos:
+            source_file = bot.get_file(source_photos[-1].file_id)
+            source_image = bot.download_file(source_file.file_path)
+        res = generate_video_free(prompt, image_bytes=source_image)
+    except Exception as exc:
+        card.stream_finish(f"<b>Video generation failed.</b>\n{html_lib.escape(str(exc))}")
+        return
     if res.get("status") == "error":
         from services.ai_router import _feature_gap_from_tool_result
         _notify_feature_gap_for_request(
@@ -3579,17 +3674,20 @@ def cmd_video(msg):
     if res.get("status") == "success":
         import io as _io
         caption = _telegram_media_caption(f"<b>Generated video</b>\n{html_lib.escape(prompt)}")
-        thread_id = getattr(msg, "message_thread_id", None) or None
         if res.get("bytes"):
+            card.stream_finish("<b>Video generated.</b> See the attachment below.")
             fobj = _io.BytesIO(res["bytes"])
             fobj.name = res.get("filename", "kizora_video.mp4")
             bot.send_video(msg.chat.id, fobj, reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         elif res.get("video_url"):
+            card.stream_finish("<b>Video generated.</b> See the attachment below.")
             bot.send_video(msg.chat.id, res["video_url"], reply_to_message_id=msg.message_id, message_thread_id=thread_id, caption=caption, parse_mode="HTML")
         else:
-            bot.reply_to(msg, "Video generation returned empty.")
+            card.stream_finish("Video generation returned empty.")
     else:
-        bot.reply_to(msg, f"<b>Video Error:</b> {res.get('message', 'busy')}", parse_mode="HTML")
+        card.stream_finish(
+            f"<b>Video Error:</b> {html_lib.escape(res.get('message', 'busy'))}"
+        )
 
 @bot.message_handler(commands=["dl","download"])
 def cmd_dl(msg):
@@ -4024,7 +4122,7 @@ def handle_text(msg):
     if (content_type == "text" or (content_type == "photo" and not pending)) and not pending:
         if restricted:
              bot.reply_to(msg, "<b>Restricted</b>\n\nYour AI access is restricted.", parse_mode="HTML"); return
-        
+        thinking_card = None
         try:
             thread_id = getattr(msg, "message_thread_id", None) or 0
             send_typing(msg.chat.id, message_thread_id=thread_id or None)
@@ -4033,18 +4131,29 @@ def handle_text(msg):
             current_photo = msg.photo[-1] if content_type == "photo" else reply_photo
             
             if current_photo:
+                vision_prompt = prompt or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
+                if not is_pm:
+                    vision_prompt = _strip_kizora_mention(vision_prompt) or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
+                is_photo_video_request = bool(prompt and _IMAGE_TO_VIDEO_RE.search(prompt))
+                thinking_card = AnimatedThinkingCard(
+                    bot,
+                    msg.chat.id,
+                    reply_to=msg.message_id,
+                    message_thread_id=thread_id or None,
+                    icon_key="video" if is_photo_video_request else "art",
+                )
+                thinking_card.start(
+                    "Animating your photo..." if is_photo_video_request else "Analyzing your image...",
+                    icon_key="video" if is_photo_video_request else "art",
+                )
                 file_info = bot.get_file(current_photo.file_id)
                 downloaded_file = bot.download_file(file_info.file_path)
                 image_b64 = base64.b64encode(downloaded_file).decode('utf-8')
                 
-                # If prompt is empty, use a default one or OCR request
-                vision_prompt = prompt or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
-                if not is_pm:
-                    vision_prompt = _strip_kizora_mention(vision_prompt) or "Analyze this image in detail. If there is text, perform OCR. If it's a puzzle, solve it."
-
-                if prompt and _IMAGE_TO_VIDEO_RE.search(prompt):
+                if is_photo_video_request:
                     video_result = generate_video_free(vision_prompt, image_bytes=downloaded_file)
                     if video_result.get("status") == "success":
+                        thinking_card.stream_finish("<p>Animation complete. The video is attached.</p>")
                         _send_generated_media(
                             msg.chat.id,
                             {"videos": [{
@@ -4062,12 +4171,8 @@ def handle_text(msg):
                             _feature_gap_from_tool_result("generate_video", video_result),
                             current_chat_id=msg.chat.id,
                         )
-                        send_rich(
-                            bot,
-                            msg.chat.id,
-                            f"<b>Could not animate this photo.</b>\n<p>{html_lib.escape(video_result.get('message', 'Video generation failed.'))}</p>",
-                            reply_to=msg.message_id,
-                            message_thread_id=thread_id or None,
+                        thinking_card.stream_finish(
+                            f"<b>Could not animate this photo.</b>\n<p>{html_lib.escape(video_result.get('message', 'Video generation failed.'))}</p>"
                         )
                     return
                 
@@ -4088,23 +4193,29 @@ def handle_text(msg):
                 result = api_vision(vision_prompt, uid, image_b64, first_name=first_name, username=username, history=history)
                 
                 if result.get("status") == "success":
-                    response = result.get("response", "")
+                    response = result.get("response") or "I couldn't analyze that image right now. Please try again."
                     sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", response, thread_id=thread_id)
                     if not priv_vis and is_pm:
                         sync_add_chat_history(uid, "user", f"[Image] {vision_prompt}", thread_id=thread_id)
                         sync_add_chat_history(uid, "assistant", response, thread_id=thread_id)
                     
-                    send_rich(bot, msg.chat.id, response, reply_to=msg.message_id, message_thread_id=thread_id or None)
+                    thinking_card.stream_finish(response)
                     sync_set_last_msg(uid)
                 else:
-                    bot.reply_to(msg, f"<b>Vision Error:</b> {result.get('message','unknown')}", parse_mode="HTML")
+                    thinking_card.stream_finish(
+                        f"<b>Vision Error:</b> {html_lib.escape(result.get('message', 'unknown'))}"
+                    )
                 return
             
             # Case 2: Regular text or caption message
             if content_type != "text" and not prompt:
                 return
         except Exception as e:
-            bot.reply_to(msg, f"<b>Error:</b> {str(e)}", parse_mode="HTML")
+            error_html = f"<b>Error:</b> {html_lib.escape(str(e))}"
+            if thinking_card:
+                thinking_card.stream_finish(error_html)
+            else:
+                bot.reply_to(msg, error_html, parse_mode="HTML")
             return
 
     if pending and is_admin(uid):
@@ -4414,7 +4525,16 @@ def handle_text(msg):
             message_thread_id=thread_id or None,
         )
     else:
-        result = api_chat(ai_query, uid, first_name=first_name, username=username, history=history, model=chosen_model, chat_id=msg.chat.id)
+        result = api_chat(
+            ai_query,
+            uid,
+            first_name=first_name,
+            username=username,
+            history=history,
+            model=chosen_model,
+            chat_id=msg.chat.id,
+            message_thread_id=thread_id or None,
+        )
 
     if "response" in result and "status" not in result:
         result = {"status": "success", "response": result["response"]}

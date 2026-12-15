@@ -1403,9 +1403,15 @@ def _feature_gap_from_tool_result(tool_name: str, tool_result: dict) -> dict | N
 
 
 _TOPIC_EXPLICIT_ASK_RE = re.compile(
-    r"\b(?:create|new|start|make|open|add|banao|bana|shuru)\s+(?:a\s+|an\s+|new\s+|naya\s+|ek\s+)?(?:topic|thread|workspace|tab)\b|"
-    r"\b(?:topic|thread)\s+(?:banao|create|start|kholo)\b|\bseparate\s+(?:topic|thread)\b",
+    r"\b(?:create|start|make|open|add|banao|bana|shuru)\s+(?:(?:a|an|ek)\s+)?(?:new\s+|naya\s+)?(?:topic|thread|workspace|tab)\b|"
+    r"\b(?:topic|thread)\s+(?:banao|create|start|kholo|open)\b",
     re.I,
+)
+_TOPIC_NEGATED_ASK_RE = re.compile(
+    r"\b(?:do\s+not|don't|dont|never|avoid|stop|without|cannot|can't|shouldn't|should\s+not|won't|will\s+not|mat|nahi|nahin)\b"
+    r".{0,80}\b(?:create|make|start|open|add|new|topic|thread|banao|bana|shuru|kholo)\b|"
+    r"\b(?:topic|thread)\b.{0,80}\b(?:not|nahi|nahin|mat)\b",
+    re.I | re.S,
 )
 _THIRD_PARTY_ASK_RE = re.compile(
     r"\b(?:samne\s*wal[aei]|saamne\s*wal[aei]|other\s+(?:person|user|guy|girl|channel)|"
@@ -1848,7 +1854,11 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
             if action == "rename" and message_thread_id:
                 return edit_topic(chat_id or uid, int(message_thread_id), name=name, icon_key=icon_key, tag=tag)
             q_chk = (user_query or "").strip()
-            if not q_chk or not _TOPIC_EXPLICIT_ASK_RE.search(q_chk):
+            if (
+                not q_chk
+                or not _TOPIC_EXPLICIT_ASK_RE.search(q_chk)
+                or _TOPIC_NEGATED_ASK_RE.search(q_chk)
+            ):
                 return {
                     "ok": False,
                     "kept_off_topic": True,

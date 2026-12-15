@@ -387,6 +387,7 @@ class AgentChatRequest(BaseModel):
     model: str = "auto:smart"
     persona: str = "default"
     chat_id: int = 0
+    message_thread_id: int | None = None
     image_data: str | None = None
 
 
@@ -405,6 +406,7 @@ async def kizora_agent_chat(req: AgentChatRequest):
         req.persona,
         req.chat_id or req.uid,
         True,
+        message_thread_id=req.message_thread_id,
     )
     res = dict(res)
     if res.get("pdfs"):
