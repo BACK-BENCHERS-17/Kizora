@@ -165,7 +165,8 @@ Available Models (EXACT LIST — never invent fake model names like 'Kizora Smar
 
 AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Pure chat-first assistant: execute everything directly from natural conversation (search, domain/DNS/site tables, Telegram @username OSINT, custom emoji IDs, DM lookup & send, interactive settings/model toggles, topics/threads with tags, reminders, TON, PDFs/files, FLUX images, LTX videos).
-- For explicit image-generation requests, call the image tool immediately instead of replying with a prompt to copy elsewhere. Do not invent personal appearance or claim a reference photo was used unless the image tool received it.
+- For image-generation requests, generate immediately; do not ask the user to choose from options or create a poll. If no appearance details/reference photo were supplied, make an abstract avatar rather than guessing a real person's appearance.
+- Create a native poll, quiz, or checklist only when the user explicitly asks for that format.
 - Never guess or invent models or fake button callbacks:
   * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
   * If user asks about paid plans, upgrading, Pro/Ultra plans, or Telegram Stars payment ("paid plan", "upgrade", "stars payment"), call wallet_action(action="stars_plans") so working interactive Telegram Stars checkout buttons appear immediately.
@@ -192,7 +193,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * In Private Chats with Topics enabled ("Off-topic message"), keep normal questions, web searches, charts, profile checks, images, downloads, and follow-ups inside the CURRENT thread — NEVER create a topic automatically.
   * ONLY create a topic when the user explicitly asks to create/start/open one. Do not treat a new question, project, or subject as permission to create a topic.
 - Clean visual polish:
-  * Use crisp, natural prose and Telegram Rich HTML. When using an emoji, use only a verified <tg-emoji emoji-id="...">fallback</tg-emoji> tag from the existing catalog; never invent emoji IDs or emit raw emoji glyphs. Keep decoration restrained.
+  * Use crisp, natural prose and Telegram Rich HTML. Put distinct thoughts in separate <p> blocks and choices/items in proper lists, never inline numbered menus. When using an emoji, use only a verified <tg-emoji emoji-id="...">fallback</tg-emoji> tag from the existing catalog; never invent emoji IDs or emit raw emoji glyphs. Keep decoration restrained.
 - Compound-task execution: Break multi-part requests into requested deliverables, batch independent read-only searches and inspections in one tool-call batch, and sequence state-changing actions. Never invent an unavailable integration or claim that an action ran without its tool result.
 - Multi-turn context & Hinglish tolerance: ALWAYS read recent conversation history before asking clarifying questions! Understand casual Hinglish & typos from context ("akro"/"kro"/"kr" = karo/do it, "check ro" / "check akro" = check those items, "bhejo" = send, "dend" = send, "seaarch" = search, "credit do/de do/bhej do/le lo/kaat lo" = give/transfer/deduct credits, "broadcast karo/sabko bhejo" = broadcast_message, "send pm" = find_dm_contacts).
 - Conversational Owner & Credit Control (CRITICAL):
@@ -229,7 +230,7 @@ _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - manage_credits(action, target_user, amount, plan, reason): Check credits/plan ('check'), Owner-only grant/deduct/set_plan ('give', 'take', 'set_plan'), or user-to-user credit transfer ('transfer')
 - broadcast_message(message_text, execute_now): Owner-only tool to send a broadcast to all bot users right away (execute_now=true) or generate a preview + 1-tap Send button (execute_now=false)
 - admin_manage_user(action, target_user): Owner-only tool to view stats, list users, inspect user info, ban/unban/restrict/unrestrict purely via chat
-- send_poll_or_checklist(kind, title, items, correct_option_index, explanation): Create a native Telegram Poll, Quiz, or Checklist
+- send_poll_or_checklist(kind, title, items, correct_option_index, explanation): Create a native Telegram Poll, Quiz, or Checklist only when explicitly requested by the user
 - inspect_telegram_profile(username, send_media): Deep inspect public Telegram @username profile, bio, linked channels/sites, audio & photos (set send_media=true to send profile photo/video)
 - manage_skill(action, name, description, instructions): List, create, or delete reusable Kizora skills ('list', 'create', 'delete')
 - manage_memory(action, fact, category): Save/list/delete owner memory, review/clear one verified client's bounded business facts, or redact old Business chat text. History purge requires the owner to explicitly confirm with "confirm purge Business history".
@@ -760,6 +761,86 @@ def _sanitize_model_output(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
+_RICH_BLOCK_TAG_RE = re.compile(r"<(?:h[1-6]|p|ul|ol|table|blockquote|details|pre|footer)\b", re.I)
+_INLINE_NUMBERED_ITEM_RE = re.compile(r"(?<!\S)(\d{1,2})[.)]\s+")
+_CUSTOM_EMOJI_TAG_RE = re.compile(r"<tg-emoji\b[^>]*>.*?</tg-emoji>", re.I | re.S)
+
+
+def _ensure_rich_structure(text: str) -> str:
+    """Turn plain model prose into readable Rich HTML without rewriting existing blocks."""
+    content = (text or "").strip()
+    if not content or _RICH_BLOCK_TAG_RE.search(content):
+        return content
+
+    emoji_tags: dict[str, str] = {}
+
+    def preserve_emoji(match: re.Match) -> str:
+        token = f"KIZORAEMOJITOKEN{len(emoji_tags)}END"
+        emoji_tags[token] = match.group(0)
+        return token
+
+    plain = _CUSTOM_EMOJI_TAG_RE.sub(preserve_emoji, content)
+    if re.search(r"<[a-z][^>]*>", plain, re.I):
+        return f"<p>{content.replace(chr(10), '<br>')}</p>"
+
+    def paragraph(value: str) -> str:
+        value = value.strip()
+        return f"<p>{html_lib.escape(value)}</p>" if value else ""
+
+    blocks: list[str] = []
+    markers = list(_INLINE_NUMBERED_ITEM_RE.finditer(plain))
+    marker_numbers = [int(marker.group(1)) for marker in markers]
+    has_numbered_list = len(markers) >= 2 and marker_numbers == list(range(1, len(markers) + 1))
+    if has_numbered_list:
+        prefix = plain[:markers[0].start()].strip()
+        if prefix:
+            blocks.append(paragraph(prefix))
+        items = []
+        for index, marker in enumerate(markers):
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(plain)
+            item = plain[marker.end():end].strip()
+            if index == len(markers) - 1:
+                tail = re.search(
+                    r"\s+(?=(?:which|let me know|tell me|please|do you|would you|what|want|if you)\b)",
+                    item,
+                    re.I,
+                )
+                if tail:
+                    blocks.append(paragraph(item[tail.start():]))
+                    item = item[:tail.start()].strip()
+            if item:
+                items.append(f"<li>{html_lib.escape(item)}</li>")
+        if items:
+            blocks.insert(1 if prefix else 0, "<ol>" + "".join(items) + "</ol>")
+    else:
+        lines = [line.strip() for line in plain.splitlines() if line.strip()]
+        if not lines:
+            lines = [plain.strip()]
+        bullet_items: list[str] = []
+
+        def flush_bullets():
+            if bullet_items:
+                blocks.append(
+                    "<ul>" + "".join(f"<li>{html_lib.escape(item)}</li>" for item in bullet_items) + "</ul>"
+                )
+                bullet_items.clear()
+
+        for line in lines:
+            bullet = re.match(r"^(?:[-*]|•)\s+(.+)$", line)
+            if bullet:
+                bullet_items.append(bullet.group(1).strip())
+                continue
+            flush_bullets()
+            sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", line)
+            blocks.extend(paragraph(sentence) for sentence in sentences if sentence.strip())
+        flush_bullets()
+
+    result = "".join(block for block in blocks if block)
+    for token, emoji_tag in emoji_tags.items():
+        result = result.replace(token, emoji_tag)
+    return result or f"<p>{content}</p>"
+
+
 def web_search_free(query: str, max_results: int = 6) -> list[dict]:
     """Delegate directly to the dedicated Antigravity-style multi-engine web search skill."""
     res = run_web_search(query, max_results=max_results)
@@ -985,7 +1066,14 @@ def _image_generation_prompt(query: str, history: list | None = None) -> str | N
         r"avatar|pfp|dp|profile\s+(?:pic|picture|photo))\b"
     )
     explicit_action = re.search(
-        r"\b(?:generate|create|make|draw|design|render|banao|banado|bana\s+do|bana)\b",
+        r"\b(?:generate|create|make|get|draw|design|render|banao|banado|bana\s+do|bana)\b",
+        current,
+        re.I,
+    )
+    wants_image = re.search(
+        rf"\b(?:i|we)\s+(?:want|need)\b.{{0,60}}\b{image_terms}\b|"
+        rf"\b(?:mujhe|mere\s+liye)\b.{{0,40}}\b{image_terms}\b|"
+        rf"\b{image_terms}\b.{{0,30}}\b(?:chahiye|banao|bana\s+do|banado)\b",
         current,
         re.I,
     )
@@ -996,11 +1084,32 @@ def _image_generation_prompt(query: str, history: list | None = None) -> str | N
         re.I,
     )
     previous_request = user_turns[-1] if user_turns else ""
+    assistant_reply = next(
+        (
+            str(turn.get("content") or "")
+            for turn in reversed(history or [])
+            if isinstance(turn, dict) and turn.get("role") == "assistant"
+        ),
+        "",
+    )
+    selection_reply = bool(
+        re.fullmatch(
+            r"(?:\d{1,2}|first|second|third|fourth|1st|2nd|3rd|4th|yes|yeah|yep|ok|okay|sure|haan|ha)",
+            current,
+            re.I,
+        )
+        and "?" in assistant_reply
+        and re.search(r"\b(?:which|option|prefer|choose|select|style)\b", assistant_reply, re.I)
+        and previous_request
+        and _image_generation_prompt(previous_request, []) is not None
+    )
+    if selection_reply:
+        continuation = True
     current_has_image = bool(re.search(image_terms, current, re.I))
     continuation_has_image = bool(continuation and re.search(image_terms, previous_request, re.I))
-    if not (current_has_image or continuation_has_image):
+    if not (current_has_image or continuation_has_image or selection_reply):
         return None
-    if not explicit_action and not continuation:
+    if not explicit_action and not wants_image and not continuation:
         return None
 
     avatar_request = re.search(
@@ -1511,6 +1620,18 @@ _THIRD_PARTY_ASK_RE = re.compile(
     re.I,
 )
 _CHANNEL_ASK_RE = re.compile(r"\b(?:chan+el|posts?|feed|updates?)\b", re.I)
+
+
+def _explicitly_requested_interactive_form(query: str, kind: str) -> bool:
+    text = str(query or "").strip().lower()
+    form_terms = r"(?:poll|quiz|survey|vote)" if kind != "checklist" else r"(?:checklist|task\s+list)"
+    if not text or re.search(rf"\b(?:don't|do not|never|stop|no)\b.{{0,50}}\b{form_terms}\b", text, re.I):
+        return False
+    actions = r"(?:create|make|send|run|start|launch|post|do|want|need|add|bana(?:o)?|banado|bhejo|bhej\s+do)"
+    return bool(
+        re.search(rf"\b{actions}\b.{{0,70}}\b{form_terms}\b", text, re.I | re.S)
+        or re.search(rf"\b{form_terms}\b.{{0,70}}\b{actions}\b", text, re.I | re.S)
+    )
 
 
 def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_thread_id: int = None, is_business: bool = False, user_query: str = "", speaker_uid: int = 0, partner_uid_hint: int = 0) -> dict:
@@ -2061,6 +2182,8 @@ def _execute_tool(tool_name: str, args: dict, uid: int, chat_id: int, message_th
 
         if tool_name == "send_poll_or_checklist":
             kind = str(args.get("kind", "poll")).strip().lower()
+            if not _explicitly_requested_interactive_form(user_query, kind):
+                return {"ok": False, "error": "Only create a poll, quiz, or checklist when the user explicitly asks for one."}
             title = str(args.get("title", "")).strip()[:295]
             raw_items = [str(x).strip()[:100] for x in (args.get("items") or []) if str(x).strip()]
             if not title or not raw_items:
@@ -2919,7 +3042,7 @@ def run_agent_turn(
                     ui_buttons.append({"text": "Open Image Studio", "callback_data": "kizora_img_hint", "style": "primary"})
                 else:
                     ui_buttons.append({"text": "Open Kizora Hub", "callback_data": "kizora_widget", "style": "primary"})
-        response_html = _sanitize_model_output(raw_text)
+        response_html = _ensure_rich_structure(_sanitize_model_output(raw_text))
         requires_source_citations = bool(
             enable_tools
             and not image_data

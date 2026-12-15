@@ -1286,6 +1286,107 @@ def test_image_prompt_builder_handles_short_hinglish_followup_without_guessing()
         "generate a photo of a cat",
         [{"role": "user", "content": "generate a pfp for me"}],
     ) == "generate a photo of a cat"
+    assert _image_generation_prompt("I want a profile picture for @xorib", []) is not None
+    assert _image_generation_prompt(
+        "1",
+        [
+            {"role": "user", "content": "I want a profile picture for @xorib"},
+            {"role": "assistant", "content": "1. Anime avatar. 2. Minimal icon. Which do you prefer?"},
+        ],
+    ) is not None
+
+
+def test_image_request_without_explicit_create_verb_invokes_generator():
+    from services.ai_router import run_agent_turn
+
+    image = b"\x89PNG\r\n\x1a\navatar"
+    with patch("services.ai_router.generate_image_free", return_value={
+        "status": "success",
+        "bytes": image,
+        "filename": "avatar.png",
+    }) as generate, patch(
+        "services.ai_router.call_free_llm",
+        side_effect=AssertionError("image requests must generate instead of asking for options"),
+    ):
+        result = run_agent_turn(
+            "I want a profile picture for @xorib",
+            uid=94005,
+            chat_id=94005,
+            private_mode_override=True,
+        )
+
+    generate.assert_called_once()
+    assert result["images"][0]["bytes"] == image
+
+
+def test_plain_assistant_text_is_structured_as_rich_html():
+    from services.ai_router import _ensure_rich_structure
+
+    formatted = _ensure_rich_structure(
+        "Here are two ideas: 1. A custom icon. 2. A clean avatar. Which do you prefer?"
+    )
+
+    assert "<ol>" in formatted
+    assert "<li>A custom icon.</li>" in formatted
+    assert "<li>A clean avatar.</li>" in formatted
+    assert "<p>Which do you prefer?</p>" in formatted
+    assert "<p>Here are two ideas:</p>" in formatted
+    sentence_format = _ensure_rich_structure("First sentence. Second sentence.")
+    assert sentence_format == "<p>First sentence.</p><p>Second sentence.</p>"
+    bullet_format = _ensure_rich_structure("Key points:\n- First point\n- Second point")
+    assert "<ul><li>First point</li><li>Second point</li></ul>" in bullet_format
+
+
+def test_short_choice_after_image_followup_generates_without_reasking():
+    from services.ai_router import run_agent_turn
+
+    image = b"\x89PNG\r\n\x1a\navatar"
+    history = [
+        {"role": "user", "content": "I want a profile picture for @xorib"},
+        {"role": "assistant", "content": "1. Anime avatar. 2. Minimal icon. Which do you prefer?"},
+    ]
+    with patch("services.ai_router.generate_image_free", return_value={
+        "status": "success",
+        "bytes": image,
+        "filename": "avatar.png",
+    }) as generate, patch(
+        "services.ai_router.call_free_llm",
+        side_effect=AssertionError("a direct image follow-up must execute without another question"),
+    ):
+        result = run_agent_turn(
+            "1",
+            uid=94005,
+            chat_id=94005,
+            history=history,
+            private_mode_override=True,
+        )
+
+    generate.assert_called_once()
+    assert result["images"][0]["bytes"] == image
+
+
+def test_poll_tool_requires_an_explicit_user_poll_request():
+    from services.ai_router import _execute_tool
+
+    args = {"kind": "poll", "title": "Choose a style", "items": ["Icon", "Portrait"]}
+    rejected = _execute_tool(
+        "send_poll_or_checklist",
+        args,
+        uid=94005,
+        chat_id=94005,
+        user_query="I want a profile picture",
+    )
+    accepted = _execute_tool(
+        "send_poll_or_checklist",
+        args,
+        uid=94005,
+        chat_id=94005,
+        user_query="Create a Telegram poll asking everyone to choose a style",
+    )
+
+    assert rejected.get("_poll_spec") is None
+    assert "explicitly ask" in rejected["error"]
+    assert accepted.get("_poll_spec")
 
 
 def test_portfolio_bundle_keeps_zip_when_browser_preview_is_unavailable():
@@ -2562,8 +2663,8 @@ def test_telegram_bot_api_10_features(monkeypatch):
         scopes_sent = [p.get("scope", {}).get("type") for m, p in tg_calls if m == "setMyCommands"]
         assert {"all_private_chats", "all_group_chats", "all_chat_administrators", "default"}.issubset(set(scopes_sent))
 
-        poll_res = _execute_tool("send_poll_or_checklist", {"kind": "quiz", "title": "Python 3.12?", "items": ["Fast", "Old"], "correct_option_index": 0}, uid=8063, chat_id=-100333)
-        cl_res = _execute_tool("send_poll_or_checklist", {"kind": "checklist", "title": "Launch", "items": ["Deploy", "Verify"]}, uid=8063, chat_id=7755, is_business=True)
+        poll_res = _execute_tool("send_poll_or_checklist", {"kind": "quiz", "title": "Python 3.12?", "items": ["Fast", "Old"], "correct_option_index": 0}, uid=8063, chat_id=-100333, user_query="Create a quiz about Python 3.12")
+        cl_res = _execute_tool("send_poll_or_checklist", {"kind": "checklist", "title": "Launch", "items": ["Deploy", "Verify"]}, uid=8063, chat_id=7755, is_business=True, user_query="Create a checklist for launch")
         tg_calls.clear()
         bot._send_generated_media(-100333, {"polls": [poll_res["_poll_spec"]]})
         bot._send_generated_media(7755, {"checklists": [cl_res["_checklist_spec"]]}, business_connection_id="bc1")
