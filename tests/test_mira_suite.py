@@ -1921,6 +1921,188 @@ def test_research_followup_uses_context_and_rejects_unverified_duplicate_answer(
     assert "contextual_live_research" in llm_calls[0][0]["content"]
 
 
+def test_market_rate_followup_uses_only_the_latest_user_asset_context():
+    from services.market_analytics import is_market_quote_request, needs_market_analysis
+    from services.web_search_skill import needs_web_search
+    from services.ai_router import run_agent_turn
+
+    ton_history = [
+        {"role": "user", "content": "ton"},
+        {"role": "assistant", "content": "GRAM (formerly TON) live rate"},
+    ]
+    unrelated_history = [
+        {"role": "user", "content": "channel link"},
+        {"role": "assistant", "content": "Here is the channel link."},
+        {"role": "user", "content": "ton"},
+        {"role": "assistant", "content": "GRAM (formerly TON) live rate"},
+        {"role": "user", "content": "check this profile"},
+    ]
+
+    assert needs_market_analysis("rate", ton_history) is True
+    assert is_market_quote_request("rate", ton_history) is True
+    assert needs_web_search("rate", ton_history) is False
+    assert needs_market_analysis("rate", unrelated_history) is False
+    assert is_market_quote_request("rate", unrelated_history) is False
+    assert needs_web_search("rate") is False
+
+    quote = {
+        "ok": True,
+        "name": "GRAM (formerly TON)",
+        "symbol": "TON",
+        "price_usd": 2.4,
+        "price_inr": 202.0,
+        "as_of_utc": "2026-12-15 12:00 UTC",
+    }
+    with patch("services.ai_router.analyze_market_asset", return_value=quote), patch(
+        "services.ai_router.run_web_search",
+        side_effect=AssertionError("a contextual market quote must not use general web search"),
+    ):
+        response = run_agent_turn(
+            "rate",
+            uid=94014,
+            chat_id=94014,
+            history=ton_history,
+            private_mode_override=True,
+        )
+
+    assert "GRAM" in response["response"]
+    assert "$2.40" in response["response"]
+    assert "web_search" not in response["tools_used"]
+
+
+def test_web_search_drops_results_that_only_match_generic_query_words():
+    from services.web_search_skill import run_web_search
+
+    with (
+        patch("services.web_search_skill._search_crypto_live", return_value=[]),
+        patch("services.web_search_skill._search_fx_live", return_value=[]),
+        patch("services.web_search_skill._search_weather_live", return_value=[]),
+        patch(
+            "services.web_search_skill._search_bing_rss",
+            return_value=[
+                {
+                    "title": "PM Pediatric Care",
+                    "url": "https://pmpediatriccare.com/",
+                    "snippet": "Urgent care for children.",
+                    "source": "Bing Search",
+                },
+                {
+                    "title": "Web Scraping Hosting Service",
+                    "url": "https://scraping.example/hosting",
+                    "snippet": "Hosted web scraping service details.",
+                    "source": "Bing Search",
+                },
+            ],
+        ),
+        patch("services.web_search_skill._search_bing_html", return_value=[]),
+        patch("services.web_search_skill._search_google_news", return_value=[]),
+        patch("services.web_search_skill._search_wikipedia", return_value=[]),
+    ):
+        results = run_web_search("PM him ask about web scraping hosting service details")
+
+    assert [item["url"] for item in results["results"]] == ["https://scraping.example/hosting"]
+    assert "pmpediatriccare.com" not in results["grounded_block"]
+
+
+def test_public_web_scraping_skill_describes_grounded_limits():
+    from services.skills_registry import BUILTIN_SKILLS
+
+    skill = BUILTIN_SKILLS["public_webpage_scraper"]
+    assert "fetch_webpage" in skill["instructions"]
+    assert "public" in skill["instructions"].lower()
+    assert "blocked" in skill["instructions"].lower()
+
+
+def test_plain_name_check_triggers_grounded_public_web_search():
+    from services.web_search_skill import contextual_search_query, needs_web_search
+
+    assert needs_web_search("check aryanispe") is True
+    assert contextual_search_query("check aryanispe") == "aryanispe"
+    assert needs_web_search("check my profile") is False
+
+
+def test_public_identity_research_skill_requires_disambiguation_and_sources():
+    from services.skills_registry import BUILTIN_SKILLS
+
+    skill = BUILTIN_SKILLS["public_identity_research"]
+    assert "web_search" in skill["instructions"]
+    assert "Telegram" in skill["instructions"]
+    assert "ambiguous" in skill["instructions"].lower()
+    assert "private" in skill["instructions"].lower()
+
+
+def test_long_profile_tables_render_as_readable_sections_with_real_social_links():
+    from services.ai_router import _ensure_rich_structure
+
+    raw = (
+        "<table bordered striped>"
+        "<tr><th>Item</th><th>Details</th><th>Evidence</th></tr>"
+        "<tr><td>Contact / Social Links</td><td>"
+        '<a href="https://github.com/iflexvault">GitHub</a><br>'
+        '<a href="https://linkedin.com/in/iflexvault">LinkedIn</a><br>'
+        '<a href="https://youtube.com/channel/UC123">YouTube</a></td>'
+        "<td>Links taken from the public page</td></tr>"
+        "<tr><td>Key Sections</td><td>"
+        + ("Developers support, login, APIs, account tools, and additional page content. " * 3)
+        + "</td><td>Visible site content</td></tr></table>"
+    )
+
+    formatted = _ensure_rich_structure(raw)
+
+    assert "<table" not in formatted
+    assert "GitHub" in formatted and "https://github.com/iflexvault" in formatted
+    assert "LinkedIn" in formatted and "https://linkedin.com/in/iflexvault" in formatted
+    assert "YouTube" in formatted and "https://youtube.com/channel/UC123" in formatted
+    assert "Links taken from the public page" in formatted
+    assert "Visible site content" in formatted
+
+
+def test_unverified_research_does_not_hide_a_confirmed_dm_send():
+    from services.ai_router import run_agent_turn
+
+    send_call = {
+        "id": "send_message",
+        "type": "function",
+        "function": {
+            "name": "find_dm_contacts",
+            "arguments": '{"action":"send_now","name_query":"@aryanispe","message_text":"Hello"}',
+        },
+    }
+    llm_replies = [
+        {"role": "assistant", "content": None, "tool_calls": [send_call]},
+        {"role": "assistant", "content": "<p>Message sent to @aryanispe successfully.</p>"},
+    ]
+    with (
+        patch("services.ai_router.run_web_search", return_value={"results": [], "grounded_block": ""}),
+        patch("services.ai_router.analyze_market_asset", return_value={"ok": False}),
+        patch(
+            "services.ai_router._execute_native_tool_calls",
+            return_value=[(
+                send_call,
+                "find_dm_contacts",
+                {"action": "send_now", "name_query": "@aryanispe", "message_text": "Hello"},
+                {"ok": True, "sent_to": "@aryanispe", "channel": "Bot PM", "text": "Hello"},
+            )],
+        ),
+        patch(
+            "services.ai_router.call_llm_message",
+            side_effect=lambda *args, **kwargs: (llm_replies.pop(0), "Kizora Pro"),
+        ),
+    ):
+        result = run_agent_turn(
+            "PM him politely and scrape web for hosting details",
+            uid=94013,
+            chat_id=94013,
+            private_mode_override=True,
+        )
+
+    assert "Message sent to" in result["response"]
+    assert "@aryanispe" in result["response"]
+    assert "successfully" in result["response"]
+    assert "couldn't verify" in result["response"].lower()
+    assert "Verified sources" not in result["response"]
+
+
 def test_native_tool_interim_text_is_not_fed_back_as_answer_content():
     from services.ai_router import run_agent_turn
 

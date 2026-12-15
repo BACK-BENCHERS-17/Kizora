@@ -64,6 +64,7 @@ from services.auth_links import build_auth_url
 from services.integrations import connect_app, disconnect_app, execute_app_action, list_connected_apps
 from services.memory_service import add_memory, clear_memories, is_private_mode, list_memories, set_private_mode
 from services.scheduler_service import cancel_user_schedule, list_user_schedules, mira_scheduler, schedule_from_text
+from services.telegram_gifts import format_received_gift
 from services.tg_ui import (
     AnimatedThinkingCard, _api_call, answer_guest_query, btn, build_emoji_inspector_card, build_kizora_hub_widget,
     build_sticker_inspector_card, extract_sticker_details,
@@ -168,6 +169,26 @@ def send_chunked(chat_id: int, text: str, reply_to: int = None, uid: int = None,
                     bot.send_message(chat_id, body)
             except Exception as e2:
                 print(f"[!] Fallback send failed: {e2}")
+
+
+def _send_received_gift_summary(msg, business_connection_id: str = None) -> bool:
+    unique_gift = getattr(msg, "unique_gift", None)
+    gift_info = unique_gift or getattr(msg, "gift", None)
+    if not gift_info:
+        return False
+    summary = format_received_gift(gift_info, unique=unique_gift is not None)
+    if not summary:
+        return False
+    send_rich(
+        bot,
+        msg.chat.id,
+        summary,
+        reply_to=getattr(msg, "message_id", None),
+        business_connection_id=business_connection_id,
+        message_thread_id=getattr(msg, "message_thread_id", None),
+    )
+    return True
+
 
 def is_dl_url(text: str) -> bool:
     text = text.lower()
@@ -3309,7 +3330,7 @@ def _handle_replied_sticker_request(msg, prompt: str, details: list[dict]) -> bo
 
 
 if hasattr(bot, "business_message_handler"):
-    @bot.business_message_handler(func=lambda m: True)
+    @bot.business_message_handler(func=lambda m: True, content_types=["text", "gift", "unique_gift"])
     def handle_business_message(msg):
         try:
             conn_id = getattr(msg, "business_connection_id", None)
@@ -3323,6 +3344,9 @@ if hasattr(bot, "business_message_handler"):
             raw_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
             ctype = getattr(msg, "content_type", "text")
             thread_id = getattr(msg, "message_thread_id", None) or 0
+            if ctype in ("gift", "unique_gift"):
+                _send_received_gift_summary(msg, business_connection_id=conn_id)
+                return
             emoji_ids = extract_custom_emoji_ids(msg)
             sticker_details = extract_sticker_details(msg)
 
@@ -4053,6 +4077,14 @@ def _load_turn_history(bundle: dict, is_pm: bool, chat_id: int, thread_id: int) 
         for row in recent_logs[:-1]
         if row.get("text")
     ] if recent_logs else []
+
+
+@bot.message_handler(
+    func=lambda m: getattr(getattr(m, "chat", None), "type", None) == "private",
+    content_types=["gift", "unique_gift"],
+)
+def handle_received_gift(msg):
+    _send_received_gift_summary(msg)
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio","sticker"])
