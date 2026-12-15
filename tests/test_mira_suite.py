@@ -1338,6 +1338,35 @@ def test_plain_assistant_text_is_structured_as_rich_html():
     assert "<ul><li>First point</li><li>Second point</li></ul>" in bullet_format
 
 
+def test_plain_market_summary_becomes_a_rich_ton_snapshot():
+    from services.ai_router import _ensure_rich_structure
+
+    text = (
+        "It appears that you have provided data about the cryptocurrency GRAM (formerly TON). "
+        "Here's a summary of the data:\n\n"
+        "Current Price:\n- USD: $0.736792\n- INR: 67.78\n\n"
+        "24-Hour Price Change:\n- Percentage change: -4.21461%\n"
+        "- High: $0.775564\n- Low: $0.709795\n\n"
+        "7-Day Price Change:\n- Percentage change: -6.59225%"
+    )
+
+    rich = _ensure_rich_structure(text)
+
+    assert "<table bordered striped>" in rich
+    assert "GRAM/TON Market Snapshot" in rich
+    assert "<th>Period</th>" in rich and "<th>Value</th>" in rich
+    assert "$0.736792" in rich and "67.78" in rich
+    assert "- USD:" not in rich and "It appears that you have provided data" not in rich
+
+
+def test_ton_market_theme_uses_verified_premium_coin_emoji():
+    from services.tg_ui import AI_EMOJIS, pe, pick_question_theme
+
+    with patch("services.tg_ui.premium_emojis_enabled", return_value=True):
+        assert pick_question_theme("TON price")["icon_key"] == "ton"
+        assert pe("ton") == f'<tg-emoji emoji-id="{AI_EMOJIS["coin"][0]}">🪙</tg-emoji>'
+
+
 @pytest.mark.parametrize(
     ("query", "history"),
     [
@@ -2054,6 +2083,7 @@ def test_thinking_in_place_edit_and_market_technicals():
         format_grounded_market_block,
         is_market_quote_request,
         needs_market_analysis,
+        pick_question_theme,
         render_technical_chart_png,
         wants_chart_image,
     )
@@ -2066,6 +2096,7 @@ def test_thinking_in_place_edit_and_market_technicals():
     assert is_market_quote_request("technical chart for ton") is False
     assert is_market_quote_request("latest TON news") is False
     assert is_market_quote_request("explain TON price") is False
+    assert pick_question_theme("TON price")["icon_key"] == "ton"
     assert needs_market_analysis("give analytic chart", history=[{"role": "assistant", "content": "TON (GRAM) is at $0.77"}]) is True
     assert wants_chart_image("give analytic chart") is True
 
@@ -2361,6 +2392,15 @@ def test_off_topic_discipline_premium_emojis_and_guest_calls():
             user_query="When I chat in All, it immediately creates a new topic.",
         )
         assert res_reported_issue.get("kept_off_topic") is True
+        res_quoted_request = _execute_tool(
+            "manage_topic",
+            {"action": "create", "name": "TON Lab", "tag": "Crypto"},
+            uid=8801,
+            chat_id=-1008801,
+            message_thread_id=1,
+            user_query='[Replying to Kizora: "create a new topic for TON"]\ncomplete source',
+        )
+        assert res_quoted_request.get("kept_off_topic") is True
         res_negated = _execute_tool(
             "manage_topic",
             {"action": "create", "name": "Unwanted", "tag": ""},
