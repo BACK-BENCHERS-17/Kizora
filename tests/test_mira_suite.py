@@ -1988,6 +1988,50 @@ def test_public_web_scraping_skill_describes_grounded_limits():
     assert "blocked" in skill["instructions"].lower()
 
 
+def test_unverified_research_does_not_hide_a_confirmed_dm_send():
+    from services.ai_router import run_agent_turn
+
+    send_call = {
+        "id": "send_message",
+        "type": "function",
+        "function": {
+            "name": "find_dm_contacts",
+            "arguments": '{"action":"send_now","name_query":"@aryanispe","message_text":"Hello"}',
+        },
+    }
+    llm_replies = [
+        {"role": "assistant", "content": None, "tool_calls": [send_call]},
+        {"role": "assistant", "content": "<p>Message sent to @aryanispe successfully.</p>"},
+    ]
+    with (
+        patch("services.ai_router.run_web_search", return_value={"results": [], "grounded_block": ""}),
+        patch("services.ai_router.analyze_market_asset", return_value={"ok": False}),
+        patch(
+            "services.ai_router._execute_native_tool_calls",
+            return_value=[(
+                send_call,
+                "find_dm_contacts",
+                {"action": "send_now", "name_query": "@aryanispe", "message_text": "Hello"},
+                {"ok": True, "sent_to": "@aryanispe", "channel": "Bot PM", "text": "Hello"},
+            )],
+        ),
+        patch(
+            "services.ai_router.call_llm_message",
+            side_effect=lambda *args, **kwargs: (llm_replies.pop(0), "Kizora Pro"),
+        ),
+    ):
+        result = run_agent_turn(
+            "PM him politely and scrape web for hosting details",
+            uid=94013,
+            chat_id=94013,
+            private_mode_override=True,
+        )
+
+    assert "Message sent to @aryanispe successfully" in result["response"]
+    assert "couldn't verify" in result["response"].lower()
+    assert "Verified sources" not in result["response"]
+
+
 def test_native_tool_interim_text_is_not_fed_back_as_answer_content():
     from services.ai_router import run_agent_turn
 
