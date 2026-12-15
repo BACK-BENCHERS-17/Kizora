@@ -116,18 +116,39 @@ def needs_market_analysis(query: str, history: list | None = None) -> bool:
         return False
     if _MARKET_QUERY_RE.search(q):
         return True
+    if is_market_quote_request(q, history=history):
+        return True
     if _CHART_WANT_RE.search(q) and history:
         recent_txt = " ".join(str(m.get("content", "")) for m in history[-4:])
         return bool(_MARKET_QUERY_RE.search(recent_txt))
     return False
 
 
-def is_market_quote_request(query: str) -> bool:
+def _latest_user_turn_has_market_asset(history: list | None) -> bool:
+    if not history:
+        return False
+    asset_tokens = set(_CRYPTO_ALIASES) | set(_EQUITY_ALIASES)
+    for turn in reversed(history):
+        if not isinstance(turn, dict) or turn.get("role") != "user":
+            continue
+        content = str(turn.get("content") or "")
+        tokens = re.findall(r"[A-Za-z0-9^.=]+", content.lower())
+        return any(token in asset_tokens for token in tokens)
+    return False
+
+
+def is_market_quote_request(query: str, history: list | None = None) -> bool:
     """Identify short, direct asset-price questions suitable for deterministic quote replies."""
     tokens = re.findall(r"[A-Za-z0-9^.=]+", (query or "").lower())
     asset_tokens = set(_CRYPTO_ALIASES) | set(_EQUITY_ALIASES)
-    if not any(token in asset_tokens for token in tokens) or _NON_QUOTE_MARKET_RE.search(query or ""):
+    if _NON_QUOTE_MARKET_RE.search(query or ""):
         return False
+    has_current_asset = any(token in asset_tokens for token in tokens)
+    if not has_current_asset:
+        return bool(
+            _QUOTE_REQUEST_RE.search(query or "")
+            and _latest_user_turn_has_market_asset(history)
+        )
     if _QUOTE_REQUEST_RE.search(query or ""):
         return True
 

@@ -40,6 +40,16 @@ BUILTIN_SKILLS = {
         "description": "Live web, news, crypto & weather research with source links",
         "instructions": "Use web_search for current news, prices, weather, or facts and cite clean <a href> links.",
     },
+    "public_webpage_scraper": {
+        "name": "public_webpage_scraper",
+        "description": "Scrape readable text and page metadata from publicly accessible websites",
+        "instructions": "Use fetch_webpage for a supplied or clearly identified public URL. Summarize only retrieved page content, cite the fetched URL, and say when access is blocked or scraping is prevented; never invent missing page data.",
+    },
+    "public_identity_research": {
+        "name": "public_identity_research",
+        "description": "Research public names and usernames across web sources and Telegram",
+        "instructions": "Use web_search for public-web results about a name; inspect Telegram only when the user gives an @handle or t.me link. Distinguish ambiguous same-name matches, verify claims against independent sources when available, cite exact retrieved URLs, and never infer private information or claim exhaustive coverage.",
+    },
     "contextual_live_research": {
         "name": "contextual_live_research",
         "description": "Resolve short research follow-ups from recent user intent and verify current claims",
@@ -169,6 +179,7 @@ _SKILL_TRIGGER_PATTERNS = {
     "profile_avatar_creator": r"\b(avatar|pfp|dp|profile\s+(pic|picture|photo))\b",
     "conversation_copilot": r"\b(dm|pm|business|reply|chat|message|send)\b",
     "portfolio_builder": r"\b(portfolio|website|resume|cv|profile)\b",
+    "public_identity_research": r"\b(check|look\s+up|search\s+for|who\s+is)\b",
     "study_tutor": r"\b(quiz|teach|learn|explain|study|practice|lesson)\b",
 }
 

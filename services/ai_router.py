@@ -178,6 +178,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - If the user asks about a Telegram @username / t.me link (or asks for "whole details" / "send profile video/photo" in follow-up), inspect their full profile, linked bio channels/bots, linked websites, personal channel, profile audio, photo count, and send their public profile photo/video if requested (or state clearly when only static photos are exposed, without claiming unavailable video/private data). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
 - If the user asks how many PMs / DMs are in their account, use find_dm_contacts(action="list_pms"). Clearly separate tracked Kizora/Business chats from the user's personal Telegram inbox; if personal_inbox_available is false, report it as "not connected" rather than 0. Bot API records cannot enumerate a user's full personal inbox.
 - Public profile and portfolio facts must come only from retrieved page content or cited search results. Never invent location, skills, projects, employers, or social accounts. If a detail is missing, mark it unverified. A portfolio bundle is not published online unless a hosting tool confirms deployment.
+- When asked to check a plain name, search the public web; when given an @handle or t.me link, inspect its public Telegram profile too. Disambiguate people with the same name, verify claims with independent sources when available, cite exact retrieved URLs, and never claim that every site was searched.
 - For live research, cite only exact HTTP(S) URLs present in retrieved source blocks; never construct or guess a source URL.
 - In Telegram Business PM chats (`business_chat_only`), act naturally as Kizora AI assisting inside that DM — know clearly WHICH person is currently asking (`User: ...`) and answer for THAT specific person cleanly. NEVER repeat internal system tags or labels like "3-way business chat", "branded mode", "ghost mode", "Partner=you", or "Account Owner" to users, and NEVER end replies with filler sign-offs like "Ready when you are! 🚀".
 - Animated Screen Effects (<effect key="..."/>): ONLY on genuinely special/milestone messages (congrats, celebration, huge win, warm gratitude, playful roast — NEVER on ordinary questions), optionally include one <effect key="party"/> (🎉 confetti), <effect key="fire"/> (🔥), <effect key="heart"/> (❤️), <effect key="like"/> (👍), or <effect key="poop"/> (💩 playful roast).
@@ -203,7 +204,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
   * When ANY user asks to check/transfer credits or Owner asks to give/deduct credits or change a plan ("8867554878 ko 500 credits do", "deduct 50 credits from @user", "send 20 credits to @friend"), ALWAYS call `manage_credits(...)`!
   * When an Owner asks to broadcast ("broadcast karo: ...", "sab users ko msg bhejo ..."), ALWAYS call `broadcast_message(message_text=..., execute_now=True)` if they gave the message to send now (or `execute_now=False` if they asked for a draft/preview)!
   * When user asks to send a PM ("send pm to dev", "dev ko hi bhejo"), ALWAYS call `find_dm_contacts(...)`: if name & text are both clear, use `action='send_now'`; if unclear/multiple matches, use `action='search'` or `'list_pms'` so Kizora displays clear clickable Send/Open buttons!
-- When the user mentions websites or bare domains (e.g. site.com, name.eu.cc, name.pto) or asks for a table, use live site inspection & DNS facts directly and build a crisp <table bordered striped>; clearly note unresolved DNS hostnames or redirects.
+- When the user mentions a website or bare domain, inspect it and report only retrieved page and DNS facts. Use compact headings and bullets for page/profile details; reserve tables for short comparisons or numeric data, and never put long descriptions or URLs in table cells. Clearly note unresolved DNS hostnames or redirects.
 - If the user asks to reply to messages in a DM/reply thread ("reply his all msgs", "kizora"), read the quoted/recent DM messages in history and write the actual direct, natural replies ready to send.
 - Multi-turn context: ALWAYS review the recent conversation history thoroughly! If the user replies briefly (e.g. "daily", "yes", "make it", "button me bhejo"), execute it immediately against the previous turn rather than asking clarifying questions repeatedly.
 - File delivery: Claim a file was created or attached only when a tool result contains the actual file bytes. Never say a site was published unless a hosting tool confirms deployment.
@@ -218,6 +219,7 @@ OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — visually structured with veri
 - Return one final answer only. Never include agent/persona labels such as @analytics:, internal drafts, or duplicated answers.
 - For live research, use supplied retrieved facts and never replace them with a knowledge-cutoff disclaimer or unsupported figures.
 - Use rich visual layout whenever helpful: <h3><tg-emoji emoji-id="...">✨</tg-emoji> Title</h3> headings, <table bordered striped><tr><th>...</th></tr>...</table> for structured profiles/PMs/technicals/comparisons, <details><summary>...</summary>...</details> or <blockquote expandable> for secondary details/sources, <ul><li> bullets, and a concise <footer>...</footer> note.
+- Website/profile formatting override: use concise sections and bullets instead of tables containing long prose or URLs. Label social links from their actual hostname and link to the exact retrieved URL. Never invent brand emoji IDs or claim an icon is an official platform logo unless it is from the verified emoji catalog.
 - Supported tags: <h3>, <b>, <i>, <u>, <s>, <code>, <pre><code class="language-...">, <tg-math>, <p>, <ul><li>, <ol><li>, <blockquote expandable>, <details><summary>, <table bordered striped><tr><th><td>, <a href="URL">, <tg-emoji emoji-id="...">, <footer>.
 - If Telegram profile inspection includes `personal_chat_recent_posts`, include key recent posts/highlights from their pinned personal channel cleanly.
 - NEVER use Markdown (**, ##, ```).
@@ -227,7 +229,7 @@ OUTPUT FORMAT (Telegram Bot API 10.x Rich HTML — visually structured with veri
 _TOOL_INSTRUCTIONS = """TOOLS (call natively via function calling when needed):
 - web_search(query): Live web, news, crypto, weather & forex search
 - market_analysis(symbol_or_query, include_chart): Verified multi-source spot/FX quotes + full daily OHLCV technical indicators (MA stack, ADX/+DI/-DI, RSI, MACD, Stoch/KDJ, Bollinger, Pivots, 20d Volume ratio) + optional candlestick PNG chart
-- fetch_webpage(url): Inspect domain DNS, redirects, title, meta & webpage text
+- fetch_webpage(url): Scrape publicly accessible page text and metadata; report when access is blocked
 - find_dm_contacts(action, name_query, message_text, target_chat_id): Search/list PM & Business DMs ('list_pms'), read a client's recent messages ('read_chat'), or message/talk to a user/client directly when the owner asks ('send_now' or interactive buttons)
 - manage_credits(action, target_user, amount, plan, reason): Check credits/plan ('check'), Owner-only grant/deduct/set_plan ('give', 'take', 'set_plan'), or user-to-user credit transfer ('transfer')
 - broadcast_message(message_text, execute_now): Owner-only tool to send a broadcast to all bot users right away (execute_now=true) or generate a preview + 1-tap Send button (execute_now=false)
@@ -293,7 +295,7 @@ _OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "fetch_webpage",
-            "description": "Inspect a website URL or domain (DNS check, redirect target, title, meta, page content).",
+            "description": "Fetch a public website URL or domain and return DNS, redirects, title, metadata, and readable page text. Report when the site blocks access; do not invent scraped content.",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
@@ -829,6 +831,81 @@ def _format_markdown_table_reply(text: str) -> str:
     return "".join(blocks)
 
 
+def _compact_long_rich_tables(text: str) -> str:
+    soup = BeautifulSoup(text, "html.parser")
+    changed = False
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        data_rows = [row for row in rows if row.find("td")]
+        headers = []
+        for row in rows:
+            header_cells = row.find_all("th", recursive=False)
+            if header_cells:
+                headers = [cell.get_text(" ", strip=True) for cell in header_cells]
+                break
+        too_wide = any(
+            len(cell.get_text(" ", strip=True)) > 100
+            or any(len(str(anchor.get("href") or "")) > 60 for anchor in cell.find_all("a"))
+            for row in data_rows
+            for cell in row.find_all("td")
+        )
+        if not too_wide:
+            continue
+
+        blocks = []
+        for row in data_rows:
+            cells = row.find_all("td", recursive=False) or row.find_all("td")
+            if len(cells) < 2:
+                continue
+            def render_cell(cell):
+                anchors = []
+                seen_urls = set()
+                for anchor in cell.find_all("a", href=True):
+                    url = str(anchor.get("href") or "").strip()
+                    parsed = urllib.parse.urlsplit(url)
+                    if (
+                        parsed.scheme not in ("http", "https")
+                        or not parsed.hostname
+                        or parsed.username
+                        or parsed.password
+                        or url in seen_urls
+                    ):
+                        continue
+                    seen_urls.add(url)
+                    title = anchor.get_text(" ", strip=True) or parsed.hostname
+                    anchors.append(
+                        f'<li><a href="{html_lib.escape(url, quote=True)}">'
+                        f"{html_lib.escape(title)}</a></li>"
+                    )
+                if anchors:
+                    return f"<ul>{''.join(anchors)}</ul>"
+                value = cell.get_text(" ", strip=True)
+                return f"<p>{html_lib.escape(value)}</p>" if value else ""
+
+            if len(cells) == 2:
+                label = cells[0].get_text(" ", strip=True)
+                value = render_cell(cells[1])
+                blocks.append(
+                    (f"<p><b>{html_lib.escape(label)}</b></p>" if label else "") + value
+                )
+                continue
+
+            for index, cell in enumerate(cells):
+                value = render_cell(cell)
+                if not value:
+                    continue
+                if index == 0:
+                    label = cell.get_text(" ", strip=True)
+                    blocks.append(f"<p><b>{html_lib.escape(label)}</b></p>" if label else value)
+                    continue
+                column = headers[index] if index < len(headers) else f"Column {index + 1}"
+                blocks.append(f"<p><b>{html_lib.escape(column)}</b></p>{value}")
+        if blocks:
+            table.replace_with(BeautifulSoup("".join(blocks), "html.parser"))
+            changed = True
+    return str(soup) if changed else text
+
+
 def _format_market_summary_text(text: str) -> str:
     if re.search(r"<(?:table|blockquote|pre|details)\b", text, re.I):
         return ""
@@ -894,7 +971,10 @@ def _ensure_rich_structure(text: str) -> str:
     market_summary = _format_market_summary_text(content)
     if market_summary:
         return market_summary
-    if not content or _RICH_BLOCK_TAG_RE.search(content):
+    if not content:
+        return content
+    content = _compact_long_rich_tables(content)
+    if _RICH_BLOCK_TAG_RE.search(content):
         return content
 
     emoji_tags: dict[str, str] = {}
@@ -2757,7 +2837,7 @@ def run_agent_turn(
     priv = is_private_mode(actual_speaker_uid) if private_mode_override is None else bool(private_mode_override)
     history_allowed = not priv
     want_mkt = bool(enable_tools and not image_data and needs_market_analysis(query, history=history))
-    market_quote_requested = bool(want_mkt and is_market_quote_request(query))
+    market_quote_requested = bool(want_mkt and is_market_quote_request(query, history=history))
     research_requested = bool(
         enable_tools
         and not image_data
@@ -2805,6 +2885,7 @@ def run_agent_turn(
     feature_gap: dict | None = None
     verified_sources: list[dict] = []
     verified_research_sources: list[dict] = []
+    confirmed_message_sends: list[dict] = []
 
     def _remember_source(title: str, url: str, research: bool = False):
         canonical = _canonical_source_url(url)
@@ -3217,6 +3298,10 @@ def run_agent_turn(
 
     def _collect_side_effects(t_name: str, t_res: dict):
         nonlocal trigger_widget, feature_gap
+        if t_name == "find_dm_contacts" and t_res.get("ok") and t_res.get("sent_to"):
+            sent_to = str(t_res["sent_to"])
+            if not any(item["sent_to"] == sent_to for item in confirmed_message_sends):
+                confirmed_message_sends.append({"sent_to": sent_to})
         if not feature_gap and not priv:
             feature_gap = _feature_gap_from_tool_result(t_name, t_res)
         if t_name in ("generate_image", "market_analysis", "inspect_telegram_profile") and (t_res.get("image_url") or t_res.get("_image_url") or t_res.get("_image_bytes")):
@@ -3308,11 +3393,21 @@ def run_agent_turn(
         )
         if requires_source_citations:
             if not verified_research_sources:
-                response_html = (
-                    "<h3>🔎 Couldn't verify the latest information</h3>"
-                    "<p>Live sources did not return verifiable results, so I won't guess or invent links. "
-                    "Please try again later or share a source to inspect.</p>"
-                )
+                if confirmed_message_sends:
+                    sent_recipients = "".join(
+                        f"<p>Message sent to <b>{html_lib.escape(item['sent_to'])}</b> successfully.</p>"
+                        for item in confirmed_message_sends
+                    )
+                    response_html = (
+                        sent_recipients
+                        + "<p>I couldn't verify the requested web details, so I did not include unverified information.</p>"
+                    )
+                else:
+                    response_html = (
+                        "<h3>🔎 Couldn't verify the latest information</h3>"
+                        "<p>Live sources did not return verifiable results, so I won't guess or invent links. "
+                        "Please try again later or share a source to inspect.</p>"
+                    )
             else:
                 response_html = _normalize_research_answer(
                     raw_text,

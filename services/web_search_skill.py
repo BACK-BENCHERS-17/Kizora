@@ -68,6 +68,24 @@ _FOLLOWUP_IGNORE_RE = re.compile(
     re.I,
 )
 _FOLLOWUP_PREFIX_RE = re.compile(r"^(?:and|what about|how about|in|for|at|there|same)\s+", re.I)
+_AMBIGUOUS_SHORT_QUERY_RE = re.compile(
+    r"^(?:rate|rates|price|quote|value|news|latest|update|updates|details)[?.! ]*$",
+    re.I,
+)
+_PUBLIC_NAME_LOOKUP_RE = re.compile(
+    r"^(?:check|look\s+up|search\s+for)\s+@?"
+    r"([a-z0-9][a-z0-9_.-]*(?:\s+[a-z0-9][a-z0-9_.-]*){0,2})[?.! ]*$",
+    re.I,
+)
+_NON_NAME_LOOKUPS = {"my profile", "my account", "the website", "this profile", "this site"}
+_SEARCH_RELEVANCE_STOPWORDS = {
+    "about", "after", "again", "also", "and", "are", "ask", "can", "check",
+    "details", "for", "from", "him", "his", "how", "into", "latest", "me",
+    "more", "my", "news", "of", "on", "or", "please", "pm", "politely",
+    "rate", "rates", "service", "services", "the", "their", "them", "they",
+    "this", "today", "updates", "what", "when", "where", "which", "who",
+    "with", "would", "you",
+}
 
 
 def _current_turn_text(query: str) -> tuple[str, str]:
@@ -127,6 +145,11 @@ def needs_web_search(query: str, history: list | None = None) -> bool:
     q, reply_context = _current_turn_text(query)
     if len(q) < 3 or _INTERNAL_CHAT_CMD_RE.search(q):
         return False
+    if _AMBIGUOUS_SHORT_QUERY_RE.fullmatch(q):
+        return False
+    name_lookup = _PUBLIC_NAME_LOOKUP_RE.fullmatch(q)
+    if name_lookup and name_lookup.group(1).strip().lower() not in _NON_NAME_LOOKUPS:
+        return True
     direct_intent = bool(_WEB_INTENT_RE.search(q))
     is_followup = _is_contextual_followup(q)
     if direct_intent and not is_followup:
@@ -171,6 +194,39 @@ def clean_search_query(raw_query: str) -> str:
     s = _FILLER_PREFIX_RE.sub("", s).strip()
     s = re.sub(r"[?!.,;]+$", "", s).strip()
     return s if len(s) >= 2 else raw_query.strip()
+
+
+def _relevance_terms(text: str) -> set[str]:
+    terms = set()
+    for token in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        if len(token) < 4 or token in _SEARCH_RELEVANCE_STOPWORDS:
+            continue
+        if token.endswith("ies") and len(token) > 5:
+            token = token[:-3] + "y"
+        elif token.endswith("ing") and len(token) > 6:
+            token = token[:-3]
+        elif token.endswith("ed") and len(token) > 5:
+            token = token[:-2]
+        elif token.endswith("s") and len(token) > 4:
+            token = token[:-1]
+        terms.add(token)
+    return terms
+
+
+def _filter_irrelevant_results(query: str, results: list[dict]) -> list[dict]:
+    query_terms = _relevance_terms(query)
+    if not query_terms:
+        return [] if _AMBIGUOUS_SHORT_QUERY_RE.fullmatch(query.strip()) else results
+
+    relevant = []
+    for result in results:
+        searchable_text = " ".join(
+            str(result.get(key) or "")
+            for key in ("title", "snippet", "url")
+        )
+        if query_terms & _relevance_terms(searchable_text):
+            relevant.append(result)
+    return relevant
 
 
 def _search_bing_rss(q: str, max_results: int = 5) -> list[dict]:
@@ -449,6 +505,7 @@ def run_web_search(query: str, max_results: int = 6) -> dict:
         except Exception:
             pass
 
+    merged = _filter_irrelevant_results(clean_q, merged)
     hits = merged[:max_results]
 
     # Ground top 2 web URLs automatically when live figures/rates/news are requested
