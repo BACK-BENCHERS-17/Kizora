@@ -2021,6 +2021,60 @@ def test_plain_name_check_triggers_grounded_public_web_search():
     assert needs_web_search("check my profile") is False
 
 
+def test_plain_username_check_resolves_only_single_token_telegram_candidates():
+    from services.web_search_skill import public_telegram_username_candidate
+
+    assert public_telegram_username_candidate("check aryanispe") == "aryanispe"
+    assert public_telegram_username_candidate("look up @aryanispe") == "aryanispe"
+    assert public_telegram_username_candidate("check Aryan Kumar") == ""
+    assert public_telegram_username_candidate("check my profile") == ""
+    assert public_telegram_username_candidate("check example.com") == ""
+
+
+def test_plain_username_check_uses_verified_telegram_preview_when_web_has_no_hits():
+    from services.ai_router import run_agent_turn
+
+    profile = {
+        "username": "@aryanispe",
+        "url": "https://t.me/aryanispe",
+        "display_name": "ARYANISPE",
+        "bio": "A public profile bio.",
+        "extra": "@aryanispe",
+        "public_preview_available": True,
+        "telegram_api": {},
+    }
+    llm_reply = {
+        "role": "assistant",
+        "content": "<h3>Telegram Profile</h3><p>@aryanispe: A public profile bio.</p>",
+    }
+
+    with (
+        patch("services.ai_router.inspect_telegram_profile", return_value=profile) as inspect_profile,
+        patch(
+            "services.ai_router.run_web_search",
+            return_value={
+                "results": [],
+                "grounded_block": "GROUNDED LIVE WEB SEARCH RESULTS:\n\nNo web results found for this query.",
+            },
+        ),
+        patch(
+            "services.ai_router.call_llm_message",
+            return_value=(llm_reply, "Kizora Pro"),
+        ),
+    ):
+        result = run_agent_turn(
+            "check aryanispe",
+            uid=94015,
+            chat_id=94015,
+            private_mode_override=True,
+        )
+
+    inspect_profile.assert_called_once()
+    assert "ARYANISPE" in result["response"]
+    assert "couldn't verify" not in result["response"].lower()
+    assert "https://t.me/aryanispe" in result["response"]
+
+
 def test_public_identity_research_skill_requires_disambiguation_and_sources():
     from services.skills_registry import BUILTIN_SKILLS
 
