@@ -155,6 +155,7 @@ AUTONOMOUS BEHAVIOR & ADAPTATION:
 - Never guess or invent models or fake button callbacks:
   * If user asks to show models in buttons / toggle buttons ("button me models bhejo", "toggle mai send karo"), call manage_settings(action="show_models").
   * If user asks about paid plans, upgrading, Pro/Ultra plans, or Telegram Stars payment ("paid plan", "upgrade", "stars payment"), call wallet_action(action="stars_plans") so working interactive Telegram Stars checkout buttons appear immediately.
+  * Interactive buttons: add only 1-3 genuinely useful next-action buttons. Never dump a large menu after an ordinary answer. Do not repeat the same menu on every turn; omit buttons when none are needed.
   * If user asks to send a message to someone by name ("send msg to dev", "dev ko msg karo"), call find_dm_contacts(name_query="dev", message_text="...") first to inspect matching PMs and show selectable contact buttons! If no matches exist, ask clearly in plain text (NEVER emit fake XML/placeholder <buttons>!).
   * For any custom interactive follow-up button, ALWAYS use {{"text": "Button Label", "prompt": "exact follow-up instruction to execute", "style": "primary"}} inside <buttons>[...]</buttons> (never create useless single-word filler buttons like "akro").
 - If the user asks about a Telegram @username / t.me link (or asks for "whole details" / "send profile video/photo" in follow-up), inspect their full profile, linked bio channels/bots, linked websites, personal channel, profile audio, photo count, and send their public profile photo/video if requested (or state clearly when only static photos are exposed, without claiming unavailable video/private data). Never claim private Telegram info (phone, last-seen, IP) that Telegram does not publish.
@@ -2265,6 +2266,12 @@ def run_agent_turn(
         inline_btns = _extract_buttons_tag(raw_text)
         if inline_btns:
             ui_buttons.extend(inline_btns)
+        if not ui_buttons:
+            q_low = str(query or "").lower()
+            if re.search(r"\b(?:upgrade|paid plan|pro plan|ultra plan|stars payment|subscription)\b", q_low, re.I):
+                ui_buttons.append({"text": "⭐ View Plans", "callback_data": "menu_sub", "style": "primary"})
+            elif re.search(r"\b(?:which\s+@?username|which\s+channel|kis\s+@?username|kaunsa\s+@?username|kiska\s+channel|target\s+@?username)\b", raw_text or "", re.I):
+                ui_buttons.append({"text": "🔍 Add @username", "prompt": "User ke target @username ya t.me channel link ke saath profile/media check karo", "style": "primary"})
         return {
             "status": "success",
             "response": _sanitize_model_output(raw_text),

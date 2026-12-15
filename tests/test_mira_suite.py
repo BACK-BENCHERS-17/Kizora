@@ -543,6 +543,13 @@ def test_custom_emoji_inspector_skills_and_business_dm_logging():
     from services.skills_registry import create_or_update_skill, list_all_skills, remove_skill
     from services.ai_router import _extract_reaction_tag, _sanitize_model_output
 
+    import bot as bot_mod
+    assert bot_mod._is_capabilities_question("what can you do")
+    assert bot_mod._is_capabilities_question("what are you can do")
+    assert bot_mod._is_capabilities_question("ye sab kar pana chaiye")
+    assert bot_mod._is_capabilities_question("aap kya kar sakte ho")
+    assert not bot_mod._is_capabilities_question("make an image of a sunset")
+
     assert _sanitize_model_output("Here it is! [open_hub_widget()] Ready. <react emoji=\"🔥\"/>") == "Here it is!  Ready."
     assert _extract_reaction_tag("Nice work! <react emoji=\"🔥\"/>") == "🔥"
     assert _extract_reaction_tag("Routine answer.") == ""
@@ -1651,6 +1658,25 @@ def test_channel_and_third_party_media_resolution(monkeypatch):
     )
     ctx = bot._extract_reply_context(fwd_msg)
     assert "@iflexvault" in ctx and "@d3vsx" in ctx
+
+    photo_msg = SimpleNamespace(
+        reply_to_message=SimpleNamespace(
+            from_user=SimpleNamespace(first_name="Partner", username="partnerx"),
+            forward_from_chat=None,
+            sender_chat=None,
+            forward_from=None,
+            text=None,
+            caption=None,
+            sticker=None,
+            photo=[SimpleNamespace(file_id="photo-1")],
+            video=None,
+            document=None,
+            audio=None,
+        )
+    )
+    photo_ctx = bot._extract_reply_context(photo_msg)
+    assert "Partner (@partnerx)" in photo_ctx
+    assert "[Photo]" in photo_ctx
 
 
 

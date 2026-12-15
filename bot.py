@@ -770,6 +770,61 @@ def main_menu_markup(uid: int) -> dict:
     return rows_markup(rows)
 
 
+def _is_capabilities_question(text: str) -> bool:
+    q = re.sub(r"[^\w\s]", " ", str(text or "").lower())
+    q = re.sub(r"\s+", " ", q).strip()
+    if not q:
+        return False
+    return bool(re.search(
+        r"(?:what\s+(?:can|do)\s+(?:you|u)\s+(?:do|help|offer|handle)|"
+        r"what\s+(?:are\s+)?(?:you|u)\s+(?:can\s+)?(?:do|useful)|"
+        r"what\s+(?:are|is)\s+(?:your|u+r)\s+(?:features|capabilities|abilities|skills)|"
+        r"(?:tum|aap|app|u)\s+(?:kya|kaunsi|kon\s*si)\s+(?:kar|kaam|features|capabilities)|"
+        r"kya\s+(?:kar|kro|kaam)\s+(?:sak|sakt|pa|pati)|"
+        r"ye\s+sab\s+(?:kar|kya)|"
+        r"(?:your|kizora)\s+(?:capabilities|features|skills)|"
+        r"(?:show|batao|bata)\s+(?:me\s+)?(?:what\s+you\s+can\s+do|apni|tumhari)\s*(?:features|skills|capabilities|kaam)?)",
+        q,
+    ))
+
+
+def _build_capabilities_text(uid: int) -> str:
+    plan = sync_get_user(uid).get("plan", "free").lower()
+    plan_label = plan.replace("_", " ").title()
+    if plan in ("pro", "ultra", "ultra_pro"):
+        plan_status = f"✅ Active · {plan_label} Plan"
+    else:
+        plan_status = "⭐ Upgrade to Pro"
+
+    return (
+        f"{pe('sparkle')} <h3>Kizora AI — Main Kya-Kya Kar Sakta Hoon</h3>\n"
+        "<ul>"
+        "<li><b>Trading with Walt:</b> 146+ markets par real-money crypto, stocks, ETFs, metals, oil, FX aur indices. Positions open/close, TP/SL set, margin add/release, balance/orders/history check, aur trading signal cards.</li>"
+        "<li><b>Research:</b> Live prices, news, charts, technical levels, web pages aur PDFs search/read karo.</li>"
+        "<li><b>Content creation:</b> Images generate/edit, photos ko animate, short videos, songs aur voice notes bana sakta hoon.</li>"
+        "<li><b>Everyday help:</b> Reminders/schedules, daily briefing, polls/quizzes, forum topics, stickers, documents aur tumhari preferences yaad rakhna.</li>"
+        "</ul>\n"
+        "<blockquote><b>Mira Pro:</b> Web pages publish, external MCP servers connect aur websites remotely browse.</blockquote>\n"
+        "<p><b>Kya try karna hai?</b> Trading, research, image, video, music, reminder, poll, ya koi naya project batao.</p>\n"
+        "<p>Aapka reply style bhi set kar sakte ho: short &amp; to the point, warm &amp; chatty, detailed &amp; nerdy, jokes ke saath ya bina jokes.</p>"
+        f"<footer><b>{plan_status}</b></footer>"
+    )
+
+
+def _capabilities_markup(uid: int) -> dict:
+    plan = sync_get_user(uid).get("plan", "free").lower()
+    if plan in ("pro", "ultra", "ultra_pro"):
+        plan_label = plan.replace("_", " ").title()
+        plan_row = [btn(f"✅ Active · {plan_label} Plan", callback_data="kizora_stars", style="primary")]
+    else:
+        plan_row = [btn("⭐ Upgrade to Pro", callback_data="menu_sub", style="primary")]
+    return rows_markup([
+        [btn("📈 Trading", callback_data="kizora_search_hint", style="primary"), btn("🔍 Research", callback_data="kizora_search_hint")],
+        [btn("🎨 Create", callback_data="kizora_img_hint"), btn("⏰ Reminders", callback_data="kizora_schedules")],
+        plan_row,
+    ])
+
+
 def _stars_store_markup(include_back: bool = True) -> dict:
     rows = [[btn(f"⭐ {prod['title']} — {prod['stars']} XTR", callback_data=f"star_buy_{pid}", style="primary" if pid == "plan_pro" else None)] for pid, prod in STAR_PRODUCTS.items()]
     if include_back:
@@ -2053,6 +2108,17 @@ def cmd_start(msg):
         send_ephemeral_rich(bot, text=help_html, chat_id=msg.chat.id, receiver_user_id=uid, reply_to=msg.message_id)
         return
 
+    if cmd_head == "/help":
+        send_rich(
+            bot,
+            msg.chat.id,
+            _build_capabilities_text(uid),
+            reply_to=msg.message_id,
+            reply_markup=_capabilities_markup(uid),
+            message_thread_id=thread_id,
+        )
+        return
+
     text = _build_welcome(uid, name, lang)
     sync_log_chat_message(msg.chat.id, uid, name, "user", raw_cmd or "/start", thread_id=thread_id or 0)
     sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", text, thread_id=thread_id or 0)
@@ -2871,6 +2937,14 @@ def _extract_reply_context(msg) -> str:
     r_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
     if not r_txt and getattr(rep, "sticker", None):
         r_txt = f"[Sticker {getattr(rep.sticker, 'emoji', '')}]"
+    if not r_txt and getattr(rep, "photo", None):
+        r_txt = "[Photo]"
+    if not r_txt and getattr(rep, "video", None):
+        r_txt = "[Video]"
+    if not r_txt and getattr(rep, "document", None):
+        r_txt = "[Document]"
+    if not r_txt and getattr(rep, "audio", None):
+        r_txt = "[Audio]"
     if not r_txt and not fwd_note:
         return ""
     return f'[Replying to {sender_tag}{fwd_note}: "{r_txt[:700]}"]'
@@ -3833,6 +3907,22 @@ def handle_text(msg):
             plan  = sync_get_user(uid).get("plan","free")
             limit = sync_get_config(f"{plan}_group_month")
             bot.reply_to(msg, tf("error.group_limit", lang, limit=limit)); return
+
+    if _is_capabilities_question(prompt):
+        response = _build_capabilities_text(uid)
+        reply_kb = _capabilities_markup(uid)
+        sync_log_chat_message(msg.chat.id, 0, "Kizora AI", "assistant", response, thread_id=getattr(msg, "message_thread_id", None) or 0)
+        mk = _month_key()
+        sync_increment_count(uid, f"pm_{mk}" if is_pm else f"grp_{mk}")
+        send_rich(
+            bot,
+            msg.chat.id,
+            response,
+            reply_to=msg.message_id,
+            reply_markup=reply_kb,
+            message_thread_id=getattr(msg, "message_thread_id", None) or None,
+        )
+        return
 
     thread_id  = getattr(msg, "message_thread_id", None) or 0
     bundle     = sync_get_user_bundle(uid, thread_id=thread_id)
