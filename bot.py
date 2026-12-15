@@ -945,7 +945,8 @@ def handle_callback(call):
             pass
 
     if d == "menu_newchat":
-        sync_clear_chat_history(uid)
+        thread_id = getattr(getattr(call, "message", None), "message_thread_id", None) or 0
+        sync_clear_chat_history(uid, thread_id=thread_id)
         answer("Chat history cleared!")
         name = call.from_user.first_name or "there"
         edit(_build_welcome(uid, name, lang), main_menu_markup(uid))
@@ -4041,6 +4042,19 @@ def handle_channel_post(msg):
             send_rich(bot, chat_id, error_html, reply_to=message_id or None)
 
 
+def _load_turn_history(bundle: dict, is_pm: bool, chat_id: int, thread_id: int) -> list:
+    if bundle.get("private_mode"):
+        return []
+    if is_pm:
+        return bundle.get("chat_history") or []
+    recent_logs = sync_get_recent_chat_context(chat_id, thread_id=thread_id, limit=16, is_business=False)
+    return [
+        {"role": "assistant" if row.get("role") == "assistant" else "user", "content": row.get("text", "")}
+        for row in recent_logs[:-1]
+        if row.get("text")
+    ] if recent_logs else []
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text","photo","video","audio","sticker"])
 def handle_text(msg):
     uid, first_name, username, is_anon_admin = _effective_sender(msg)
@@ -4479,25 +4493,7 @@ def handle_text(msg):
     if show_thinking:
         card.start(theme["stage"], icon_key=theme["icon_key"])
 
-    if priv:
-        history = []
-    elif not is_pm:
-        recent_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=16, is_business=False)
-        history = [
-            {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
-            for r in recent_logs[:-1]
-            if r.get("text")
-        ] if recent_logs else []
-    else:
-        history = bundle["chat_history"]
-        if not history:
-            recent_logs = sync_get_recent_chat_context(msg.chat.id, thread_id=thread_id, limit=16, is_business=False)
-            if recent_logs:
-                history = [
-                    {"role": "assistant" if r.get("role") == "assistant" else "user", "content": r.get("text", "")}
-                    for r in recent_logs[:-1]
-                    if r.get("text")
-                ]
+    history = _load_turn_history(bundle, is_pm, msg.chat.id, thread_id)
     chosen_model = bundle["ai_model"]
     if not chosen_model.startswith("auto:"):
         chosen_model = "auto:smart"

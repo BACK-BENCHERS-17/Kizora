@@ -1609,7 +1609,11 @@ def test_botnews_research_uses_telegram_posts_and_only_verified_source_links():
 
 
 def test_greeting_does_not_inherit_older_research_or_portfolio_intents():
-    from services.ai_router import _is_portfolio_build_request, _is_telegram_news_request
+    from services.ai_router import (
+        _is_portfolio_build_request,
+        _is_telegram_news_request,
+        _resolve_telegram_research_target,
+    )
 
     history = [
         {"role": "user", "content": "Build a portfolio website for me"},
@@ -1622,6 +1626,12 @@ def test_greeting_does_not_inherit_older_research_or_portfolio_intents():
     assert _is_telegram_news_request("hi", history) is False
     assert _is_portfolio_build_request("Build my portfolio", history) is True
     assert _is_telegram_news_request("Telegram botnews latest updates", history) is True
+    assert _is_telegram_news_request("on Telegram", history) is True
+    assert _resolve_telegram_research_target("on Telegram", history) == "BotNews"
+    assert _is_portfolio_build_request(
+        "From iflexvault.pro get the details",
+        history[:2],
+    ) is True
 
 
 def test_private_turn_does_not_reload_transcript_after_history_clear(monkeypatch):

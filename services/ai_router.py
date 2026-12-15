@@ -951,14 +951,37 @@ def _resolve_history_web_targets(query: str, history: list | None, allow_history
 
 
 def _telegram_research_context(query: str, history: list | None, allow_history: bool = True) -> str:
-    parts = [query or ""]
-    if allow_history:
-        parts.extend(
+    current = str(query or "").strip()
+    if not allow_history or not re.search(r"\b(?:telegram|t\.me|bots?|bot[\s_-]*news|channels?)\b", current, re.I):
+        return current
+
+    latest_user = next(
+        (
             str(turn.get("content") or "")
-            for turn in (history or [])[-12:]
+            for turn in reversed(history or [])
             if isinstance(turn, dict) and turn.get("role") == "user"
-        )
-    return " ".join(parts)
+        ),
+        "",
+    )
+    latest_assistant = next(
+        (
+            str(turn.get("content") or "")
+            for turn in reversed(history or [])
+            if isinstance(turn, dict) and turn.get("role") == "assistant"
+        ),
+        "",
+    )
+    has_prior_news_request = bool(
+        re.search(r"\b(?:telegram|t\.me|bot[\s_-]*news|bots?)\b", latest_user, re.I)
+        and _TELEGRAM_NEWS_RE.search(latest_user)
+    )
+    assistant_asked_for_clarification = bool(
+        "?" in latest_assistant
+        and re.search(r"\b(?:telegram|bot|channel|username|handle|specific)\b", latest_assistant, re.I)
+    )
+    if has_prior_news_request and assistant_asked_for_clarification:
+        return f"{latest_user} {current}".strip()
+    return current
 
 
 def _is_telegram_news_request(query: str, history: list | None = None, allow_history: bool = True) -> bool:
@@ -984,14 +1007,18 @@ def _resolve_telegram_research_target(
         return "BotNews"
     if not _is_telegram_news_request(query, history, allow_history):
         return ""
-    if allow_history:
-        for turn in reversed((history or [])[-12:]):
-            if not isinstance(turn, dict) or turn.get("role") != "user":
-                continue
-            content = turn.get("content")
-            handles = extract_telegram_handles(content) if isinstance(content, str) else []
-            if handles:
-                return handles[0]
+    if allow_history and context != str(query or "").strip():
+        latest_user = next(
+            (
+                str(turn.get("content") or "")
+                for turn in reversed(history or [])
+                if isinstance(turn, dict) and turn.get("role") == "user"
+            ),
+            "",
+        )
+        handles = extract_telegram_handles(latest_user)
+        if handles:
+            return handles[0]
     return "BotNews"
 
 
@@ -1039,19 +1066,58 @@ def _filter_unverified_research_links(text: str, verified_urls: set[str]) -> str
 
 
 def _is_portfolio_build_request(query: str, history: list | None = None) -> bool:
-    user_turns = [
-        str(turn.get("content") or "")
-        for turn in (history or [])[-12:]
-        if isinstance(turn, dict) and turn.get("role") == "user" and isinstance(turn.get("content"), str)
-    ]
-    context = " ".join([*user_turns, str(query or "")]).lower()
-    asks_portfolio = re.search(r"\b(?:portfolio|personal\s+(?:site|website))\b", context, re.I)
+    current = str(query or "").strip()
+    asks_portfolio = re.search(r"\b(?:portfolio|personal\s+(?:site|website))\b", current, re.I)
     asks_to_build = re.search(
         r"\b(?:build|create|make|generate|design|develop|publish|bana(?:o)?|banado|ready)\b",
-        context,
+        current,
         re.I,
     )
-    return bool(asks_portfolio and asks_to_build)
+    if asks_portfolio and asks_to_build:
+        return True
+
+    if re.fullmatch(r"(?:hi+|hello+|hey+|thanks?|thank\s+you|ok(?:ay)?|sure)", current, re.I):
+        return False
+
+    latest_user = next(
+        (
+            str(turn.get("content") or "")
+            for turn in reversed(history or [])
+            if isinstance(turn, dict) and turn.get("role") == "user"
+        ),
+        "",
+    )
+    latest_assistant = next(
+        (
+            str(turn.get("content") or "")
+            for turn in reversed(history or [])
+            if isinstance(turn, dict) and turn.get("role") == "assistant"
+        ),
+        "",
+    )
+    prior_portfolio_request = bool(
+        re.search(r"\b(?:portfolio|personal\s+(?:site|website))\b", latest_user, re.I)
+        and re.search(
+            r"\b(?:build|create|make|generate|design|develop|publish|bana(?:o)?|banado|ready)\b",
+            latest_user,
+            re.I,
+        )
+    )
+    assistant_requested_details = bool(
+        "?" in latest_assistant
+        and re.search(r"\b(?:details|bio|skills|projects|links|include|provide|send|share|url)\b", latest_assistant, re.I)
+    )
+    assistant_acknowledged_portfolio = bool(
+        re.search(r"\b(?:portfolio|personal\s+(?:site|website)|make|build|create|publish)\b", latest_assistant, re.I)
+    )
+    supplies_portfolio_details = bool(
+        _extract_web_targets(current)
+        or re.search(r"\b(?:details|bio|skills|projects|links|include|provide|send|share|url)\b", current, re.I)
+    )
+    return prior_portfolio_request and (
+        assistant_requested_details
+        or (assistant_acknowledged_portfolio and supplies_portfolio_details)
+    )
 
 
 def _image_generation_prompt(query: str, history: list | None = None) -> str | None:
